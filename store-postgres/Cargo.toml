@@ -1,17 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "busbar-store-postgres"
-version = "1.0.0"
-publish = false            # internal workspace crate; never goes to crates.io
-edition = "2021"
-rust-version = "1.97"
-description = "The Postgres backend for busbar's durable governance store — the shared, multi-node db plugin. Implements busbar_api::Store over a mutex-guarded sync postgres client."
-license = "Apache-2.0"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The PostgreSQL store for busbar's kind:store plugin family, on the MIN-3 SDK: STORE-TRANSACTIONS M1 over the host's connections, with its own 1.5.5 data step."
 
+[lints]
+workspace = true
+
+[lib]
+# rlib only: the logic and `PLUGIN`. A build that LINKS this crate registers `&PLUGIN` as its row (no
+# symbol is exported from here); the dropped-in cdylib is `busbar-store-postgres-plugin` (same repo),
+# which exports the same header as `busbar_plugin` (`export!`).
+crate-type = ["rlib"]
+
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
+# third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-# INTERIM: busbarAI isn't public yet, so this is a local path dependency into a sibling checkout of
-# the monorepo. Once busbarAI ships publicly this should become a git (pinned rev/tag) or crates.io
-# dependency instead — same pattern already applied to busbar-plugin-sdk in ../store-postgres-plugin.
-busbar-api = { path = "../../busbarAI/crates/api" }
-postgres = "0.19"
-serde_json = "1"
+busbar-plugin-sdk = { workspace = true, features = ["json"] }
+# Owner-side credential normalization and SCRAM public framing.
+base64 = { workspace = true }
+# SASLprep (credentials/saslprep.rs): the RFC 3454 tables and the NFKC character functions.
+stringprep = { workspace = true }
+unicode-normalization = { workspace = true }
+# The settings bag is JSON; `open` reads it with the SDK facade (RULE JSON-STANDARD, feature `json` on the ABI).
+serde = { workspace = true }
+# Credentials and what a peer echoes of them are wiped when dropped.
+zeroize = { workspace = true }
+# The Postgres frontend protocol WITHOUT a socket (busbar THE DESIGN: the store reaches its server only
+# through the host's Need steps) is the store's own (`pgwire::{backend, frontend}`, `pgtypes`): the
+# message codec and binary value encodings the 1.5.5 driver used (postgres-protocol / postgres-types),
+# without their SCRAM, MD5 and RNG crates. The store hashes and draws randomness only through the host's
+# busbar-crypto facade (core #289); nothing here links a crypto crate of its own.
+bytes = { workspace = true }
+fallible-iterator = { workspace = true }
+# Percent-decoding of DSN text and captured credential spellings (DEPENDENCY-LADDER S19).
+percent-encoding = { workspace = true }
+# Request-path hash maps (the prepared-statement cache, the kept sessions).
+foldhash = { workspace = true }
+
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side. The cluster test uses codec to decode URL options.
+golden = ["busbar-plugin-sdk/host", "busbar-plugin-sdk/codec"]
+
+[dev-dependencies]
+# A test oracle only: not in the image.
+serde_json = { workspace = true, features = ["raw_value"] }
+jsonschema = { workspace = true }
