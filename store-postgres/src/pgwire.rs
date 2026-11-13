@@ -26,19 +26,39 @@ use busbar_contract::abi::sdk::store::wire::Wire;
 mod receive;
 use receive::ReceiveBuffer;
 
-/// Whether the connection is secured (libpq's `sslmode`). `disable` and `allow` connect in
-/// plaintext (no SSLRequest); `prefer` asks the server for TLS and secures the connection when it
-/// accepts, without verifying its certificate, else goes on in plaintext; `require`, `verify-ca`
-/// and `verify-full` ask for TLS and secure the connection through the host (its trust anchors),
-/// refusing a server that declines.
+/// Whether the connection is secured (libpq's `sslmode`). `disable` connects in plaintext (no
+/// SSLRequest), which busbar's host admits only to loopback or to a host an exact
+/// `advanced.tls.destinations` entry with `plaintext: true` names; `require`, `verify-ca` and
+/// `verify-full` ask for TLS and secure the connection through the host (busbar's trust store,
+/// `advanced.tls`), refusing a server that declines. `prefer` and `allow` (opportunistic: an
+/// on-path attacker can strip them to plaintext) are refused, and so is a missing sslmode for a
+/// host that is not loopback (BUSBAR-3142; owner sign-off 2026-11-13: encryption required).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
     /// Plaintext.
     Plain,
-    /// TLS (unverified) when the server accepts it, else plaintext.
-    Prefer,
     /// TLS, or no connection.
     Require,
+}
+
+/// The refusal of an opportunistic or missing `sslmode` (BUSBAR-3142).
+fn opportunistic_refused(what: &str) -> Error {
+    config_err(format!(
+        "BUSBAR-3142: {what}: busbar requires encryption to a database that is not loopback, and \
+         has no opportunistic TLS (an on-path attacker can answer the SSLRequest with N and strip \
+         the session to plaintext). Set sslmode=require (or verify-ca/verify-full; all are \
+         verified against busbar's trust store, advanced.tls); busbar --migrate-config rewrites \
+         it. sslmode=disable is accepted for a loopback database or one an exact \
+         advanced.tls.destinations entry with plaintext: true names"
+    ))
+}
+
+/// Whether `host` is loopback by its spelling (`localhost`, or a loopback literal).
+fn is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Which kind of session a connect accepts (libpq's `target_session_attrs`): the others libpq has
@@ -224,6 +244,7 @@ impl Config {
             target_session_attrs: SessionAttrs::Any,
         };
         let (mut hosts, mut hostaddrs, mut ports) = (None, None, String::new());
+        let mut sslmode_written = false;
         for (k, v) in pairs {
             if matches!(
                 k.as_str(),
@@ -246,9 +267,12 @@ impl Config {
                 "application_name" => c.application_name = Some(v),
                 "options" => c.options = Some(v),
                 "sslmode" => {
+                    sslmode_written = true;
                     c.ssl = match v.as_str() {
-                        "disable" | "allow" => SslMode::Plain,
-                        "prefer" => SslMode::Prefer,
+                        "disable" => SslMode::Plain,
+                        "prefer" | "allow" => {
+                            return Err(opportunistic_refused(&format!("sslmode={v} is refused")));
+                        }
                         "require" | "verify-ca" | "verify-full" => SslMode::Require,
                         _ => {
                             return Err(config_err("invalid value for option `sslmode`"));
@@ -379,6 +403,11 @@ impl Config {
         }
         if c.user.is_empty() {
             return Err(config_err("user missing"));
+        }
+        if !sslmode_written && c.endpoints.iter().any(|e| !is_loopback(&e.dial)) {
+            return Err(opportunistic_refused(
+                "the connection string names no sslmode for a host that is not loopback",
+            ));
         }
         Ok(c)
     }
@@ -1094,38 +1123,29 @@ impl Client {
             frontend::ssl_request(&mut out);
             self.send(&out).await?;
             let answer = self.read_byte().await?;
-            if answer != b'S' && cfg.ssl == SslMode::Require {
+            if answer != b'S' {
                 return Err(Error::new(Kind_::Tls(
                     "server does not support TLS".to_string(),
                 )));
             }
-            if answer == b'S' {
-                self.upgrade(cfg, endpoint).await?;
-            } else if answer != b'N' {
-                return Err(Error::new(Kind_::Tls(
-                    "unexpected answer to the SSLRequest".to_string(),
-                )));
-            }
+            self.upgrade(endpoint).await?;
         }
         self.startup(cfg).await?;
         self.check_session_attrs(cfg).await
     }
 
-    /// Secure the stream after the server's `S`: verified against the host's trust anchors for
-    /// `require` and up, unverified for `prefer` (libpq).
-    async fn upgrade(&mut self, cfg: &Config, endpoint: &Endpoint) -> Result<(), Error> {
+    /// Secure the stream after the server's `S`: always verified against the host's trust store.
+    async fn upgrade(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
         if !self.buf.is_empty() {
             return Err(Error::new(Kind_::Tls(
                 "server sent unencrypted data after accepting TLS".to_string(),
             )));
         }
         let name = Some(endpoint.name.as_str());
-        let secured = if cfg.ssl == SslMode::Prefer {
-            self.wire.upgrade_secure_unverified(name).await
-        } else {
-            self.wire.upgrade_secure(name).await
-        };
-        secured.map_err(|e| Error::new(Kind_::Tls(e.to_string())))
+        self.wire
+            .upgrade_secure(name)
+            .await
+            .map_err(|e| Error::new(Kind_::Tls(e.to_string())))
     }
 
     async fn check_session_attrs(&mut self, cfg: &Config) -> Result<(), Error> {
