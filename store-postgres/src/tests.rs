@@ -12,30 +12,51 @@ pub(crate) mod postgres_io;
 #[test]
 fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
     for (dsn, expected) in [
-        ("postgres://user:s3cr3t@host:5432/db", "s3cr3t"),
-        ("postgresql://u:p%40ss@host/db", "p@ss"),
-        ("host=db user=u password=kwsecret dbname=x", "kwsecret"),
-        ("host = db user = u password = spaced dbname = x", "spaced"),
-        ("host=db password='quoted secret' user=u", "quoted secret"),
-        ("postgres://user@host:5432/db?password=inquery", "inquery"),
+        ("postgres://user:s3cr3t@127.0.0.1:5432/db", "s3cr3t"),
+        ("postgresql://u:p%40ss@127.0.0.1/db", "p@ss"),
         (
-            "postgres://user@host:5432/db?connect_timeout=10&password=after",
+            "host=127.0.0.1 user=u password=kwsecret dbname=x",
+            "kwsecret",
+        ),
+        (
+            "host = 127.0.0.1 user = u password = spaced dbname = x",
+            "spaced",
+        ),
+        (
+            "host=127.0.0.1 password='quoted secret' user=u",
+            "quoted secret",
+        ),
+        (
+            "postgres://user@127.0.0.1:5432/db?password=inquery",
+            "inquery",
+        ),
+        (
+            "postgres://user@127.0.0.1:5432/db?connect_timeout=10&password=after",
             "after",
         ),
-        ("postgres://u:secret@host/db?options=label@other", "secret"),
         (
-            r"host=db user=u password='quote\' and\\slash'",
+            "postgres://u:secret@127.0.0.1/db?options=label@other",
+            "secret",
+        ),
+        (
+            r"host=127.0.0.1 user=u password='quote\' and\\slash'",
             "quote' and\\slash",
         ),
-        (r"host=db user=u password=escaped\ space", "escaped space"),
-        ("host=db user=u password='two  spaces'", "two  spaces"),
         (
-            "host=db user=u password='before?password=after'",
+            r"host=127.0.0.1 user=u password=escaped\ space",
+            "escaped space",
+        ),
+        (
+            "host=127.0.0.1 user=u password='two  spaces'",
+            "two  spaces",
+        ),
+        (
+            "host=127.0.0.1 user=u password='before?password=after'",
             "before?password=after",
         ),
         (
-            "host=db user=u password='before://u:wrong@host'",
-            "before://u:wrong@host",
+            "host=127.0.0.1 user=u password='before://u:wrong@127.0.0.1'",
+            "before://u:wrong@127.0.0.1",
         ),
     ] {
         let store = ConnectionSettings::new(dsn).unwrap();
@@ -45,7 +66,10 @@ fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
         );
         assert!(!format!("{:?}", store.shared.config).contains(expected));
     }
-    for dsn in ["postgres://host:5432/db?user=u", "host=db user=u"] {
+    for dsn in [
+        "postgres://127.0.0.1:5432/db?user=u",
+        "host=127.0.0.1 user=u",
+    ] {
         let store = ConnectionSettings::new(dsn).unwrap();
         assert_eq!(store.shared.config.redact("plain".into()), "plain");
     }
