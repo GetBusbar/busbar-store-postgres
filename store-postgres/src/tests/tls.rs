@@ -330,7 +330,7 @@ fn verify_full_secures_primitive_commits_and_reads_through_the_host() {
         vec![put(at.clone(), b"over tls")],
         None,
     );
-    assert_applied(run(store.commit_for_test(original)));
+    assert_applied(run(store.commit_test(original)));
     let ReadResult::Values { values, .. } = read(&store, vec![at], None).unwrap() else {
         panic!("native read values")
     };

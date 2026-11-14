@@ -327,7 +327,7 @@ pub fn initialize(store: &LoadedPersistence) {
     .unwrap();
     assert!(control::initialization(&candidate, store.info().dataset));
     assert!(matches!(
-        run(store.commit_for_test(candidate)).unwrap(),
+        run(store.commit_test(candidate)).unwrap(),
         Decision::Applied(_)
     ));
 }
@@ -337,7 +337,7 @@ pub fn commit(
     predicates: Vec<Predicate>,
     mutations: Vec<Mutation>,
 ) -> Decision {
-    run(store.commit_for_test(prepare(store, operation, predicates, mutations))).unwrap()
+    run(store.commit_test(prepare(store, operation, predicates, mutations))).unwrap()
 }
 pub fn present(store: &LoadedPersistence, at: Address) -> bool {
     match run(store.read(Arc::new(Read {
