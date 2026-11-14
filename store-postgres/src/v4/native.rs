@@ -916,7 +916,9 @@ pub(super) async fn commit(
     let root = get(&mut tx, At::control(control::DATASET_KEY), true).await?;
     let initializing = if root.is_none() && control::initialization(&prepared, info.dataset) {
         tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.receipts IN EXCLUSIVE MODE").await.map_err(db)?;
-        let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.receipts)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
+        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
+        // import namespace R, which this store's migrate fills before admission. Receipts all count.
+        let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records WHERE namespace<>$1) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.receipts)",&[&&control::IMPORT_NAMESPACE.0[..]]).await.map_err(db)?.try_get(0).map_err(db)?;
         if !empty {
             return Err(Failure::Refused);
         }
