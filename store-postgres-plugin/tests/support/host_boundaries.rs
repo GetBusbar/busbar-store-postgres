@@ -147,7 +147,7 @@ fn postgres_declares_exactly_its_statement_needs_and_requested_profile() {
         .iter()
         .map(|n| n.transport.as_str())
         .collect();
-    stated.sort();
+    stated.sort_unstable();
     stated.dedup();
     let mut declared: Vec<_> = declares["needs"]
         .as_array()
@@ -155,7 +155,7 @@ fn postgres_declares_exactly_its_statement_needs_and_requested_profile() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    declared.sort();
+    declared.sort_unstable();
     declared.dedup();
     assert_eq!(stated, declared);
     #[cfg(debug_assertions)]
