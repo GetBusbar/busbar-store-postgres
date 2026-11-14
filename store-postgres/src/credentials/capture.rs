@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::decode::{decode, hex};
+use super::decode::{decode, well_formed};
 use super::*;
 fn strict(s: &str) -> Result<Bytes, &'static str> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            if b.get(i + 1).and_then(|&c| hex(c)).is_none()
-                || b.get(i + 2).and_then(|&c| hex(c)).is_none()
-            {
-                return Err("invalid percent encoding");
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
+    if !well_formed(s) {
+        return Err("invalid percent encoding");
     }
     let out = decode(s);
     core::str::from_utf8(&out).map_err(|_| "invalid percent encoding")?;

@@ -32,6 +32,8 @@ postgres-protocol = { workspace = true }
 postgres-types = { workspace = true }
 bytes = { workspace = true }
 fallible-iterator = { workspace = true }
+# Percent-decoding of DSN text and captured credential spellings (DEPENDENCY-LADDER S19).
+percent-encoding = { workspace = true }
 # Request-path hash maps (the prepared-statement cache, retirement horizons).
 foldhash = { workspace = true }
 serde_json = { workspace = true }

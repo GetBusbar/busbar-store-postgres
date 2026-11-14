@@ -4,8 +4,9 @@
 //! The libpq connection string, parsed once when the store opens: the URL form and the keyword
 //! form into [`Config`]. Nothing here runs on an op.
 
-use crate::credentials::{CredUrl, RequireAuth};
+use crate::credentials::{well_formed, CredUrl, RequireAuth};
 use crate::pgwire::{config_err, Config, Endpoint, Error, SessionAttrs, SslMode};
+use percent_encoding::percent_decode_str;
 
 /// How long the host's connector lets a dialled socket sit idle before the OS probes it
 /// (`busbar-core-connector`'s `KEEPALIVE_IDLE`, 1.5.5's `tcp_keepalive(60s)`), in seconds.
@@ -336,27 +337,11 @@ fn endpoints(
 }
 
 fn decode(s: &str) -> Result<String, Error> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = |c: u8| (c as char).to_digit(16);
-            match (
-                b.get(i + 1).and_then(|c| hex(*c)),
-                b.get(i + 2).and_then(|c| hex(*c)),
-            ) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => return Err(config_err("invalid percent encoding")),
-            }
-        }
-        out.push(b[i]);
-        i += 1;
+    if !well_formed(s) {
+        return Err(config_err("invalid percent encoding"));
     }
+    let mut out = Vec::with_capacity(s.len());
+    out.extend(percent_decode_str(s));
     String::from_utf8(out).map_err(|_| config_err("invalid percent encoding"))
 }
 
