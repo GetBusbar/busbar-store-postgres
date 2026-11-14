@@ -8,7 +8,8 @@
 
 pub use busbar_store_postgres::{door, MACRO_DOOR};
 
-/// The dropped-in door. Allowed unsafe code: the exported symbol is `#[unsafe(no_mangle)]`.
+/// The dropped-in door. Its `#[unsafe(no_mangle)]` symbol comes from the contract's `export_door!`
+/// (an external macro, outside this crate's `unsafe_code` lint).
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -24,10 +25,6 @@ pub use busbar_store_postgres::{door, MACRO_DOOR};
         clippy::allow_attributes,
         clippy::allow_attributes_without_reason
     )
-)]
-#[expect(
-    unsafe_code,
-    reason = "the macro's #[unsafe(no_mangle)] door symbol is the one exemption"
 )]
 mod exported {
     busbar_contract::export_door!(busbar_store_postgres::door);
