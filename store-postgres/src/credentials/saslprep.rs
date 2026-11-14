@@ -84,7 +84,7 @@ pub(super) fn password(bytes: &[u8]) -> Option<Zeroizing<String>> {
         .try_fold(0_usize, |n, c| n.checked_add(c.len_utf8()))?;
     let mut out = Zeroizing::new(String::with_capacity(len));
     for &c in chars.iter() {
-        busbar_contract::secure::append_str(&mut out, (c).encode_utf8(&mut [0; 4]));
+        busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
     }
     Some(out)
 }

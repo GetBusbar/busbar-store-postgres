@@ -70,9 +70,9 @@ pub(super) fn visit_postgres_keyword<'a>(
                         return Err("unterminated quoted connection parameter value");
                     };
                     i += c.len_utf8();
-                    busbar_contract::secure::append_str(&mut value, (c).encode_utf8(&mut [0; 4]));
+                    busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
                 } else {
-                    busbar_contract::secure::append_str(&mut value, (c).encode_utf8(&mut [0; 4]));
+                    busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
                 }
             }
         } else {
@@ -81,13 +81,10 @@ pub(super) fn visit_postgres_keyword<'a>(
                 if c == '\\' {
                     if let Some(c) = next(i) {
                         i += c.len_utf8();
-                        busbar_contract::secure::append_str(
-                            &mut value,
-                            (c).encode_utf8(&mut [0; 4]),
-                        );
+                        busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
                     }
                 } else {
-                    busbar_contract::secure::append_str(&mut value, (c).encode_utf8(&mut [0; 4]));
+                    busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
                 }
             }
         }
