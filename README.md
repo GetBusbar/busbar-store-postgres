@@ -456,7 +456,9 @@ described above belongs to the new 1.6 interfaces, not a changed 1.5.5 contract.
 from the existing v3 door. It uses the same host connector, TLS and asynchronous
 PostgreSQL client; opening v4 never invokes the v3 migration path.
 
-The canonical physical format is version 1 in `busbar_persistence_v4`. Admission
+The canonical physical format is version 2 in `busbar_persistence_v4`. A
+pre-release version 1 (receipt-era) dataset is refused at open: recreate it or
+re-run the 1.5.5 migration. Admission
 creates it transactionally only in a database with no existing user relations,
 or validates the existing canonical tables, constraints, indexes and persistent
 metadata. Legacy, unmarked and partial formats require explicit offline migration.
@@ -475,17 +477,27 @@ metadata take it exclusively. READ COMMITTED statements then observe current val
 held stable through the authoritative clock observation and transaction completion.
 Mutations also retain shared row locks on dataset and writer fences through commit;
 retirement updates wait for admitted writers. Conditions, binary-key ranges,
-namespace generations and receipts share the native transaction. A lost commit
-response is Unknown.
+namespace generations and the commit's slot row share the native transaction. A lost
+commit response is Unknown.
+
+Commits dedupe by the caller's queue position, not the operation identity. A slotted
+commit names one of its writer's queue slots (below 65,536) and a sequence that grows
+with every lease. The `slots` table keeps one row per (writer, slot): the last
+evaluated sequence, its candidate fingerprint, verdict and observation. A lower
+sequence answers STALE and an equal one replays the recorded verdict (or
+OPID_CONFLICT for a different body); neither writes anything. Every evaluated verdict,
+conflicts included, is recorded with the effects. A transaction that closes a writer
+deletes that writer's rows. A self-fenced commit, which applies at most once by its own
+predicates, skips the slot row. An initialization candidate on a non-empty dataset, or
+any commit whose epoch is not admitted, answers FENCED and writes nothing. Nothing runs
+after a commit: there is no receipt, horizon or sweep.
 
 Logical addresses retain complete binary namespace/key bytes. Only their fixed
 SHA-256 locator is indexed; point operations validate the complete address and
 refuse collisions. Scans sort full raw keys and use exclusive continuation keys.
-Epochs, generations and receipt timestamps are exact eight-byte little-endian
-unsigned integers, never narrowed to SQL signed integers. Receipt maintenance
-observes durably retired floors and waits the SDK's process-monotonic 24-hour
-horizon; restarting starts a fresh grace period. Maintenance runs after Applied
-and cannot change that decision.
+Epochs and generations are exact eight-byte little-endian unsigned integers, never
+narrowed to SQL signed integers. Slot sequences and observations are stored as `int8`;
+a sequence above `i64::MAX` is refused before any read.
 
 The URL-only settings retain the native addressable allocation admission limit
 (`isize::MAX` bytes); actual allocation failures remain refusals. This imposes no
