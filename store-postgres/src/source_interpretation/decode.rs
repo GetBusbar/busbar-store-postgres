@@ -231,7 +231,6 @@ impl<'a, 'b> Columns<'a, 'b> {
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        // busbar:expect(bp::state_scan, reason = "boot: the one-time 1.5.5 upgrade finds a column by name among a historical table's few validated columns")
         let at = self
             .names
             .iter()
@@ -247,10 +246,6 @@ impl<'a, 'b> Columns<'a, 'b> {
     }
     fn text(&self, name: &str) -> Result<String, Error> {
         let text = std::str::from_utf8(self.bytes(name)?).map_err(|_| Error::Type)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the one-time 1.5.5 upgrade copies each historical text into its owned fact"
-        )]
         let text = text.to_owned();
         Ok(text)
     }
@@ -326,10 +321,6 @@ impl<'a, 'b> Columns<'a, 'b> {
         .into_iter()
         .zip(RESERVED_UNITS)
         {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: the one-time 1.5.5 upgrade names each historical token unit in its owned fact"
-            )]
             let unit = unit.to_owned();
             values.insert(unit, self.quantity(column)?);
         }
@@ -373,10 +364,6 @@ pub fn decode<'a>(
             _ => &["kind", "id", "parent", "seq", "ts", "disposition", "body"],
         };
         Columns::new(false, columns, row, expected)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the one-time 1.5.5 upgrade names each archived row's table"
-        )]
         let table = table.to_owned();
         return Ok(HistoricalRow::Opaque {
             table,
@@ -429,10 +416,6 @@ pub fn decode<'a>(
         } else {
             Some(c.json("allowed_pools")?)
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the one-time 1.5.5 upgrade lists each historical key's pools as its owned scopes"
-        )]
         let allowed_scopes = pools.map(|v| v.into_iter().map(ScopeRef::pool).collect());
         let mut key = VirtualKey {
             id: c.text("id")?,

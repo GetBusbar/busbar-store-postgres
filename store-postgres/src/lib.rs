@@ -23,6 +23,8 @@ pub(crate) mod legacy;
     )
 )]
 mod pgwire;
+// The cold sibling of the marked modules (LR-157): the text a failure keeps, only.
+mod cold;
 mod settings;
 pub(crate) mod v4;
 
@@ -150,20 +152,6 @@ mod settings_schema_tests;
 #[cfg(test)]
 mod tests;
 
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// The one-time 1.5.5 upgrade's reading of historical rows: boot-only, never per request, so
+// outside the request-path marker.
 mod source_interpretation;

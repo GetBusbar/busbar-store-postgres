@@ -181,12 +181,7 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a server failure keeps its own fields, read once from its ErrorResponse"
-            )]
-            let mut v =
-                zeroize::Zeroizing::new(String::from_utf8_lossy(f.value_bytes()).into_owned());
+            let mut v = zeroize::Zeroizing::new(crate::cold::lossy(f.value_bytes()));
             match f.type_() {
                 b'S' => {
                     zeroize::Zeroize::zeroize(&mut e.severity);
@@ -294,12 +289,7 @@ impl Error {
     /// A connect failure (the host's connector could not reach the server).
     #[must_use]
     pub fn connect(cause: impl fmt::Display) -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a connect failure keeps its cause's text"
-        )]
-        let cause = cause.to_string();
-        Self::new(Kind_::Connect(cause))
+        Self::new(Kind_::Connect(crate::cold::rendered(&cause)))
     }
 }
 
@@ -328,50 +318,28 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 fn parse_err(e: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a parse failure keeps its cause's text"
-    )]
-    let why = e.to_string();
-    Error::new(Kind_::Parse(why))
+    Error::new(Kind_::Parse(crate::cold::rendered(&e)))
 }
 
 fn io_err(e: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an I/O failure keeps its cause's text"
-    )]
-    let why = e.to_string();
-    Error::new(Kind_::Io(why))
+    Error::new(Kind_::Io(crate::cold::rendered(&e)))
 }
 
 fn tls_err(e: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a TLS failure keeps its cause's text"
-    )]
-    let why = e.to_string();
-    Error::new(Kind_::Tls(why))
+    Error::new(Kind_::Tls(crate::cold::rendered(&e)))
 }
 
 /// A parameter that could not be written: its position and why.
 fn to_sql_err(i: usize, why: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a parameter that cannot be written keeps its cause's text"
-    )]
-    let why = why.to_string();
-    Error::new(Kind_::ToSql(i, why))
+    Error::new(Kind_::ToSql(i, crate::cold::rendered(&why)))
 }
 
 /// A column that could not be read as asked: its name and why.
 fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a column that cannot be read names itself and why"
-    )]
-    let (name, why) = (name.to_owned(), why.to_string());
-    Error::new(Kind_::FromSql(name, why))
+    Error::new(Kind_::FromSql(
+        crate::cold::owned(name),
+        crate::cold::rendered(&why),
+    ))
 }
 
 /// A result column.
@@ -419,12 +387,7 @@ impl Row {
     /// Column `idx` as `T`.
     pub fn try_get<'a, I: RowIndex, T: FromSql<'a>>(&'a self, idx: I) -> Result<T, Error> {
         let Some(i) = idx.index(&self.columns) else {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an unknown column is named in its error"
-            )]
-            let column = idx.to_string();
-            return Err(Error::new(Kind_::Column(column)));
+            return Err(Error::new(Kind_::Column(crate::cold::rendered(&idx))));
         };
         let ty = &self.columns[i].type_;
         let name = &self.columns[i].name;
@@ -581,12 +544,7 @@ impl fmt::Debug for Client {
 }
 
 fn auth_err(why: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an authentication failure keeps its cause's text"
-    )]
-    let why = why.to_string();
-    Error::new(Kind_::Authentication(why))
+    Error::new(Kind_::Authentication(crate::cold::rendered(&why)))
 }
 
 /// Keep postgres-protocol's ordered, extension-free server-first grammar and its 100,000
@@ -1308,12 +1266,12 @@ fn type_of(oid: u32) -> Type {
     if let Some(ty) = Type::from_oid(oid) {
         return ty;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: an unknown type is named once, when a statement using it is first prepared on this connection"
-    )]
-    let name = format!("{oid}");
-    Type::new(name, oid, Kind::Simple, String::new())
+    Type::new(
+        crate::cold::rendered(&oid),
+        oid,
+        Kind::Simple,
+        String::new(),
+    )
 }
 
 /// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
