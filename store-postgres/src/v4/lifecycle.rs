@@ -887,9 +887,9 @@ impl State {
             input
                 .try_reserve(32 + row.native_key.len() + row.bytes.expose_own(&Own::here()).len())
                 .map_err(|_| Error::Bounds)?;
-            input.extend_from_slice(&coverage);
-            input.extend_from_slice(&row.native_key);
-            input.extend_from_slice(row.bytes.expose_own(&Own::here()));
+            busbar_contract::secure::append(&mut input, &coverage);
+            busbar_contract::secure::append(&mut input, &row.native_key);
+            busbar_contract::secure::append(&mut input, row.bytes.expose_own(&Own::here()));
             coverage = sha256(&input);
             last = Some(row.native_key.clone());
             rows.push(SourceRow {
@@ -1133,8 +1133,8 @@ async fn read_value(
     session: &mut Session,
     address: &Address,
 ) -> Result<Option<Secret<Vec<u8>, Own>>, Error> {
-    let mut key = Zeroizing::new(address.namespace.to_vec());
-    key.extend_from_slice(&address.key);
+    // One exact allocation (LINT-RULES LR-117).
+    let key = Zeroizing::new([&address.namespace[..], &address.key[..]].concat());
     let locator = sha256(&key);
     let rows=session.client().query("SELECT CASE WHEN octet_length(value)<=67108864 THEN value ELSE NULL END FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3",&[&&locator[..],&&address.namespace[..],&address.key.as_slice()]).await.map_err(db)?;
     if rows.len() > 1 {
@@ -1147,6 +1147,107 @@ async fn read_value(
             Ok(Some(super::held(value.ok_or(Error::Bounds)?.to_vec())))
         }
     }
+}
+async fn completion_marker(
+    session: &mut Session,
+    record: &control::Record,
+) -> Result<CompletionMarker, Error> {
+    let bytes = read_value(session, &completion_marker_address(record.id))
+        .await?
+        .ok_or(Error::Refused)?;
+    let marker = codec::decode_completion_marker(
+        bytes.expose_own(&Own::here()),
+        Bounds {
+            items: 64,
+            bytes: 1024 * 1024,
+        },
+    )?;
+    if marker.upgrade != record.id
+        || marker.source != record.source.identity().dataset
+        || marker.target != record.target()?.dataset
+    {
+        return Err(Error::SourceChanged);
+    }
+    Ok(marker)
+}
+async fn verify_native_receipt(
+    session: &mut Session,
+    record: &control::Record,
+    proof: &ActivationReceipt<Own>,
+) -> Result<(), Error> {
+    if proof.attempt.dataset != record.target()?.dataset {
+        return Err(Error::SourceChanged);
+    }
+    let rows=session.client().query("SELECT fingerprint,epoch,CASE WHEN octet_length(result)<=67108864 THEN result ELSE NULL END FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2",&[&&proof.attempt.writer[..],&&proof.attempt.operation[..]]).await.map_err(db)?;
+    if rows.len() != 1 {
+        return Err(Error::Refused);
+    }
+    let fingerprint: &[u8] = rows[0].try_get(0).map_err(db)?;
+    let epoch: &[u8] = rows[0].try_get(1).map_err(db)?;
+    let result: Option<&[u8]> = rows[0].try_get(2).map_err(db)?;
+    if fingerprint != proof.candidate_fingerprint
+        || epoch != proof.attempt.execution_epoch.to_le_bytes()
+        || !constant_time_eq(
+            result.ok_or(Error::Bounds)?,
+            proof.original_result.expose_own(&Own::here()),
+        )
+    {
+        return Err(Error::Refused);
+    }
+    Ok(())
+}
+async fn verify_receipt(
+    session: &mut Session,
+    record: &control::Record,
+    proof: &ActivationReceipt<Own>,
+) -> Result<(), Error> {
+    verify_native_receipt(session, record, proof).await?;
+    let checkpoint = read_value(session, &proof.checkpoint_address)
+        .await?
+        .ok_or(Error::Refused)?;
+    if sha256(checkpoint.expose_own(&Own::here())) != proof.checkpoint_value_digest {
+        return Err(Error::SourceChanged);
+    }
+    let marker = completion_marker(session, record).await?;
+    if marker.phase != proof.phase
+        || marker.checkpoint_address != proof.checkpoint_address
+        || marker.checkpoint_value_digest != proof.checkpoint_value_digest
+    {
+        return Err(Error::Refused);
+    }
+    Ok(())
+}
+fn receipt_digest(proof: &ActivationReceipt<Own>) -> Result<Digest, Error> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes
+        .try_reserve(256 + proof.checkpoint_address.key.len())
+        .map_err(|_| Error::Bounds)?;
+    busbar_contract::secure::append(&mut bytes, b"postgres-native-completion-v1\0");
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.dataset.0);
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.writer_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.writer);
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.execution_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.operation);
+    busbar_contract::secure::append(&mut bytes, &proof.candidate_fingerprint);
+    busbar_contract::secure::append(
+        &mut bytes,
+        &sha256(proof.original_result.expose_own(&Own::here())),
+    );
+    busbar_contract::secure::append(&mut bytes, &proof.checkpoint_address.namespace);
+    busbar_contract::secure::append(
+        &mut bytes,
+        &(proof.checkpoint_address.key.len() as u64).to_le_bytes(),
+    );
+    busbar_contract::secure::append(&mut bytes, &proof.checkpoint_address.key);
+    busbar_contract::secure::append(&mut bytes, &proof.checkpoint_value_digest);
+    busbar_contract::secure::append(
+        &mut bytes,
+        &[match proof.phase {
+            CompletionPhase::Activation => 0,
+            CompletionPhase::Complete => 1,
+        }],
+    );
+    Ok(sha256(&bytes))
 }
 fn recovery(record: &control::Record) -> Result<RecoveryReady, Error> {
     let activation = record.activation.ok_or(Error::Refused)?;
@@ -1494,16 +1595,17 @@ impl State {
                     return Err(Error::Bounds);
                 }
                 let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-                bytes.push(1);
-                bytes.extend_from_slice(&reader.decoder_digest());
-                bytes.extend_from_slice(&table.to_le_bytes());
-                bytes.extend_from_slice(
+                busbar_contract::secure::append(&mut bytes, &[1]);
+                busbar_contract::secure::append(&mut bytes, &reader.decoder_digest());
+                busbar_contract::secure::append(&mut bytes, &table.to_le_bytes());
+                busbar_contract::secure::append(
+                    &mut bytes,
                     &u32::try_from(length)
                         .map_err(|_| Error::Bounds)?
                         .to_le_bytes(),
                 );
                 if let Some(position) = &position {
-                    bytes.extend_from_slice(position.expose_own(owner));
+                    busbar_contract::secure::append(&mut bytes, position.expose_own(owner));
                 }
                 Some(Secret::held(std::mem::take(&mut *bytes)))
             };
