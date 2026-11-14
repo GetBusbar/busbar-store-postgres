@@ -900,44 +900,25 @@ pub(super) async fn commit(
     let writer_id = c.id.writer;
     let mut tx = begin(s).await?;
     let plan = LockPlan::candidate(c);
-    let initialization = control::initialization(c, info.dataset);
-    let keys = lock_keys(initialization, &plan);
-    let writer_id: &[u8] = &c.id.writer[..];
-    let operation_id: &[u8] = &c.id.operation[..];
-    // The locks, the binding and the receipt: one round trip.
-    {
-        let key_params = lock_params(&keys);
-        let receipt_params: [Param; 2] = [&writer_id, &operation_id];
-        let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 2);
-        stmts.extend(
-            keys.iter()
-                .zip(&key_params)
-                .map(|((_, e), k)| lock_stmt(*e, k)),
-        );
-        stmts.push(Stmt::Query(BIND, &[]));
-        stmts.push(Stmt::Query(RECEIPT, &receipt_params));
-        let mut answers = tx.pipeline(&stmts).await.into_iter();
-        locked(&mut answers, &keys)?;
-        bound(&next(&mut answers)?.0, info)?;
-        if let Some(row) = opt(&mut answers)? {
-            let fp = exact::<32>(row.try_get(0).map_err(db)?)?;
-            let epoch = number(row.try_get(1).map_err(db)?)?;
-            let observed_at = ClockObservation {
-                authority: info.clock_authority,
-                unix_seconds: number(row.try_get(2).map_err(db)?)?,
-            };
-            let result = held(row.try_get(3).map_err(db)?);
-            let decision = if fp == prepared.fingerprint() && epoch == c.id.execution_epoch {
-                Decision::Applied(result)
-            } else {
-                Decision::OpIdConflict
-            };
-            drop(answers);
-            tx.commit().await.map_err(db)?;
-            return Ok(Committed {
-                observed_at,
-                decision,
-            });
+    locks(
+        &mut tx,
+        control::initialization(&prepared, info.dataset),
+        &plan,
+    )
+    .await?;
+    bind(&mut tx, info).await?;
+    if let Some(row)=tx.query_opt("SELECT fingerprint,epoch,observed,result FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2",&[&&c.id.writer[..],&&c.id.operation[..]]).await.map_err(db)?{
+        let fp=exact::<32>(row.try_get(0).map_err(db)?)?;let epoch=number(row.try_get(1).map_err(db)?)?;let observed_at=ClockObservation{authority:info.clock_authority,unix_seconds:number(row.try_get(2).map_err(db)?)?};
+        let result=held(row.try_get(3).map_err(db)?);
+        let decision=if fp==prepared.fingerprint() && epoch==c.id.execution_epoch{Decision::Applied(result)}else{Decision::OpIdConflict};
+        tx.commit().await.map_err(db)?;return Ok(Committed{observed_at,decision})
+    }
+    let root = get(&mut tx, At::control(control::DATASET_KEY), true).await?;
+    let initializing = if root.is_none() && control::initialization(&prepared, info.dataset) {
+        tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.receipts IN EXCLUSIVE MODE").await.map_err(db)?;
+        let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.receipts)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
+        if !empty {
+            return Err(Failure::Refused);
         }
     }
     let writer_key = control::writer_key(c.id.writer);
