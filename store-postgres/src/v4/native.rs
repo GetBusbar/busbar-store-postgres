@@ -45,7 +45,7 @@ impl<'a> From<&'a Address> for At<'a> {
         }
     }
 }
-fn locator(at: impl Into<At<'_>>) -> [u8; 32] {
+fn locator<'a>(at: impl Into<At<'a>>) -> [u8; 32] {
     thread_local! {
         /// The digest input (namespace, then key), reused by every lookup on this thread.
         static INPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
