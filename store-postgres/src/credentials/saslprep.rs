@@ -84,18 +84,14 @@ pub(super) fn password(bytes: &[u8]) -> Option<Zeroizing<String>> {
         .try_fold(0_usize, |n, c| n.checked_add(c.len_utf8()))?;
     let mut out = Zeroizing::new(String::with_capacity(len));
     for &c in chars.iter() {
-        out.push(c);
+        busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
     }
     Some(out)
 }
 
 fn push_wiping(chars: &mut Zeroizing<Vec<char>>, c: char) {
-    if chars.len() == chars.capacity() {
-        let mut next = Zeroizing::new(Vec::with_capacity(chars.len().saturating_mul(2).max(4)));
-        next.extend_from_slice(chars);
-        *chars = next;
-    }
-    chars.push(c);
+    // The SDK's one wiping growth path (LINT-RULES LR-117).
+    busbar_contract::secure::push(chars, c);
 }
 
 fn prohibited(c: char) -> bool {
