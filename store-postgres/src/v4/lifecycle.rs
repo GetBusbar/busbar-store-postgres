@@ -890,9 +890,9 @@ impl State {
             input
                 .try_reserve(32 + row.native_key.len() + row.bytes.expose_own(&Own::here()).len())
                 .map_err(|_| Error::Bounds)?;
-            input.extend_from_slice(&coverage);
-            input.extend_from_slice(&row.native_key);
-            input.extend_from_slice(row.bytes.expose_own(&Own::here()));
+            busbar_contract::secure::append(&mut input, &coverage);
+            busbar_contract::secure::append(&mut input, &row.native_key);
+            busbar_contract::secure::append(&mut input, row.bytes.expose_own(&Own::here()));
             coverage = sha256(&input);
             last = Some(row.native_key.clone());
             rows.push(SourceRow {
@@ -1213,22 +1213,31 @@ fn receipt_digest(proof: &ActivationReceipt<Own>) -> Result<Digest, Error> {
     bytes
         .try_reserve(256 + proof.checkpoint_address.key.len())
         .map_err(|_| Error::Bounds)?;
-    bytes.extend_from_slice(b"postgres-native-completion-v1\0");
-    bytes.extend_from_slice(&proof.attempt.dataset.0);
-    bytes.extend_from_slice(&proof.attempt.writer_epoch.to_le_bytes());
-    bytes.extend_from_slice(&proof.attempt.writer);
-    bytes.extend_from_slice(&proof.attempt.execution_epoch.to_le_bytes());
-    bytes.extend_from_slice(&proof.attempt.operation);
-    bytes.extend_from_slice(&proof.candidate_fingerprint);
-    bytes.extend_from_slice(&sha256(proof.original_result.expose_own(&Own::here())));
-    bytes.extend_from_slice(&proof.checkpoint_address.namespace);
-    bytes.extend_from_slice(&(proof.checkpoint_address.key.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&proof.checkpoint_address.key);
-    bytes.extend_from_slice(&proof.checkpoint_value_digest);
-    bytes.push(match proof.phase {
-        CompletionPhase::Activation => 0,
-        CompletionPhase::Complete => 1,
-    });
+    busbar_contract::secure::append(&mut bytes, b"postgres-native-completion-v1\0");
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.dataset.0);
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.writer_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.writer);
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.execution_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut bytes, &proof.attempt.operation);
+    busbar_contract::secure::append(&mut bytes, &proof.candidate_fingerprint);
+    busbar_contract::secure::append(
+        &mut bytes,
+        &sha256(proof.original_result.expose_own(&Own::here())),
+    );
+    busbar_contract::secure::append(&mut bytes, &proof.checkpoint_address.namespace);
+    busbar_contract::secure::append(
+        &mut bytes,
+        &(proof.checkpoint_address.key.len() as u64).to_le_bytes(),
+    );
+    busbar_contract::secure::append(&mut bytes, &proof.checkpoint_address.key);
+    busbar_contract::secure::append(&mut bytes, &proof.checkpoint_value_digest);
+    busbar_contract::secure::append(
+        &mut bytes,
+        &[match proof.phase {
+            CompletionPhase::Activation => 0,
+            CompletionPhase::Complete => 1,
+        }],
+    );
     Ok(sha256(&bytes))
 }
 fn recovery(record: &control::Record) -> Result<RecoveryReady, Error> {
@@ -1621,16 +1630,17 @@ impl State {
                     return Err(Error::Bounds);
                 }
                 let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-                bytes.push(1);
-                bytes.extend_from_slice(&reader.decoder_digest());
-                bytes.extend_from_slice(&table.to_le_bytes());
-                bytes.extend_from_slice(
+                busbar_contract::secure::append(&mut bytes, &[1]);
+                busbar_contract::secure::append(&mut bytes, &reader.decoder_digest());
+                busbar_contract::secure::append(&mut bytes, &table.to_le_bytes());
+                busbar_contract::secure::append(
+                    &mut bytes,
                     &u32::try_from(length)
                         .map_err(|_| Error::Bounds)?
                         .to_le_bytes(),
                 );
                 if let Some(position) = &position {
-                    bytes.extend_from_slice(position.expose_own(owner));
+                    busbar_contract::secure::append(&mut bytes, position.expose_own(owner));
                 }
                 Some(Secret::held(std::mem::take(&mut *bytes)))
             };
