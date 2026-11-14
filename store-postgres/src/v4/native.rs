@@ -1,21 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::pgwire::Transaction;
+use busbar_contract::abi::sdk::store::v4::backend::CommitSlot;
 use busbar_contract::abi::sdk::store::v4::metadata;
+/// Physical format: records plus one row per (writer, slot) (STORE-TRANSACTIONS §2.6).
+/// A receipt-era dataset is refused at open (§2.9).
+pub(super) use busbar_contract::abi::sdk::store::v4::slot::PHYSICAL_VERSION;
+use busbar_contract::abi::sdk::store::v4::slot::{self as sdk_slot, Verdict};
 use busbar_contract::persistence::control;
 use std::collections::{BTreeMap, BTreeSet};
 pub(super) const SCHEMA: &str = "CREATE SCHEMA busbar_persistence_v4;
 CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL);
 CREATE TABLE busbar_persistence_v4.records (locator bytea PRIMARY KEY, namespace bytea NOT NULL, key bytea NOT NULL, value bytea NOT NULL);
-CREATE TABLE busbar_persistence_v4.receipts (writer bytea NOT NULL, operation bytea NOT NULL, fingerprint bytea NOT NULL, epoch bytea NOT NULL, observed bytea NOT NULL, result bytea NOT NULL, PRIMARY KEY(writer,operation));";
+CREATE TABLE busbar_persistence_v4.slots(writer bytea NOT NULL, slot int4 NOT NULL CHECK (slot >= 0), seq int8 NOT NULL, fp bytea NOT NULL, verdict int2 NOT NULL, observed int8 NOT NULL, PRIMARY KEY(writer, slot));";
+/// Why an ordinary open failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Open {
+    /// A pre-release receipt-era dataset.
+    ReceiptEra,
+    /// Any other admission failure.
+    Failed(Failure),
+}
+impl From<Failure> for Open {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
+    }
+}
 fn db(_: crate::pgwire::Error) -> Failure {
     Failure::Unavailable
 }
 fn exact<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], Failure> {
     bytes.try_into().map_err(|_| Failure::Corrupt)
-}
-fn number(bytes: Vec<u8>) -> Result<u64, Failure> {
-    Ok(u64::from_le_bytes(exact(bytes)?))
 }
 fn locator(address: &Address) -> [u8; 32] {
     let mut bytes = Vec::with_capacity(16 + address.key.len());
@@ -101,14 +116,45 @@ async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
     }
     Ok(tx)
 }
-pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<BackendInfo, Failure> {
+/// Whether the database holds a receipt-era (physical_version 1) dataset. Read before any
+/// admission so the refusal carries its explanation; any doubt answers false and leaves the
+/// ordinary admission path to refuse.
+pub(super) async fn receipt_era(s: &mut Session) -> bool {
+    let present = s
+        .client()
+        .query_one(
+            "SELECT pg_catalog.to_regclass('busbar_persistence_v4.metadata') IS NOT NULL",
+            &[],
+        )
+        .await
+        .ok()
+        .and_then(|row| row.try_get::<_, bool>(0).ok())
+        .unwrap_or(false);
+    if !present {
+        return false;
+    }
+    let Ok(rows) = s
+        .client()
+        .query("SELECT facts FROM busbar_persistence_v4.metadata", &[])
+        .await
+    else {
+        return false;
+    };
+    rows.len() == 1
+        && rows[0]
+            .try_get::<_, Vec<u8>>(0)
+            .ok()
+            .and_then(|facts| metadata::decode(&facts).ok())
+            .is_some_and(|info| info.physical_version == sdk_slot::RECEIPT_ERA_VERSION)
+}
+pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<BackendInfo, Open> {
     let mut tx = begin(s).await?;
     locks(&mut tx, true, &LockPlan::default()).await?;
     let exists: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='busbar_persistence_v4')", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
     if !exists {
         let nonempty: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE left(n.nspname,3)<>'pg_' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f','S'))", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
         if nonempty {
-            return Err(Failure::Refused);
+            return Err(Failure::Refused.into());
         }
         tx.batch_execute(SCHEMA).await.map_err(db)?;
         let row = tx.query_one("SELECT uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid())", &[]).await.map_err(db)?;
@@ -116,7 +162,7 @@ pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<Backe
             dataset: DatasetId(exact(row.try_get(0).map_err(db)?)?),
             atomic_domain: exact(row.try_get(1).map_err(db)?)?,
             clock_authority: exact(row.try_get(2).map_err(db)?)?,
-            physical_version: 1,
+            physical_version: PHYSICAL_VERSION,
             durability: Durability::Local,
         };
         let bytes = metadata::encode(info).map_err(|_| Failure::Corrupt)?;
@@ -129,9 +175,10 @@ pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<Backe
     }
     let foreign: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE left(n.nspname,3)<>'pg_' AND n.nspname NOT IN ('information_schema','busbar_persistence_v4') AND c.relkind IN ('r','p','v','m','f','S'))", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
     if foreign && !allow_legacy {
-        return Err(Failure::Refused);
+        return Err(Failure::Refused.into());
     }
-    validate_schema(tx.client()).await?;
+    // The physical version is read before the schema check: a receipt-era dataset has a
+    // different table set, and its refusal names it rather than calling it corrupt.
     let rows = tx
         .query(
             "SELECT singleton, facts FROM busbar_persistence_v4.metadata",
@@ -140,13 +187,17 @@ pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<Backe
         .await
         .map_err(db)?;
     if rows.len() != 1 || !rows[0].try_get::<_, bool>(0).map_err(db)? {
-        return Err(Failure::Corrupt);
+        return Err(Failure::Corrupt.into());
     }
     let bytes: Vec<u8> = rows[0].try_get(1).map_err(db)?;
     let info = metadata::decode(&bytes).map_err(|_| Failure::Corrupt)?;
-    if info.physical_version != 1 || info.durability != Durability::Local {
-        return Err(Failure::Refused);
+    if info.physical_version == sdk_slot::RECEIPT_ERA_VERSION {
+        return Err(Open::ReceiptEra);
     }
+    if info.physical_version != PHYSICAL_VERSION || info.durability != Durability::Local {
+        return Err(Failure::Refused.into());
+    }
+    validate_schema(tx.client()).await?;
     tx.commit().await.map_err(db)?;
     super::lifecycle::establish_origin(s, info).await?;
     Ok(info)
@@ -156,16 +207,16 @@ pub(super) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
     let expected = [
         ("metadata", "singleton", "bool"),
         ("metadata", "facts", "bytea"),
-        ("receipts", "writer", "bytea"),
-        ("receipts", "operation", "bytea"),
-        ("receipts", "fingerprint", "bytea"),
-        ("receipts", "epoch", "bytea"),
-        ("receipts", "observed", "bytea"),
-        ("receipts", "result", "bytea"),
         ("records", "locator", "bytea"),
         ("records", "namespace", "bytea"),
         ("records", "key", "bytea"),
         ("records", "value", "bytea"),
+        ("slots", "writer", "bytea"),
+        ("slots", "slot", "int4"),
+        ("slots", "seq", "int8"),
+        ("slots", "fp", "bytea"),
+        ("slots", "verdict", "int2"),
+        ("slots", "observed", "int8"),
     ];
     if rows.len() != expected.len() {
         return Err(Failure::Corrupt);
@@ -183,8 +234,9 @@ pub(super) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
     let expected = [
         ("metadata", "CHECK (singleton)"),
         ("metadata", "PRIMARY KEY (singleton)"),
-        ("receipts", "PRIMARY KEY (writer, operation)"),
         ("records", "PRIMARY KEY (locator)"),
+        ("slots", "CHECK ((slot >= 0))"),
+        ("slots", "PRIMARY KEY (writer, slot)"),
     ];
     if constraints.len() != expected.len() {
         return Err(Failure::Corrupt);
@@ -384,31 +436,173 @@ pub(super) async fn scan(
     tx.commit().await.map_err(db)?;
     Ok(page)
 }
+/// A locked slot row. A first-use placeholder has `seq == 0` and records nothing.
+struct Locked {
+    seq: u64,
+    row: Option<sdk_slot::SlotRow>,
+}
+/// Step 1: read and lock the slot row.
+async fn slot_row(
+    tx: &mut Transaction<'_>,
+    writer: [u8; 16],
+    slot: i32,
+) -> Result<Option<Locked>, Failure> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT seq,fp,verdict,observed FROM busbar_persistence_v4.slots WHERE writer=$1 AND slot=$2 FOR UPDATE",
+            &[&&writer[..], &slot],
+        )
+        .await
+        .map_err(db)?
+    else {
+        return Ok(None);
+    };
+    let seq: i64 = row.try_get(0).map_err(db)?;
+    let seq = u64::try_from(seq).map_err(|_| Failure::Corrupt)?;
+    if seq == 0 {
+        return Ok(Some(Locked { seq, row: None }));
+    }
+    let fp: Vec<u8> = row.try_get(1).map_err(db)?;
+    let verdict: i16 = row.try_get(2).map_err(db)?;
+    let observed: i64 = row.try_get(3).map_err(db)?;
+    Ok(Some(Locked {
+        seq,
+        row: Some(sdk_slot::SlotRow {
+            seq,
+            fp: exact(fp)?,
+            verdict: Verdict::from_u8(u8::try_from(verdict).map_err(|_| Failure::Corrupt)?)?,
+            observed: u64::try_from(observed).map_err(|_| Failure::Corrupt)?,
+        }),
+    }))
+}
+/// Step 6: record an evaluated verdict in the locked slot row.
+async fn record(
+    tx: &mut Transaction<'_>,
+    writer: [u8; 16],
+    row: Option<(i32, i64)>,
+    fp: &[u8; 32],
+    verdict: Verdict,
+    observed_at: ClockObservation,
+) -> Result<(), Failure> {
+    let Some((slot, seq)) = row else {
+        return Ok(());
+    };
+    let observed = i64::try_from(observed_at.unix_seconds).map_err(|_| Failure::Corrupt)?;
+    let verdict = i16::from(verdict.to_u8());
+    let changed = tx
+        .execute(
+            "UPDATE busbar_persistence_v4.slots SET seq=$3,fp=$4,verdict=$5,observed=$6 WHERE writer=$1 AND slot=$2",
+            &[&&writer[..], &slot, &seq, &&fp[..], &verdict, &observed],
+        )
+        .await
+        .map_err(db)?;
+    if changed != 1 {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+/// A verdict that applied nothing: a slotted send records it and commits; a self-fenced
+/// send has no row and rolls back.
+async fn evaluated(
+    mut tx: Transaction<'_>,
+    writer: [u8; 16],
+    row: Option<(i32, i64)>,
+    fp: &[u8; 32],
+    verdict: Verdict,
+    observed_at: ClockObservation,
+    decision: Decision<Own>,
+) -> Result<Committed<Own>, Failure> {
+    if row.is_some() {
+        record(&mut tx, writer, row, fp, verdict, observed_at).await?;
+        tx.commit().await.map_err(|_| Failure::Unknown)?;
+    }
+    Ok(Committed {
+        observed_at,
+        decision,
+    })
+}
+/// The commit rule (STORE-TRANSACTIONS §2.5) in one READ COMMITTED transaction. STALE,
+/// replay, OPID_CONFLICT and FENCED write nothing: their transaction is dropped, which
+/// rolls it back when the session is released.
 pub(super) async fn commit(
     s: &mut Session,
     info: BackendInfo,
     prepared: PreparedCandidate<Own>,
+    slot: CommitSlot,
 ) -> Result<Committed<Own>, Failure> {
     let c = prepared.candidate();
     if c.id.dataset != info.dataset {
         return Err(Failure::Refused);
     }
+    // The slot is below MAX_SLOTS, so it fits int4; a sequence beyond int8 cannot be recorded.
+    let row = match slot.slot() {
+        Some(index) => Some((
+            i32::try_from(index).map_err(|_| Failure::Refused)?,
+            i64::try_from(slot.seq()).map_err(|_| Failure::Refused)?,
+        )),
+        None => None,
+    };
+    let fp = prepared.fingerprint();
+    let writer_id = c.id.writer;
     let mut tx = begin(s).await?;
     let plan = LockPlan::candidate(c);
     locks(&mut tx, control::initialization(c, info.dataset), &plan).await?;
     bind(&mut tx, info).await?;
-    if let Some(row)=tx.query_opt("SELECT fingerprint,epoch,observed,result FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2",&[&&c.id.writer[..],&&c.id.operation[..]]).await.map_err(db)?{
-        let fp=exact::<32>(row.try_get(0).map_err(db)?)?;let epoch=number(row.try_get(1).map_err(db)?)?;let observed_at=ClockObservation{authority:info.clock_authority,unix_seconds:number(row.try_get(2).map_err(db)?)?};
-        let result=held(row.try_get(3).map_err(db)?);
-        let decision=if fp==prepared.fingerprint() && epoch==c.id.execution_epoch{Decision::Applied(result)}else{Decision::OpIdConflict};
-        tx.commit().await.map_err(db)?;return Ok(Committed{observed_at,decision})
+    // Steps 1-3: the slot row precedes fences. A missing row counts as seq 0.
+    if let Some((index, _)) = row {
+        let current = match slot_row(&mut tx, writer_id, index).await? {
+            Some(current) => current,
+            None => {
+                // A concurrent first use blocks here on the in-progress tuple; the
+                // re-select (a new statement snapshot) then sees its committed row.
+                tx.execute(
+                    "INSERT INTO busbar_persistence_v4.slots VALUES($1,$2,0,'\\x',0,0) ON CONFLICT DO NOTHING",
+                    &[&&writer_id[..], &index],
+                )
+                .await
+                .map_err(db)?;
+                slot_row(&mut tx, writer_id, index)
+                    .await?
+                    .ok_or(Failure::Corrupt)?
+            }
+        };
+        let seq = slot.seq();
+        if seq < current.seq {
+            let observed_at = observation(&mut tx, info).await?;
+            return Ok(Committed {
+                observed_at,
+                decision: Decision::Stale,
+            });
+        }
+        if seq == current.seq {
+            let recorded = current.row.ok_or(Failure::Corrupt)?;
+            if recorded.fp != fp {
+                let observed_at = observation(&mut tx, info).await?;
+                return Ok(Committed {
+                    observed_at,
+                    decision: Decision::OpIdConflict,
+                });
+            }
+            // The in-doubt op's own retry replays its recorded verdict and observation.
+            let (decision, observed_at) = recorded.replay(info.clock_authority);
+            return Ok(Committed {
+                observed_at,
+                decision,
+            });
+        }
     }
+    // Step 4: fence. A missing root or writer row is not admitted.
     let root = get(&mut tx, &control_address(control::DATASET_KEY), true).await?;
     let initializing = if root.is_none() && control::initialization(c, info.dataset) {
-        tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.receipts IN EXCLUSIVE MODE").await.map_err(db)?;
-        let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.receipts)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
+        tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.slots IN EXCLUSIVE MODE").await.map_err(db)?;
+        let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.slots)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
         if !empty {
-            return Err(Failure::Refused);
+            // An evaluated answer, as every store gives it: this send applied nothing.
+            let observed_at = observation(&mut tx, info).await?;
+            return Ok(Committed {
+                observed_at,
+                decision: Decision::Fenced,
+            });
         }
         true
     } else {
@@ -450,18 +644,25 @@ pub(super) async fn commit(
             let observed_at = observation(&mut tx, info).await?;
             return Ok(Committed {
                 observed_at,
-                decision: Decision::ExpiredUnknown,
+                decision: Decision::Fenced,
             });
         }
     }
-    // Share locks survive until COMMIT. Retirement's UPDATE must wait for these
-    // admitted transactions before its durable floor can establish an age proof.
+    // Share locks survive until COMMIT. A closing writer transition must wait for these
+    // admitted transactions before it deletes the writer's slot rows.
+    // Step 5: time guard, then predicates; every evaluated verdict is recorded (step 6).
     let observed_at = observation(&mut tx, info).await?;
     if c.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
-        return Ok(Committed {
+        return evaluated(
+            tx,
+            writer_id,
+            row,
+            &fp,
+            Verdict::TimeGuard,
             observed_at,
-            decision: Decision::TimeGuardFailed { observed_at },
-        });
+            Decision::TimeGuardFailed { observed_at },
+        )
+        .await;
     }
     for p in &c.predicates {
         let value = get(&mut tx, &p.address, false).await?;
@@ -473,13 +674,21 @@ pub(super) async fn commit(
             _ => false,
         };
         if !matches {
-            return Ok(Committed {
+            return evaluated(
+                tx,
+                writer_id,
+                row,
+                &fp,
+                Verdict::Conflict,
                 observed_at,
-                decision: Decision::ConditionConflict,
-            });
+                Decision::ConditionConflict,
+            )
+            .await;
         }
     }
     let mut namespaces = BTreeSet::new();
+    // Step 7: writers this transaction closes (retired_through == admitted_through).
+    let mut closed = Vec::new();
     for m in &c.mutations {
         let namespace = match m {
             Mutation::Put { address, .. } | Mutation::Delete(address) => address.namespace,
@@ -514,6 +723,13 @@ pub(super) async fn commit(
                         .map(|p| p.expose_own(&Own::here()).as_slice()),
                     value.expose_own(&Own::here()),
                 )?;
+            }
+            if let control::Key::Writer(id) = key {
+                if control::Writer::decode(value.expose_own(&Own::here()))
+                    .is_some_and(|w| w.retired_through == w.admitted_through)
+                {
+                    closed.push(id);
+                }
             }
         }
         namespaces.insert(namespace);
@@ -553,82 +769,22 @@ pub(super) async fn commit(
     for (ns, generation) in advances {
         put(&mut tx, &generation_address(ns), &generation.to_le_bytes()).await?;
     }
-    let fp = prepared.fingerprint();
-    let epoch = c.id.execution_epoch.to_le_bytes();
-    let now = observed_at.unix_seconds.to_le_bytes();
-    tx.execute("INSERT INTO busbar_persistence_v4.receipts(writer,operation,fingerprint,epoch,observed,result) VALUES($1,$2,$3,$4,$5,$6)",&[&&c.id.writer[..],&&c.id.operation[..],&&fp[..],&&epoch[..],&&now[..],&c.result.expose_own(&Own::here()).as_slice()]).await.map_err(db)?;
-    tx.commit().await.map_err(|_| Failure::Unknown)?;
-    Ok(Committed {
-        observed_at,
-        decision: Decision::Applied(held(c.result.expose_own(&Own::here()).clone())),
-    })
-}
-/// Separate best-effort maintenance; its failure never changes an Applied reply.
-/// Observe only floors from a fresh transaction after the effects' durable commit.
-pub(super) async fn maintain(
-    s: &mut Session,
-    info: BackendInfo,
-    horizons: &Horizons,
-) -> Result<(), Failure> {
-    if super::lifecycle::pin_receipts(s).await? {
-        return Ok(());
-    }
-    use std::time::Instant;
-    let mut tx = begin(s).await?;
-    let mut plan = LockPlan::default();
-    plan.namespace(control::NAMESPACE.0, false);
-    locks(&mut tx, false, &plan).await?;
-    bind(&mut tx, info).await?;
-    let rows = tx
-        .query(
-            "SELECT key FROM busbar_persistence_v4.records WHERE namespace=$1",
-            &[&&control::NAMESPACE.0[..]],
+    record(&mut tx, writer_id, row, &fp, Verdict::Applied, observed_at).await?;
+    // Closure deletes the closed writer's rows, serialized by the exclusive control-namespace
+    // lock and the writer row share locks of its admitted transactions.
+    for id in closed {
+        tx.execute(
+            "DELETE FROM busbar_persistence_v4.slots WHERE writer=$1",
+            &[&&id[..]],
         )
         .await
         .map_err(db)?;
-    for row in rows {
-        let key: Vec<u8> = row.try_get(0).map_err(db)?;
-        let Some(control::Key::Writer(writer)) = control::Key::decode(&key) else {
-            continue;
-        };
-        let value = get(&mut tx, &control_address(&key), true)
-            .await?
-            .ok_or(Failure::Corrupt)?;
-        let floor = control::Writer::decode(value.expose_own(&Own::here()))
-            .ok_or(Failure::Corrupt)?
-            .retired_through;
-        let collectible = {
-            let now = Instant::now();
-            let mut cache = horizons.lock().map_err(|_| Failure::Corrupt)?;
-            cache
-                .entry(writer)
-                .or_insert_with(|| Horizon::new(floor, now))
-                .observe(floor, now)?
-        };
-        if collectible == 0 {
-            continue;
-        }
-        let floor_bytes = collectible.to_le_bytes();
-        // Compare unsigned little-endian epochs by bytes from most significant
-        // to least significant, before LIMIT. Active epochs never hide old rows.
-        let receipts=tx.query("SELECT operation,epoch FROM busbar_persistence_v4.receipts WHERE writer=$1 AND ROW(get_byte(epoch,7),get_byte(epoch,6),get_byte(epoch,5),get_byte(epoch,4),get_byte(epoch,3),get_byte(epoch,2),get_byte(epoch,1),get_byte(epoch,0)) <= ROW(get_byte($2::bytea,7),get_byte($2::bytea,6),get_byte($2::bytea,5),get_byte($2::bytea,4),get_byte($2::bytea,3),get_byte($2::bytea,2),get_byte($2::bytea,1),get_byte($2::bytea,0)) LIMIT 1000", &[&&writer[..], &&floor_bytes[..]]).await.map_err(db)?;
-        for receipt in receipts {
-            let operation = exact::<16>(receipt.try_get(0).map_err(db)?)?;
-            let epoch = number(receipt.try_get(1).map_err(db)?)?;
-            if epoch == 0 {
-                return Err(Failure::Corrupt);
-            }
-            if epoch <= collectible {
-                tx.execute(
-                    "DELETE FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2",
-                    &[&&writer[..], &&operation[..]],
-                )
-                .await
-                .map_err(db)?;
-            }
-        }
     }
-    tx.commit().await.map_err(db)
+    tx.commit().await.map_err(|_| Failure::Unknown)?;
+    Ok(Committed {
+        observed_at,
+        decision: Decision::Applied(held(Vec::new())),
+    })
 }
 
 async fn bind(tx: &mut Transaction<'_>, info: BackendInfo) -> Result<(), Failure> {
@@ -738,14 +894,6 @@ mod tests {
                 .get(&namespace_lock(control::NAMESPACE.0)),
             Some(&true)
         );
-    }
-    #[test]
-    fn exact_unsigned_framing() {
-        for n in [0, 1, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX] {
-            assert_eq!(number(n.to_le_bytes().to_vec()), Ok(n))
-        }
-        assert_eq!(number(vec![0; 7]), Err(Failure::Corrupt));
-        assert_eq!(number(vec![0; 9]), Err(Failure::Corrupt));
     }
     #[test]
     fn locator_uses_full_binary_address() {

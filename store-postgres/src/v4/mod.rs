@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Normal primitive PostgreSQL door. Legacy decoding remains separate.
 use crate::{ConnectionSettings, Session};
-use busbar_contract::abi::sdk::store::v4::backend::{Backend as NativeBackend, Committed};
-use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
+use busbar_contract::abi::sdk::store::v4::backend::{
+    Backend as NativeBackend, CommitSlot, Committed,
+};
 use busbar_contract::abi::sdk::store::wire::{drive_kept, Body};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::*;
 use busbar_contract::redacted::Secret;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-type Horizons = Arc<Mutex<HashMap<[u8; 16], Horizon>>>;
+use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 mod lifecycle;
 mod native;
@@ -19,7 +18,6 @@ struct Backend {
     store: ConnectionSettings,
     info: Arc<OnceLock<BackendInfo>>,
     own: Own,
-    horizons: Horizons,
     lifecycle: Arc<lifecycle::NativeLifecycle>,
     opened: Arc<AtomicBool>,
 }
@@ -61,7 +59,6 @@ impl NativeBackend for Backend {
             store: crate::settings::parse(settings, secrets)?,
             info: Arc::new(OnceLock::new()),
             own: Own::here(),
-            horizons: Arc::default(),
             lifecycle: Arc::new(lifecycle::NativeLifecycle::new()),
             opened: Arc::new(AtomicBool::new(false)),
         })
@@ -74,10 +71,14 @@ impl NativeBackend for Backend {
             op,
             "postgres v4 connection unavailable".to_string(),
             |s| {
+                if native::receipt_era(&mut s).await {
+                    return Err(refusal(native::Open::ReceiptEra));
+                }
                 let allow = lifecycle::admit(&mut s, None)
                     .await
                     .map_err(|_| "postgres v4 admission refused".to_string())?;
                 match native::connect(&mut s, allow).await {
+                    Err(error) => Err(refusal(error)),
                     Ok(value) => {
                         if let Some(old) = info.get() {
                             if *old != value {
@@ -89,7 +90,6 @@ impl NativeBackend for Backend {
                         opened.store(true, Ordering::Release);
                         Ok(())
                     }
-                    Err(_) => Err("postgres v4 admission refused".into()),
                 }
             }
         )
@@ -110,6 +110,9 @@ impl NativeBackend for Backend {
             op,
             "postgres v4 connection unavailable".to_string(),
             |s| {
+                if native::receipt_era(&mut s).await {
+                    return Err(refusal(native::Open::ReceiptEra));
+                }
                 lifecycle
                     .verify_open(&mut s)
                     .await
@@ -117,9 +120,7 @@ impl NativeBackend for Backend {
                 let allow = lifecycle::admit(&mut s, Some(&binding))
                     .await
                     .map_err(|_| "postgres v4 prepared binding refused".to_string())?;
-                let value = native::connect(&mut s, allow)
-                    .await
-                    .map_err(|_| "postgres v4 admission refused".to_string())?;
+                let value = native::connect(&mut s, allow).await.map_err(refusal)?;
                 if info.get().is_some_and(|old| *old != value) {
                     return Err("postgres v4 identity changed".into());
                 }
@@ -192,54 +193,34 @@ impl NativeBackend for Backend {
         &self,
         op: &mut Op<'_>,
         request: &PreparedCandidate<Own>,
+        slot: CommitSlot,
     ) -> Step<Result<Committed<Own>, Failure>> {
         let request = request.clone();
         let info = self.info();
-        let horizons = self.horizons.clone();
+        // A native error before COMMIT rolled the whole transaction back: a definitive refusal.
+        let refused = |error: Failure| {
+            if error == Failure::Unavailable {
+                Failure::Refused
+            } else {
+                error
+            }
+        };
         if !self.opened.load(Ordering::Acquire) {
             return self
                 .lifecycle
                 .target(op, self.store.shared(), move |s, info| {
                     Box::pin(async move {
-                        let result = native::commit(s, info, request).await.map_err(|error| {
-                            if error == Failure::Unavailable {
-                                Failure::Refused
-                            } else {
-                                error
-                            }
-                        });
-                        if matches!(
-                            &result,
-                            Ok(Committed {
-                                decision: Decision::Applied(_),
-                                ..
-                            })
-                        ) {
-                            let _ = native::maintain(s, info, &horizons).await;
-                        }
-                        result
+                        native::commit(s, info, request, slot)
+                            .await
+                            .map_err(refused)
                     })
                 });
         }
-        connection!(self, op, Failure::Unknown, |s| {
-            let result = native::commit(&mut s, info, request).await.map_err(|e| {
-                if e == Failure::Unavailable {
-                    Failure::Refused
-                } else {
-                    e
-                }
-            });
-            if matches!(
-                &result,
-                Ok(Committed {
-                    decision: Decision::Applied(_),
-                    ..
-                })
-            ) {
-                let _ = native::maintain(&mut s, info, &horizons).await;
-            }
-            result
-        })
+        connection!(self, op, Failure::Unknown, |s| native::commit(
+            &mut s, info, request, slot
+        )
+        .await
+        .map_err(refused))
     }
     fn clock(
         &self,
@@ -266,6 +247,15 @@ busbar_contract::statement_extensions!(EXTENSIONS: [
 busbar_contract::store_v4_door!(Backend, crate::NAME, env!("CARGO_PKG_VERSION"), 64, needs: crate::settings::NEEDS,
     extensions: EXTENSIONS,
     settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("../settings.schema.json")));
+/// The open refusal the loader's store refusal diagnostic carries.
+fn refusal(error: native::Open) -> String {
+    match error {
+        native::Open::ReceiptEra => {
+            busbar_contract::abi::sdk::store::v4::slot::RECEIPT_ERA_REFUSAL.into()
+        }
+        native::Open::Failed(_) => "postgres v4 admission refused".into(),
+    }
+}
 fn held(bytes: Vec<u8>) -> Secret<Vec<u8>, Own> {
     let mut bytes = Zeroizing::new(bytes);
     Secret::held(std::mem::take(&mut *bytes))
