@@ -330,7 +330,7 @@ pub fn initialize(store: &LoadedPersistence) {
     .unwrap();
     assert!(control::initialization(&candidate, store.info().dataset));
     assert!(matches!(
-        run(store.commit_test(candidate)).unwrap(),
+        run(store.commit_for_test(candidate)).unwrap(),
         Decision::Applied(_)
     ));
 }
@@ -340,7 +340,7 @@ pub fn commit(
     predicates: Vec<Predicate>,
     mutations: Vec<Mutation>,
 ) -> Decision {
-    run(store.commit_test(prepare(store, operation, predicates, mutations))).unwrap()
+    run(store.commit_for_test(prepare(store, operation, predicates, mutations))).unwrap()
 }
 pub fn present(store: &LoadedPersistence, at: Address) -> bool {
     match run(store.read(Arc::new(Read {
@@ -363,4 +363,25 @@ pub fn raw_value(url: &str, at: &Address) -> Option<Vec<u8>> {
         )
         .unwrap()
         .map(|row| row.get(0))
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }
