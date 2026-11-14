@@ -21,50 +21,53 @@ fn test_secret(tag: &str) -> String {
 fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
     let s = test_secret("dsn");
     for (dsn, expected) in [
-        (format!("postgres://user:{s}@host:5432/db"), s.clone()),
+        (format!("postgres://user:{s}@127.0.0.1:5432/db"), s.clone()),
         (
-            format!("postgresql://u:{s}%40ss@host/db"),
+            format!("postgresql://u:{s}%40ss@127.0.0.1/db"),
             format!("{s}@ss"),
         ),
-        (format!("host=db user=u password={s} dbname=x"), s.clone()),
         (
-            format!("host = db user = u password = {s} dbname = x"),
+            format!("host=127.0.0.1 user=u password={s} dbname=x"),
             s.clone(),
         ),
         (
-            format!("host=db password='{s} quoted' user=u"),
+            format!("host = 127.0.0.1 user = u password = {s} dbname = x"),
+            s.clone(),
+        ),
+        (
+            format!("host=127.0.0.1 password='{s} quoted' user=u"),
             format!("{s} quoted"),
         ),
         (
-            format!("postgres://user@host:5432/db?password={s}"),
+            format!("postgres://user@127.0.0.1:5432/db?password={s}"),
             s.clone(),
         ),
         (
-            format!("postgres://user@host:5432/db?connect_timeout=10&password={s}"),
+            format!("postgres://user@127.0.0.1:5432/db?connect_timeout=10&password={s}"),
             s.clone(),
         ),
         (
-            format!("postgres://u:{s}@host/db?options=label@other"),
+            format!("postgres://u:{s}@127.0.0.1/db?options=label@other"),
             s.clone(),
         ),
         (
-            format!(r"host=db user=u password='{s}\' and\\slash'"),
+            format!(r"host=127.0.0.1 user=u password='{s}\' and\\slash'"),
             format!("{s}' and\\slash"),
         ),
         (
-            format!(r"host=db user=u password={s}\ space"),
+            format!(r"host=127.0.0.1 user=u password={s}\ space"),
             format!("{s} space"),
         ),
         (
-            format!("host=db user=u password='{s}  spaces'"),
+            format!("host=127.0.0.1 user=u password='{s}  spaces'"),
             format!("{s}  spaces"),
         ),
         (
-            format!("host=db user=u password='{s}?password=after'"),
+            format!("host=127.0.0.1 user=u password='{s}?password=after'"),
             format!("{s}?password=after"),
         ),
         (
-            format!("host=db user=u password='{s}://u:x@host'"),
+            format!("host=127.0.0.1 user=u password='{s}://u:x@host'"),
             format!("{s}://u:x@host"),
         ),
     ] {

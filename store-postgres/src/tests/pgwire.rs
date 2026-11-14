@@ -809,12 +809,13 @@ fn native_database_error_debug_redacts_source_values() {
 /// S19): two hex digits after every `%`, UTF-8 after decoding, and `+` stays a plus.
 #[test]
 fn url_parts_percent_decode_strictly() {
-    let c = Config::parse("postgres://a%2Fb@h%2Dx/d%20b?application_name=a%2Bb+c").unwrap();
+    let c = Config::parse("postgres://a%2Fb@h%2Dx/d%20b?application_name=a%2Bb+c&sslmode=require")
+        .unwrap();
     assert_eq!(c.user, "a/b");
     assert_eq!(c.targets()[0].1, "h-x:5432");
     assert_eq!(c.dbname.as_deref(), Some("d b"));
     assert_eq!(c.application_name.as_deref(), Some("a+b+c"));
-    let c = Config::parse("postgres://u@h/%64%62").unwrap();
+    let c = Config::parse("postgres://u@h/%64%62?sslmode=require").unwrap();
     assert_eq!(c.dbname.as_deref(), Some("db"));
     for text in [
         "postgres://a%2@h/d",
