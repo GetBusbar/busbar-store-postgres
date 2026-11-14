@@ -623,24 +623,3 @@ fn trust_state_survives_an_unload_and_reload_over_the_real_plugin_abi() {
     assert!(common::present(&direct, demoted));
     assert!(common::present(&direct, nonce));
 }
-
-/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
-/// the loaded backend directly commits with the dev-only test key.
-trait CommitForTest {
-    fn commit_for_test(
-        &self,
-        candidate: busbar_contract::persistence::PreparedCandidate,
-    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
-}
-
-impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
-    fn commit_for_test(
-        &self,
-        candidate: busbar_contract::persistence::PreparedCandidate,
-    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
-        self.commit(
-            candidate,
-            busbar_contract::persistence::CommitKey::for_tests(),
-        )
-    }
-}
