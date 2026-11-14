@@ -3,7 +3,6 @@
 //! The other host services are deliberately unavailable to this store.
 use busbar_contract::services::*;
 pub struct PostgresClock;
-#[allow(unused_variables)]
 impl HostServices for PostgresClock {
     fn now(&self) -> Reading {
         Reading {

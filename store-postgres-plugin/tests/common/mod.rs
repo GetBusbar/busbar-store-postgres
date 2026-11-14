@@ -6,8 +6,6 @@
 //! loader's `load_dropped`, which resolves `busbar_plugin_door` and admits it against the Statement
 //! the signed manifest would carry).
 
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -164,7 +162,6 @@ pub const E2E_RELEASE_PUBKEY: &str =
 pub const E2E_RELEASE_PRIVKEY: &str =
     "290f2453f236650ab21b85a95d49b9dab088518e829e4d524b01e441636ab327";
 
-#[allow(dead_code)]
 pub(crate) mod temp_db;
 
 #[path = "../../../store-postgres/tests-support/postgres_clock.rs"]
