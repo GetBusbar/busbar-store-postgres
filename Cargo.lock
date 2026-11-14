@@ -456,6 +456,7 @@ dependencies = [
  "foldhash",
  "getrandom 0.3.4",
  "jsonschema",
+ "percent-encoding",
  "postgres",
  "postgres-protocol",
  "postgres-types",

@@ -76,6 +76,7 @@ mod saslprep;
     )
 )]
 mod wire;
+pub(crate) use decode::well_formed;
 pub(crate) use policy::{PgAuth, RequireAuth};
 pub(crate) use wire::pg_scram_nonce;
 
@@ -228,3 +229,5 @@ impl<'de> serde::Deserialize<'de> for PostgresUrl {
 
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod decode_tests;
