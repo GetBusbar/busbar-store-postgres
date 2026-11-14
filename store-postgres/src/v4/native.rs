@@ -94,14 +94,10 @@ pub(super) static BEGIN_TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
     #[cfg(test)]
     let start = crate::pgwire::SENDS.load(std::sync::atomic::Ordering::Relaxed);
-    let mut tx = s.client().transaction().await.map_err(db)?;
-    tx.batch_execute(
-        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on",
-    )
-    .await
-    .map_err(db)?;
-    let row = tx.query_one("SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'", &[]).await.map_err(db)?;
-    if !row.try_get::<_, bool>(0).map_err(db)? {
+    // One simple query: isolation, timeouts, synchronous commit and the durability check, so
+    // the check runs on every transaction at no round trip of its own, before any lock.
+    let (tx, durable) = s.client().begin_checked("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; SET LOCAL idle_in_transaction_session_timeout = '60s'; SET LOCAL synchronous_commit = on; SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'").await.map_err(db)?;
+    if !durable {
         return Err(Failure::Refused);
     }
     #[cfg(test)]
