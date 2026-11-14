@@ -100,7 +100,7 @@ impl Config {
         let mut c = Config {
             endpoints: Vec::new(),
             user: String::new(),
-            credentials: captured,
+            credentials: std::sync::Arc::new(captured),
             dbname: None,
             application_name: None,
             options: None,
