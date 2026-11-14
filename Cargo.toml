@@ -160,5 +160,9 @@ sonic-number = "=0.1.3"
 ulid = "1"
 
 [patch.crates-io]
-# Preserve caller-owned wiping allocations in PostgreSQL backend message slices.
-postgres-protocol = { path = "vendor/postgres-protocol" }
+# Preserve caller-owned wiping allocations in PostgreSQL backend message slices: postgres-protocol
+# 0.6.12 plus Message::parse_owned(Bytes) (DEPENDENCY-LADDER F10), upstream PR pending.
+postgres-protocol = { git = "https://github.com/MattJackson/rust-postgres", rev = "a0a2f6f8f7f3d23dd5204c06ff56768dc75bb3f2" }
+# SASLprep into a caller buffer that wipes every intermediate (DEPENDENCY-LADDER F13), on top of the
+# X.520 mapping fix busbar's root builds stringprep with; upstream PR pending.
+stringprep = { git = "https://github.com/MattJackson/rust-stringprep", rev = "3a2dd2cc8e3d828f5fa55d0267d7a98e9ae5c786" }

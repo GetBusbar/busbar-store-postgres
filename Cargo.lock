@@ -469,7 +469,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "unicode-normalization",
  "zeroize",
 ]
 
@@ -1733,6 +1732,7 @@ dependencies = [
 [[package]]
 name = "postgres-protocol"
 version = "0.6.12"
+source = "git+https://github.com/MattJackson/rust-postgres?rev=a0a2f6f8f7f3d23dd5204c06ff56768dc75bb3f2#a0a2f6f8f7f3d23dd5204c06ff56768dc75bb3f2"
 dependencies = [
  "base64 0.22.1",
  "byteorder",
@@ -2460,12 +2460,12 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "stringprep"
 version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
+source = "git+https://github.com/MattJackson/rust-stringprep?rev=3a2dd2cc8e3d828f5fa55d0267d7a98e9ae5c786#3a2dd2cc8e3d828f5fa55d0267d7a98e9ae5c786"
 dependencies = [
  "unicode-bidi",
  "unicode-normalization",
  "unicode-properties",
+ "zeroize",
 ]
 
 [[package]]
