@@ -624,12 +624,7 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            // A server failure keeps its own fields, read once from its ErrorResponse: valid UTF-8
-            // is copied once into the field's String; a lossy read already is that String.
-            let mut v = zeroize::Zeroizing::new(match String::from_utf8_lossy(f.value_bytes()) {
-                std::borrow::Cow::Borrowed(text) => String::from(text),
-                std::borrow::Cow::Owned(text) => text,
-            });
+            let mut v = zeroize::Zeroizing::new(crate::cold::lossy(f.value_bytes()));
             match f.type_() {
                 b'S' => {
                     zeroize::Zeroize::zeroize(&mut e.severity);
@@ -737,7 +732,7 @@ impl Error {
     /// A connect failure (the host's connector could not reach the server).
     #[must_use]
     pub fn connect(cause: impl fmt::Display) -> Self {
-        Self::new(Kind_::Connect(owned_text(&cause)))
+        Self::new(Kind_::Connect(crate::cold::rendered(&cause)))
     }
 }
 
@@ -775,25 +770,28 @@ pub(crate) fn owned_text(text: &(impl fmt::Display + ?Sized)) -> String {
 }
 
 fn parse_err(e: impl fmt::Display) -> Error {
-    Error::new(Kind_::Parse(owned_text(&e)))
+    Error::new(Kind_::Parse(crate::cold::rendered(&e)))
 }
 
 fn io_err(e: impl fmt::Display) -> Error {
-    Error::new(Kind_::Io(owned_text(&e)))
+    Error::new(Kind_::Io(crate::cold::rendered(&e)))
 }
 
 fn tls_err(e: impl fmt::Display) -> Error {
-    Error::new(Kind_::Tls(owned_text(&e)))
+    Error::new(Kind_::Tls(crate::cold::rendered(&e)))
 }
 
 /// A parameter that could not be written: its position and why.
 fn to_sql_err(i: usize, why: impl fmt::Display) -> Error {
-    Error::new(Kind_::ToSql(i, owned_text(&why)))
+    Error::new(Kind_::ToSql(i, crate::cold::rendered(&why)))
 }
 
 /// A column that could not be read as asked: its name and why.
 fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
-    Error::new(Kind_::FromSql(String::from(name), owned_text(&why)))
+    Error::new(Kind_::FromSql(
+        crate::cold::owned(name),
+        crate::cold::rendered(&why),
+    ))
 }
 
 /// A result column.
@@ -842,7 +840,7 @@ impl Row {
     /// Column `idx` as `T`.
     pub fn try_get<'a, I: RowIndex, T: FromSql<'a>>(&'a self, idx: I) -> Result<T, Error> {
         let Some(i) = idx.index(&self.columns) else {
-            return Err(Error::new(Kind_::Column(owned_text(&idx))));
+            return Err(Error::new(Kind_::Column(crate::cold::rendered(&idx))));
         };
         let ty = &self.columns[i].type_;
         let name = &self.columns[i].name;
@@ -1032,7 +1030,7 @@ impl fmt::Debug for Client {
 }
 
 fn auth_err(why: impl fmt::Display) -> Error {
-    Error::new(Kind_::Authentication(owned_text(&why)))
+    Error::new(Kind_::Authentication(crate::cold::rendered(&why)))
 }
 
 /// Keep postgres-protocol's ordered, extension-free server-first grammar and its 100,000
@@ -1373,7 +1371,7 @@ impl Client {
 
     /// Whether the session is idle and whole: fit to be kept for the next op.
     #[must_use]
-    pub fn is_idle(&self) -> bool {
+    pub(crate) fn is_idle(&self) -> bool {
         self.at_ready && self.status == b'I' && !self.rollback_pending && self.buf.is_empty()
     }
 
@@ -1935,8 +1933,12 @@ fn type_of(oid: u32) -> Type {
     if let Some(ty) = Type::from_oid(oid) {
         return ty;
     }
-    // An unknown type is named once, when a statement using it is first prepared.
-    Type::new(owned_text(&oid), oid, Kind::Simple, String::new())
+    Type::new(
+        crate::cold::rendered(&oid),
+        oid,
+        Kind::Simple,
+        String::new(),
+    )
 }
 
 /// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
