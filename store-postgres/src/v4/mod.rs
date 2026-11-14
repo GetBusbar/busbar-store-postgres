@@ -7,9 +7,9 @@ use busbar_contract::abi::sdk::store::wire::{drive_kept, Body};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::*;
 use busbar_contract::redacted::Secret;
-use std::collections::HashMap;
+
 use std::sync::{Arc, Mutex, OnceLock};
-type Horizons = Arc<Mutex<HashMap<[u8; 16], Horizon>>>;
+type Horizons = Arc<Mutex<foldhash::HashMap<[u8; 16], Horizon>>>;
 use zeroize::Zeroizing;
 mod lifecycle;
 // busbar:request-path
@@ -231,7 +231,8 @@ impl NativeBackend for Backend {
                                 ..
                             })
                         ) {
-                            let _ = native::maintain(s, info, &horizons).await;
+                            let _ = native::maintain(s, info, &horizons, std::time::Instant::now())
+                                .await;
                         }
                         result
                     })
@@ -252,7 +253,7 @@ impl NativeBackend for Backend {
                     ..
                 })
             ) {
-                let _ = native::maintain(&mut s, info, &horizons).await;
+                let _ = native::maintain(&mut s, info, &horizons, std::time::Instant::now()).await;
             }
             result
         })

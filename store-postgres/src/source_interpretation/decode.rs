@@ -100,6 +100,39 @@ const KEYS: &[&str] = &[
     "deleted_at",
     "revision",
 ];
+/// `keys` in the released format: [`KEYS`] without `updated_at`.
+const RELEASED_KEYS: &[&str] = &[
+    "id",
+    "name",
+    "key_group",
+    "allowed_pools",
+    "labels",
+    "enabled",
+    "generation_hash",
+    "created_at",
+    "expires_at",
+    "deleted_at",
+    "revision",
+];
+/// `keys` in the dev formats: [`RELEASED_KEYS`] and the identity-binding columns.
+const DEV_KEYS: &[&str] = &[
+    "id",
+    "name",
+    "key_group",
+    "allowed_pools",
+    "labels",
+    "enabled",
+    "generation_hash",
+    "created_at",
+    "expires_at",
+    "deleted_at",
+    "revision",
+    "allowed_scopes_by_kind",
+    "idp_subject",
+    "binding_mode",
+    "minted_by",
+    "idp_provider",
+];
 const CREDENTIALS: &[&str] = &[
     "id",
     "key_id",
@@ -140,6 +173,22 @@ const METERING: &[&str] = &[
     "tokens_cache_read",
     "tokens_cache_write",
 ];
+/// `usage_metering` in the dev formats: [`METERING`] and `priced_from_ms`.
+const DEV_METERING: &[&str] = &[
+    "bucket",
+    "key_id",
+    "provider",
+    "model",
+    "key_group_at_use",
+    "pricing_version",
+    "requests",
+    "billable_requests",
+    "tokens_input",
+    "tokens_output",
+    "tokens_cache_read",
+    "tokens_cache_write",
+    "priced_from_ms",
+];
 const AUDIT: &[&str] = &[
     "seq",
     "ts",
@@ -155,7 +204,8 @@ struct Columns<'a, 'b> {
     unsigned: bool,
     decimal: bool,
     names: &'b [&'b str],
-    values: Vec<Cell<'a>>,
+    /// The row, read cell by cell where a column is asked for (its cells were validated once).
+    row: Row<'a>,
 }
 impl<'a, 'b> Columns<'a, 'b> {
     fn new(
@@ -177,15 +227,17 @@ impl<'a, 'b> Columns<'a, 'b> {
             unsigned,
             decimal: false,
             names,
-            values: row.cells().collect(),
+            row,
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        self.values[self
+        // busbar:expect(bp::state_scan, reason = "boot: the one-time 1.5.5 upgrade finds a column by name among a historical table's few validated columns")
+        let at = self
             .names
             .iter()
             .position(|n| *n == name)
-            .expect("validated columns")]
+            .expect("validated columns");
+        self.row.cells().nth(at).expect("validated columns")
     }
     fn bytes(&self, name: &str) -> Result<&'a [u8], Error> {
         match self.cell(name) {
@@ -194,9 +246,13 @@ impl<'a, 'b> Columns<'a, 'b> {
         }
     }
     fn text(&self, name: &str) -> Result<String, Error> {
-        std::str::from_utf8(self.bytes(name)?)
-            .map(str::to_owned)
-            .map_err(|_| Error::Type)
+        let text = std::str::from_utf8(self.bytes(name)?).map_err(|_| Error::Type)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the one-time 1.5.5 upgrade copies each historical text into its owned fact"
+        )]
+        let text = text.to_owned();
+        Ok(text)
     }
     fn optional_text(&self, name: &str) -> Result<Option<String>, Error> {
         if self.cell(name) == Cell::Null {
@@ -270,7 +326,12 @@ impl<'a, 'b> Columns<'a, 'b> {
         .into_iter()
         .zip(RESERVED_UNITS)
         {
-            values.insert(unit.to_owned(), self.quantity(column)?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: the one-time 1.5.5 upgrade names each historical token unit in its owned fact"
+            )]
+            let unit = unit.to_owned();
+            values.insert(unit, self.quantity(column)?);
         }
         Ok(values)
     }
@@ -312,8 +373,13 @@ pub fn decode<'a>(
             _ => &["kind", "id", "parent", "seq", "ts", "disposition", "body"],
         };
         Columns::new(false, columns, row, expected)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the one-time 1.5.5 upgrade names each archived row's table"
+        )]
+        let table = table.to_owned();
         return Ok(HistoricalRow::Opaque {
-            table: table.to_owned(),
+            table,
             original: row,
         });
     }
@@ -343,35 +409,12 @@ pub fn decode<'a>(
             _ => return Err(Error::Unsupported),
         }
     };
-    let adjusted;
     if dev && table == key_table {
-        adjusted = KEYS
-            .iter()
-            .copied()
-            .filter(|name| *name != "updated_at")
-            .chain([
-                "allowed_scopes_by_kind",
-                "idp_subject",
-                "binding_mode",
-                "minted_by",
-                "idp_provider",
-            ])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = DEV_KEYS;
     } else if dev && table == "usage_metering" {
-        adjusted = METERING
-            .iter()
-            .copied()
-            .chain(["priced_from_ms"])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = DEV_METERING;
     } else if table == key_table {
-        adjusted = KEYS
-            .iter()
-            .copied()
-            .filter(|name| *name != "updated_at")
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = RELEASED_KEYS;
     } else if table == "store_revision" {
         expected = &["only_row", "revision"];
     } else if table == "usage_windows" {
@@ -386,11 +429,16 @@ pub fn decode<'a>(
         } else {
             Some(c.json("allowed_pools")?)
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the one-time 1.5.5 upgrade lists each historical key's pools as its owned scopes"
+        )]
+        let allowed_scopes = pools.map(|v| v.into_iter().map(ScopeRef::pool).collect());
         let mut key = VirtualKey {
             id: c.text("id")?,
             generation_hash: c.text("generation_hash")?,
             name: c.text("name")?,
-            allowed_scopes: pools.map(|v| v.into_iter().map(ScopeRef::pool).collect()),
+            allowed_scopes,
             enabled: c.boolean("enabled")?,
             created_at: c.timestamp("created_at")?,
             group,
