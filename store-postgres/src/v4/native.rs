@@ -432,7 +432,12 @@ pub(super) async fn commit(
     }
     let mut tx = begin(s).await?;
     let plan = LockPlan::candidate(c);
-    locks(&mut tx, control::initialization(c, info.dataset), &plan).await?;
+    locks(
+        &mut tx,
+        control::initialization(&prepared, info.dataset),
+        &plan,
+    )
+    .await?;
     bind(&mut tx, info).await?;
     if let Some(row)=tx.query_opt("SELECT fingerprint,epoch,observed,result FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2",&[&&c.id.writer[..],&&c.id.operation[..]]).await.map_err(db)?{
         let fp=exact::<32>(row.try_get(0).map_err(db)?)?;let epoch=number(row.try_get(1).map_err(db)?)?;let observed_at=ClockObservation{authority:info.clock_authority,unix_seconds:number(row.try_get(2).map_err(db)?)?};
@@ -441,7 +446,7 @@ pub(super) async fn commit(
         tx.commit().await.map_err(db)?;return Ok(Committed{observed_at,decision})
     }
     let root = get(&mut tx, At::control(control::DATASET_KEY), true).await?;
-    let initializing = if root.is_none() && control::initialization(c, info.dataset) {
+    let initializing = if root.is_none() && control::initialization(&prepared, info.dataset) {
         tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.receipts IN EXCLUSIVE MODE").await.map_err(db)?;
         let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.receipts)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
         if !empty {
