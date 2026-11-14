@@ -76,6 +76,7 @@ mod saslprep;
     )
 )]
 mod wire;
+pub(crate) use decode::well_formed;
 pub(crate) use policy::{PgAuth, RequireAuth};
 pub(crate) use wire::pg_scram_nonce;
 
