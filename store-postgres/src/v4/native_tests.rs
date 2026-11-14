@@ -16,6 +16,34 @@ use std::sync::{
     mpsc, Barrier,
 };
 use std::time::{Duration, Instant};
+/// Test-only commit keys (STORE-TRANSACTIONS §2.5): a candidate that proves itself single-shot
+/// travels self-fenced; any other keys its own slot, derived from its operation id, at sequence 1,
+/// so an identical resend replays and another body at that operation is OPID_CONFLICT.
+pub(super) fn key(candidate: &PreparedCandidate) -> CommitKey {
+    match SelfFenced::check(candidate) {
+        Ok(proof) => CommitKey::self_fenced(&proof),
+        Err(_) => CommitKey::slotted(
+            slot_of(candidate.candidate().id.operation),
+            1,
+            &busbar_contract::caps::SlotSeal::acquire_for_tests(),
+        )
+        .expect("a test slot below MAX_SLOTS"),
+    }
+}
+/// The test slot an operation id keys.
+pub(super) fn slot_of(operation: [u8; 16]) -> u32 {
+    u32::from(u16::from_le_bytes([operation[0], operation[1]]))
+}
+/// `commit` with the candidate's own test [`key`].
+pub(super) trait CommitTest {
+    fn commit_test(&self, candidate: PreparedCandidate) -> Call<'_, Decision>;
+}
+impl<T: PersistenceBackend + ?Sized> CommitTest for T {
+    fn commit_test(&self, candidate: PreparedCandidate) -> Call<'_, Decision> {
+        let key = key(&candidate);
+        self.commit(candidate, key)
+    }
+}
 pub(super) fn run<F: std::future::Future>(future: F) -> F::Output {
     struct Wake(std::thread::Thread);
     impl std::task::Wake for Wake {
@@ -108,7 +136,7 @@ impl Fixture {
     }
     pub(super) fn fresh() -> Self {
         let f = Self::empty();
-        assert_applied(run(f.store.commit(initial(&f.store))));
+        assert_applied(run(f.store.commit_test(initial(&f.store))));
         f
     }
     fn client(&self) -> postgres::Client {
@@ -258,6 +286,16 @@ fn now(raw: &mut postgres::Client) -> u64 {
     )
     .unwrap()
     .get::<_, i64>(0) as u64
+}
+/// The (seq, verdict, observed) slot row the test key of `operation` names for writer [2; 16].
+fn slot_row(raw: &mut postgres::Client, operation: u8) -> Option<(i64, i16, i64)> {
+    let slot = i32::try_from(slot_of([operation; 16])).unwrap();
+    raw.query_opt(
+        "SELECT seq,verdict,observed FROM busbar_persistence_v4.slots WHERE writer=$1 AND slot=$2",
+        &[&&[2u8; 16][..], &slot],
+    )
+    .unwrap()
+    .map(|row| (row.get(0), row.get(1), row.get(2)))
 }
 fn wait(raw: &mut postgres::Client, mut condition: impl FnMut(&mut postgres::Client) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -444,6 +482,16 @@ fn core_identity_crossing() {
     .unwrap();
     assert_eq!(retired.retired_through, first_authority.execution_epoch);
     assert_eq!(retired.admitted_through, first_authority.execution_epoch);
+    // Closing the writer deletes its slot rows (§2.5 step 7): a clean exit leaves none.
+    let rows: i64 = f
+        .raw
+        .query_one(
+            "SELECT count(*) FROM busbar_persistence_v4.slots WHERE writer=$1",
+            &[&&first_authority.writer[..]],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 0);
     assert!(!retired.admits(first_authority.execution_epoch));
     let live = control::Writer::decode(&raw_record(
         &mut f,
@@ -463,7 +511,7 @@ fn core_identity_crossing() {
 
 #[test]
 #[ignore = "requires explicit disposable BUSBAR_TEST_POSTGRES_V4_URL; native qualification"]
-fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
+fn native_identity_atomic_slot_row_range_scan_and_unsigned_epochs() {
     let mut f = Fixture::fresh();
     let info = f.store.info();
     assert_eq!(info.durability, Durability::Local);
@@ -485,32 +533,19 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         ],
         None,
     );
-    assert_applied(run(f.store.commit(seed.clone())));
-    let original: Vec<u8> = f
-        .raw
-        .query_one(
-            "SELECT observed FROM busbar_persistence_v4.receipts WHERE operation=$1",
-            &[&&[2u8; 16][..]],
-        )
-        .unwrap()
-        .get(0);
+    assert_applied(run(f.store.commit_test(seed.clone())));
+    let original = slot_row(&mut f.raw, 2).expect("the applied commit records its slot row");
+    assert_eq!((original.0, original.1), (1, 1));
     let before = page(&f.store, 10, None, None, 1).unwrap();
     assert_eq!(before.rows[0].0, a);
     assert!(before.next.is_some());
-    assert_applied(run(f.store.commit(seed)));
+    assert_applied(run(f.store.commit_test(seed)));
     let unchanged = page(&f.store, 10, None, None, 100).unwrap();
     assert_eq!(unchanged.generation, before.generation);
     assert_eq!(unchanged.rows.len(), 4);
     assert_eq!(unchanged.rows[3].0, long);
-    let replay: Vec<u8> = f
-        .raw
-        .query_one(
-            "SELECT observed FROM busbar_persistence_v4.receipts WHERE operation=$1",
-            &[&&[2u8; 16][..]],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(replay, original);
+    // The replay wrote nothing: the slot row keeps its original observation.
+    assert_eq!(slot_row(&mut f.raw, 2), Some(original));
     let conflict = candidate(
         &f.store,
         2,
@@ -520,10 +555,10 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         None,
     );
     assert!(matches!(
-        run(f.store.commit(conflict)),
+        run(f.store.commit_test(conflict)),
         Ok(Decision::OpIdConflict)
     ));
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_test(candidate(
         &f.store,
         3,
         1,
@@ -560,7 +595,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
     }
     .encode()
     .unwrap();
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_test(candidate(
         &f.store,
         4,
         1,
@@ -568,7 +603,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         vec![put(writer_address(), &new)],
         None,
     ))));
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_test(candidate(
         &f.store,
         5,
         u64::MAX,
@@ -576,17 +611,12 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         vec![put(address(11, b"max"), b"unsigned")],
         None,
     ))));
-    let epoch: Vec<u8> = f
-        .raw
-        .query_one(
-            "SELECT epoch FROM busbar_persistence_v4.receipts WHERE operation=$1",
-            &[&&[5u8; 16][..]],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(epoch, u64::MAX.to_le_bytes());
+    assert_eq!(
+        slot_row(&mut f.raw, 5).map(|row| (row.0, row.1)),
+        Some((1, 1))
+    );
     // Inject an impossible digest collision to exercise a failure after an
-    // earlier mutation has executed. Neither that effect nor a receipt may commit.
+    // earlier mutation has executed. Neither that effect nor a slot row may commit.
     let collision = address(15, b"collision-target");
     let mut bytes = collision.namespace.to_vec();
     bytes.extend_from_slice(&collision.key);
@@ -606,7 +636,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
     );
     // The public commit boundary preserves uncertainty after a native fault.
     // Independent SQL below proves this particular execution rolled back.
-    let collision_result = run(f.store.commit(failed));
+    let collision_result = run(f.store.commit_test(failed));
     assert!(
         matches!(collision_result, Err(Failure::Unknown)),
         "{collision_result:?}"
@@ -624,15 +654,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         .unwrap()
         .get(0);
     assert_eq!(retained, b"retained");
-    let receipts: i64 = f
-        .raw
-        .query_one(
-            "SELECT count(*) FROM busbar_persistence_v4.receipts WHERE operation=$1",
-            &[&&[6u8; 16][..]],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(receipts, 0);
+    assert_eq!(slot_row(&mut f.raw, 6), None);
     core_identity_crossing();
 }
 
@@ -641,7 +663,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
 fn native_blocked_read_and_commit_cross_expiry() {
     let mut f = Fixture::fresh();
     let a = address(12, b"guarded");
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_test(candidate(
         &f.store,
         2,
         1,
@@ -723,7 +745,7 @@ fn native_blocked_read_and_commit_cross_expiry() {
     );
     let store = f.store.clone();
     let (send, recv) = mpsc::channel();
-    let writer = std::thread::spawn(move || send.send(run(store.commit(request))).unwrap());
+    let writer = std::thread::spawn(move || send.send(run(store.commit_test(request))).unwrap());
     wait_blocked(&mut f.raw, pid);
     f.raw
         .execute(
@@ -753,7 +775,7 @@ fn native_blocked_read_and_commit_cross_expiry() {
         }),
     );
     let store = f.store.clone();
-    let writer = std::thread::spawn(move || run(store.commit(request)));
+    let writer = std::thread::spawn(move || run(store.commit_test(request)));
     wait_blocked(&mut f.raw, pid);
     f.raw
         .execute(
@@ -773,15 +795,16 @@ fn native_blocked_read_and_commit_cross_expiry() {
         }
         other => panic!("{other:?}"),
     };
-    let receipts: i64 = f
-        .raw
-        .query_one(
-            "SELECT count(*) FROM busbar_persistence_v4.receipts WHERE operation=$1",
-            &[&&[3u8; 16][..]],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(receipts, 0);
+    // Every evaluated verdict is recorded (§2.5 step 6): the time guard (3) and the
+    // condition conflict (2), so a delayed copy replays them instead of applying.
+    assert_eq!(
+        slot_row(&mut f.raw, 3).map(|row| (row.0, row.1)),
+        Some((1, 3))
+    );
+    assert_eq!(
+        slot_row(&mut f.raw, 4).map(|row| (row.0, row.1)),
+        Some((1, 2))
+    );
 }
 
 #[test]
@@ -804,7 +827,7 @@ fn native_absence_predicates_are_atomic_between_connections() {
         let barrier = barrier.clone();
         workers.push(std::thread::spawn(move || {
             barrier.wait();
-            run(store.commit(request))
+            run(store.commit_test(request))
         }));
     }
     barrier.wait();
@@ -828,9 +851,10 @@ fn native_absence_predicates_are_atomic_between_connections() {
 #[test]
 #[ignore = "requires explicit disposable BUSBAR_TEST_POSTGRES_V4_URL; native qualification"]
 fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
+    // A partial epoch roll keeps the writer's slot rows, so its replay still answers.
     let mut f = Fixture::fresh();
     let a = address(14, b"inflight");
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_test(candidate(
         &f.store,
         2,
         1,
@@ -856,7 +880,7 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     }
     .encode()
     .unwrap();
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_test(candidate(
         &f.store,
         3,
         1,
@@ -881,7 +905,7 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     );
     let replay = request.clone();
     let store = f.store.clone();
-    let first = std::thread::spawn(move || run(store.commit(request)));
+    let first = std::thread::spawn(move || run(store.commit_test(request)));
     wait_blocked(&mut f.raw, pid);
     let retirement = candidate(
         &f.store,
@@ -893,7 +917,8 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     );
     let store = f.store.clone();
     let (send, recv) = mpsc::channel();
-    let closing = std::thread::spawn(move || send.send(run(store.commit(retirement))).unwrap());
+    let closing =
+        std::thread::spawn(move || send.send(run(store.commit_test(retirement))).unwrap());
     wait(&mut f.raw, |c| {
         c.query_one("SELECT count(*)>=2 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'",&[]).unwrap().get(0)
     });
@@ -902,9 +927,9 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     assert_applied(first.join().unwrap());
     assert_applied(recv.recv_timeout(Duration::from_secs(10)).unwrap());
     closing.join().unwrap();
-    assert_applied(run(f.store.commit(replay)));
+    assert_applied(run(f.store.commit_test(replay)));
     assert!(matches!(
-        run(f.store.commit(candidate(
+        run(f.store.commit_test(candidate(
             &f.store,
             6,
             1,
@@ -912,8 +937,24 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
             vec![put(a, b"must-not-run")],
             None
         ))),
-        Ok(Decision::ExpiredUnknown)
+        Ok(Decision::Fenced)
     ));
+    // FENCED writes nothing, not even the slot row.
+    assert_eq!(slot_row(&mut f.raw, 6), None);
+}
+
+/// 8.12: a physical_version 1 dataset is refused at open with the explanation the loader's
+/// store refusal diagnostic carries; any other admission failure keeps its generic refusal.
+#[test]
+fn receipt_era_refusal_explains_itself() {
+    assert_eq!(
+        super::refusal(super::native::Open::ReceiptEra),
+        "pre-release receipt-era dataset; recreate it or re-run the 1.5.5 migration"
+    );
+    assert_eq!(
+        super::refusal(super::native::Open::Failed(Failure::Refused)),
+        "postgres v4 admission refused"
+    );
 }
 
 /// The pipelined ops: batches past the in-flight request bound (many small statements, and one

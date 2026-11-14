@@ -118,5 +118,5 @@ pub(super) async fn verify(session: &mut Session, info: BackendInfo) -> Result<(
     Ok(())
 }
 pub(super) async fn logical_empty(session: &mut Session) -> Result<bool, Error> {
-    session.client().query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.receipts)",&[]).await.map_err(db)?.try_get(0).map_err(db)
+    session.client().query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.slots)",&[]).await.map_err(db)?.try_get(0).map_err(db)
 }

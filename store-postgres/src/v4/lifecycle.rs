@@ -439,10 +439,7 @@ impl State {
                 }))
             }
             Request::CheckFence { upgrade } => self.check(upgrade).await.map(Response::Fence),
-            Request::Finish {
-                upgrade,
-                activation_receipt,
-            } => self.finish(upgrade, activation_receipt).await,
+            Request::Finish { upgrade, decision } => self.finish(upgrade, decision).await,
         }
     }
     async fn inspect(
@@ -924,10 +921,12 @@ impl State {
             coverage_digest: coverage,
         })
     }
+    /// The fixed compare-and-write of decision 185: the host verified the proof and
+    /// computed `phase_digest`; the store only compares stored bytes and slots.
     async fn finish(
         &mut self,
         reference: &UpgradeRef<Own>,
-        proof: &ActivationReceipt<Own>,
+        decision: &FinishDecision,
     ) -> Result<Response<Own>, Error> {
         self.check(reference).await?;
         let mut record = self.record.as_ref().ok_or(Error::Refused)?.clone();
@@ -944,58 +943,66 @@ impl State {
                 return Err(Error::SourceChanged);
             }
             record = observed;
-            let digest = receipt_digest(proof)?;
-            if proof.phase == CompletionPhase::Activation && record.activation == Some(digest) {
-                if record.step < 3 {
-                    verify_native_receipt(control, &record, proof).await?;
-                }
-                verify_current_marker(control, &record, proof).await?;
-            } else if proof.phase == CompletionPhase::Complete && record.complete == Some(digest) {
-                verify_current_marker(control, &record, proof).await?;
-            } else {
-                verify_receipt(control, &record, proof).await?;
+            let held = match decision.phase {
+                CompletionPhase::Activation => record.activation,
+                CompletionPhase::Complete => record.complete,
+            };
+            match held {
+                // A replay of a published Finish: success, no write, no precondition.
+                Some(digest) if digest == decision.phase_digest => return Ok(false),
+                Some(_) => return Err(Error::Refused),
+                None => {}
             }
-
-            match proof.phase {
+            if decision.phase == CompletionPhase::Complete && record.activation.is_none() {
+                return Err(Error::Refused);
+            }
+            let checkpoint = read_value(control, &decision.checkpoint_address)
+                .await?
+                .ok_or(Error::Refused)?;
+            let marker = read_value(control, &completion_marker_address(record.id))
+                .await?
+                .ok_or(Error::Refused)?;
+            if sha256(checkpoint.expose_own(&Own::here())) != decision.checkpoint_value_digest
+                || sha256(marker.expose_own(&Own::here())) != decision.marker_value_digest
+            {
+                return Err(Error::Refused);
+            }
+            // Each phase writes only its own write-once slot.
+            match decision.phase {
                 CompletionPhase::Activation => {
-                    if record.activation.is_some_and(|held| held != digest) {
-                        return Err(Error::SourceChanged);
-                    }
-                    record.activation = Some(digest);
+                    record.activation = Some(decision.phase_digest);
                     record.step = record.step.max(2);
                 }
                 CompletionPhase::Complete => {
-                    if record.activation.is_none() {
-                        return Err(Error::Refused);
-                    }
-                    if record.complete.is_some_and(|held| held != digest) {
-                        return Err(Error::SourceChanged);
-                    }
-                    record.complete = Some(digest);
+                    record.complete = Some(decision.phase_digest);
                     record.step = 3;
                 }
             }
             control::write(control, &record).await?;
-            Ok(())
+            Ok(true)
         }
         .await;
         match result {
-            Ok(()) => control
+            Ok(true) => control
                 .client()
                 .batch_execute("COMMIT")
                 .await
                 .map_err(|_| Error::Unknown)?,
+            Ok(false) => {
+                let _ = control.client().batch_execute("ROLLBACK").await;
+            }
             Err(error) => {
                 let _ = control.client().batch_execute("ROLLBACK").await;
                 return Err(error);
             }
         }
+        // RecoveryReady comes from the Activation slot, which Complete never changes.
         let recovery = recovery(&record)?;
-        let result = match proof.phase {
+        let result = match decision.phase {
             CompletionPhase::Activation => Response::RecoveryReady(recovery),
             CompletionPhase::Complete => Response::ServingReady(ServingReady {
                 recovery,
-                completed_checkpoint_digest: proof.checkpoint_value_digest,
+                completed_checkpoint_digest: decision.checkpoint_value_digest,
             }),
         };
         self.record = Some(record);
@@ -1061,7 +1068,7 @@ async fn initialize_target(session: &mut Session) -> Result<BackendInfo, Error> 
         dataset: DatasetId(random_id(session).await?),
         atomic_domain: random_id(session).await?,
         clock_authority: random_id(session).await?,
-        physical_version: 1,
+        physical_version: native::PHYSICAL_VERSION,
         durability: Durability::Local,
     };
     let metadata = metadata::encode(info).map_err(|_| Error::Corrupt)?;
@@ -1076,9 +1083,6 @@ async fn initialize_target(session: &mut Session) -> Result<BackendInfo, Error> 
     Ok(info)
 }
 async fn target_info(session: &mut Session) -> Result<BackendInfo, Error> {
-    native::validate_schema(session.client())
-        .await
-        .map_err(native_error)?;
     let rows = session
         .client()
         .query(
@@ -1092,9 +1096,14 @@ async fn target_info(session: &mut Session) -> Result<BackendInfo, Error> {
     }
     let bytes: &[u8] = rows[0].try_get(1).map_err(db)?;
     let info = metadata::decode(bytes).map_err(|_| Error::Corrupt)?;
-    if info.physical_version != 1 || info.durability != Durability::Local {
+    // Checked before the schema: a receipt-era (1) dataset is an unsupported format (§2.9),
+    // not a corrupt one.
+    if info.physical_version != native::PHYSICAL_VERSION || info.durability != Durability::Local {
         return Err(Error::UnsupportedFormat);
     }
+    native::validate_schema(session.client())
+        .await
+        .map_err(native_error)?;
     Ok(info)
 }
 async fn current_identity(
@@ -1138,98 +1147,6 @@ async fn read_value(
             Ok(Some(super::held(value.ok_or(Error::Bounds)?.to_vec())))
         }
     }
-}
-async fn completion_marker(
-    session: &mut Session,
-    record: &control::Record,
-) -> Result<CompletionMarker, Error> {
-    let bytes = read_value(session, &completion_marker_address(record.id))
-        .await?
-        .ok_or(Error::Refused)?;
-    let marker = codec::decode_completion_marker(
-        bytes.expose_own(&Own::here()),
-        Bounds {
-            items: 64,
-            bytes: 1024 * 1024,
-        },
-    )?;
-    if marker.upgrade != record.id
-        || marker.source != record.source.identity().dataset
-        || marker.target != record.target()?.dataset
-    {
-        return Err(Error::SourceChanged);
-    }
-    Ok(marker)
-}
-async fn verify_native_receipt(
-    session: &mut Session,
-    record: &control::Record,
-    proof: &ActivationReceipt<Own>,
-) -> Result<(), Error> {
-    if proof.attempt.dataset != record.target()?.dataset {
-        return Err(Error::SourceChanged);
-    }
-    let rows=session.client().query("SELECT fingerprint,epoch,CASE WHEN octet_length(result)<=67108864 THEN result ELSE NULL END FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2",&[&&proof.attempt.writer[..],&&proof.attempt.operation[..]]).await.map_err(db)?;
-    if rows.len() != 1 {
-        return Err(Error::Refused);
-    }
-    let fingerprint: &[u8] = rows[0].try_get(0).map_err(db)?;
-    let epoch: &[u8] = rows[0].try_get(1).map_err(db)?;
-    let result: Option<&[u8]> = rows[0].try_get(2).map_err(db)?;
-    if fingerprint != proof.candidate_fingerprint
-        || epoch != proof.attempt.execution_epoch.to_le_bytes()
-        || !constant_time_eq(
-            result.ok_or(Error::Bounds)?,
-            proof.original_result.expose_own(&Own::here()),
-        )
-    {
-        return Err(Error::Refused);
-    }
-    Ok(())
-}
-async fn verify_receipt(
-    session: &mut Session,
-    record: &control::Record,
-    proof: &ActivationReceipt<Own>,
-) -> Result<(), Error> {
-    verify_native_receipt(session, record, proof).await?;
-    let checkpoint = read_value(session, &proof.checkpoint_address)
-        .await?
-        .ok_or(Error::Refused)?;
-    if sha256(checkpoint.expose_own(&Own::here())) != proof.checkpoint_value_digest {
-        return Err(Error::SourceChanged);
-    }
-    let marker = completion_marker(session, record).await?;
-    if marker.phase != proof.phase
-        || marker.checkpoint_address != proof.checkpoint_address
-        || marker.checkpoint_value_digest != proof.checkpoint_value_digest
-    {
-        return Err(Error::Refused);
-    }
-    Ok(())
-}
-fn receipt_digest(proof: &ActivationReceipt<Own>) -> Result<Digest, Error> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    bytes
-        .try_reserve(256 + proof.checkpoint_address.key.len())
-        .map_err(|_| Error::Bounds)?;
-    bytes.extend_from_slice(b"postgres-native-completion-v1\0");
-    bytes.extend_from_slice(&proof.attempt.dataset.0);
-    bytes.extend_from_slice(&proof.attempt.writer_epoch.to_le_bytes());
-    bytes.extend_from_slice(&proof.attempt.writer);
-    bytes.extend_from_slice(&proof.attempt.execution_epoch.to_le_bytes());
-    bytes.extend_from_slice(&proof.attempt.operation);
-    bytes.extend_from_slice(&proof.candidate_fingerprint);
-    bytes.extend_from_slice(&sha256(proof.original_result.expose_own(&Own::here())));
-    bytes.extend_from_slice(&proof.checkpoint_address.namespace);
-    bytes.extend_from_slice(&(proof.checkpoint_address.key.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&proof.checkpoint_address.key);
-    bytes.extend_from_slice(&proof.checkpoint_value_digest);
-    bytes.push(match proof.phase {
-        CompletionPhase::Activation => 0,
-        CompletionPhase::Complete => 1,
-    });
-    Ok(sha256(&bytes))
 }
 fn recovery(record: &control::Record) -> Result<RecoveryReady, Error> {
     let activation = record.activation.ok_or(Error::Refused)?;
@@ -1328,16 +1245,15 @@ pub(super) async fn admit(
             let (function,_)=guards::verify(session,&record).await?;
             let captured=crate::legacy::inspect_native_catalogue(session,record.catalogue.native_identity.clone(),Some(function)).await.map_err(source_error)?;
             if captured.digest!=record.catalogue.digest || layout(&captured)?!=layout(&record.catalogue)? || target_info(session).await?!=record.target()?{return Err(Error::SourceChanged);}
-            let marker=completion_marker(session,&record).await?;
-            let checkpoint=read_value(session,&marker.checkpoint_address).await?.ok_or(Error::Refused)?;
-            if sha256(checkpoint.expose_own(&Own::here()))!=marker.checkpoint_value_digest{return Err(Error::SourceChanged);}
+            // The host verified the completion marker before each Finish (decision 185); the
+            // store opens only from its own published phase slots.
             match binding {
                 Some(OpenBinding::Recovery(expected)) if record.step>=2 && recovery(&record)?==*expected=>{},
-                Some(OpenBinding::Current{source,admission_marker_digest}) if record.step==3 && marker.phase==CompletionPhase::Complete=>{
+                Some(OpenBinding::Current{source,admission_marker_digest}) if record.step==3 && record.complete.is_some()=>{
                     let actual=current_identity(session,&live,record.target()?).await?;
                     if actual!=*source || marker_digest(admission_marker(session).await?.as_ref())!=*admission_marker_digest{return Err(Error::SourceChanged);}
                 }
-                None if record.step==3 && marker.phase==CompletionPhase::Complete=>{},
+                None if record.step==3 && record.complete.is_some()=>{},
                 _=>return Err(Error::Refused),
             }
             if record.step<2 || admission_marker(session).await?.is_none(){return Err(Error::Refused);}
@@ -1377,20 +1293,6 @@ pub(super) async fn admit(
 fn marker_digest(marker: Option<&Secret<Vec<u8>, Own>>) -> Digest {
     marker.map_or([0; 32], |bytes| sha256(bytes.expose_own(&Own::here())))
 }
-pub(super) async fn pin_receipts(session: &mut Session) -> Result<bool, Failure> {
-    if !control::exists(session)
-        .await
-        .map_err(|_| Failure::Unavailable)?
-    {
-        return Ok(false);
-    }
-    Ok(control::read(session)
-        .await
-        .map_err(|_| Failure::Corrupt)?
-        .step
-        < 3)
-}
-
 async fn verify_current_binding(
     session: &mut Session,
     binding: Option<&OpenBinding>,
@@ -1454,35 +1356,6 @@ pub(super) async fn establish_origin(
             .map_err(|_| Failure::Corrupt),
         control::Kind::Legacy => Ok(()),
     }
-}
-
-async fn verify_current_marker(
-    session: &mut Session,
-    record: &control::Record,
-    original: &ActivationReceipt<Own>,
-) -> Result<(), Error> {
-    let marker = completion_marker(session, record).await?;
-    if marker.checkpoint_address != original.checkpoint_address {
-        return Err(Error::SourceChanged);
-    }
-    if original.phase == CompletionPhase::Complete
-        && (marker.phase != CompletionPhase::Complete
-            || marker.checkpoint_value_digest != original.checkpoint_value_digest)
-    {
-        return Err(Error::SourceChanged);
-    }
-    if marker.phase == CompletionPhase::Activation
-        && marker.checkpoint_value_digest != original.checkpoint_value_digest
-    {
-        return Err(Error::SourceChanged);
-    }
-    let checkpoint = read_value(session, &marker.checkpoint_address)
-        .await?
-        .ok_or(Error::Refused)?;
-    if sha256(checkpoint.expose_own(&Own::here())) != marker.checkpoint_value_digest {
-        return Err(Error::SourceChanged);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

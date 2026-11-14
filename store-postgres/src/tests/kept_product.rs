@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use busbar_contract::persistence::*;
 
 use super::native_tests::{
-    address, assert_applied, candidate, open, page, put, read, run, Fixture,
+    address, assert_applied, candidate, open, page, put, read, run, CommitTest, Fixture,
 };
 
 fn tagged_url(url: &str, tag: &str) -> String {
@@ -122,11 +122,11 @@ fn a_closed_product_connection_fails_its_write_and_the_next_op_connects_fresh() 
         None,
     );
     assert!(
-        run(store.commit(original)).is_err(),
+        run(store.commit_test(original)).is_err(),
         "the write on the terminated kept connection reports EOF/unknown"
     );
     let fresh_key = address(80, b"fresh-eof");
-    assert_applied(run(store.commit(candidate(
+    assert_applied(run(store.commit_test(candidate(
         &store,
         3,
         1,
