@@ -6,7 +6,6 @@
 //! socket of its own.
 
 use std::fmt;
-use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -78,11 +77,12 @@ pub enum SessionAttrs {
 /// address the connector dials (libpq's `hostaddr` when given, else the name) and its port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    name: String,
-    dial: String,
-    port: u16,
-    /// What the connector dials: `dial:port` (bracketed when an IPv6 address), made once.
-    target: String,
+    pub(crate) name: String,
+    pub(crate) dial: String,
+    pub(crate) port: u16,
+    /// The connector's `host:port` target (`[v6]:port` for an IPv6 address), written once at
+    /// parse so a connect formats nothing.
+    pub(crate) address: String,
 }
 
 /// A parsed connection string (the URL or the libpq keyword form).
@@ -146,432 +146,10 @@ impl Config {
         self.connect_timeout_ms
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS)
     }
-
-    /// Parse a libpq connection string: `postgres[ql]://user:pass@host:port/db?key=value&...` or
-    /// `host=... port=... user=... password=... dbname=... sslmode=...`.
-    #[cfg(test)]
-    pub fn parse(s: &str) -> Result<Self, Error> {
-        Self::captured(CredUrl::parse_postgres(s).map_err(config_err)?)
-    }
-
-    /// Parse only public connection text, after the SDK has captured every password spelling.
-    pub(crate) fn captured(captured: CredUrl) -> Result<Self, Error> {
-        let public = captured.parsed().map_err(config_err)?.to_owned();
-        let s = public.as_str();
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        if let Some(rest) = s
-            .strip_prefix("postgresql://")
-            .or_else(|| s.strip_prefix("postgres://"))
-        {
-            let (main, query) = match rest.split_once('?') {
-                Some((m, q)) => (m, Some(q)),
-                None => (rest, None),
-            };
-            let (authority, path) = match main.split_once('/') {
-                Some((a, p)) => (a, Some(p)),
-                None => (main, None),
-            };
-            let (userinfo, hostport) = match authority.rsplit_once('@') {
-                Some((u, h)) => (Some(u), h),
-                None => (None, authority),
-            };
-            if let Some(u) = userinfo {
-                pairs.push(("user".into(), decode(u)?));
-            }
-            if !hostport.is_empty() {
-                let (mut hosts, mut ports) = (Vec::new(), Vec::new());
-                for one in hostport.split(',') {
-                    let (host, port) = if let Some(v6) = one.strip_prefix('[') {
-                        match v6.split_once(']') {
-                            Some((h, rest)) => {
-                                let port = if rest.is_empty() {
-                                    None
-                                } else {
-                                    Some(rest.strip_prefix(':').ok_or_else(|| {
-                                        config_err("unexpected text after bracketed IPv6 host")
-                                    })?)
-                                };
-                                (h.to_string(), port)
-                            }
-                            None => return Err(config_err("unterminated IPv6 host")),
-                        }
-                    } else {
-                        match one.rsplit_once(':') {
-                            Some((h, p)) => (h.to_string(), Some(p)),
-                            None => (one.to_string(), None),
-                        }
-                    };
-                    hosts.push(decode(&host)?);
-                    ports.push(port.unwrap_or("").to_string());
-                }
-                if hosts.iter().any(|h| !h.is_empty()) {
-                    pairs.push(("host".into(), hosts.join(",")));
-                }
-                if ports.iter().any(|p| !p.is_empty()) {
-                    pairs.push(("port".into(), ports.join(",")));
-                }
-            }
-            if let Some(db) = path.filter(|p| !p.is_empty()) {
-                pairs.push(("dbname".into(), decode(db)?));
-            }
-            if let Some(q) = query {
-                for kv in q.split('&').filter(|kv| !kv.is_empty()) {
-                    let (k, v) = kv.split_once('=').ok_or_else(|| {
-                        config_err("invalid query parameter (expected key=value)")
-                    })?;
-                    pairs.push((decode(k)?, decode(v)?));
-                }
-            }
-        } else {
-            pairs = keywords(s)?;
-        }
-        let has_password = captured.password().is_some();
-        let mut c = Config {
-            endpoints: Vec::new(),
-            user: String::new(),
-            credentials: Arc::new(captured),
-            dbname: None,
-            application_name: None,
-            options: None,
-            ssl: SslMode::Plain,
-            connect_timeout_ms: None,
-            target_session_attrs: SessionAttrs::Any,
-        };
-        let (mut hosts, mut hostaddrs, mut ports) = (None, None, String::new());
-        let mut sslmode_written = false;
-        for (k, v) in pairs {
-            if matches!(
-                k.as_str(),
-                "user" | "dbname" | "application_name" | "options"
-            ) && v.as_bytes().contains(&0)
-            {
-                return Err(config_err(format!("NUL byte in startup option `{k}`")));
-            }
-            match k.as_str() {
-                "host" => hosts = Some(v),
-                "hostaddr" => hostaddrs = Some(v),
-                "port" => ports = v,
-                "user" => c.user = v,
-
-                "password" => return Err(config_err("password was not captured")),
-                "require_auth" => {
-                    RequireAuth::parse(&v).map_err(config_err)?;
-                }
-                "dbname" => c.dbname = Some(v),
-                "application_name" => c.application_name = Some(v),
-                "options" => c.options = Some(v),
-                "sslmode" => {
-                    sslmode_written = true;
-                    c.ssl = match v.as_str() {
-                        "disable" => SslMode::Plain,
-                        "prefer" | "allow" => {
-                            return Err(opportunistic_refused(&format!("sslmode={v} is refused")));
-                        }
-                        "require" | "verify-ca" | "verify-full" => SslMode::Require,
-                        _ => {
-                            return Err(config_err("invalid value for option `sslmode`"));
-                        }
-                    }
-                }
-
-                "connect_timeout" => {
-                    let secs: i64 = v.parse().map_err(|_| {
-                        config_err(
-                            "invalid value for option `connect_timeout` (a whole number of \
-                             seconds; 0 or less means no bound)",
-                        )
-                    })?;
-
-                    c.connect_timeout_ms = Some(if secs > 0 {
-                        u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)
-                    } else {
-                        0
-                    });
-                }
-                "target_session_attrs" => {
-                    c.target_session_attrs = match v.as_str() {
-                        "any" => SessionAttrs::Any,
-                        "read-write" => SessionAttrs::ReadWrite,
-                        "read-only" => SessionAttrs::ReadOnly,
-                        _ => {
-                            return Err(config_err(
-                                "invalid value for option `target_session_attrs` \
-                                 (any, read-write or read-only)",
-                            ));
-                        }
-                    }
-                }
-
-                "channel_binding" => match v.as_str() {
-                    "disable" | "prefer" => {}
-                    "require" => {
-                        return Err(config_err(
-                            "channel_binding=require is not supported: this client has no \
-                             SCRAM-SHA-256-PLUS, so it could not authenticate the way that asks \
-                             (use prefer or disable)",
-                        ));
-                    }
-                    _ => return Err(config_err("invalid value for option `channel_binding`")),
-                },
-
-                "sslrootcert" => {
-                    return Err(config_err(
-                        "sslrootcert is not supported: the connection is verified against \
-                         busbar's trust anchors, not a per-store root certificate",
-                    ));
-                }
-
-                "keepalives" => {
-                    let on: u64 = v
-                        .parse()
-                        .map_err(|_| config_err("invalid value for option `keepalives`"))?;
-                    if on == 0 {
-                        return Err(config_err(
-                            "keepalives=0 is not supported: the host's connector keeps TCP \
-                             keepalive on for every connection it dials and cannot turn it off \
-                             for this store (remove the option, or set keepalives=1)",
-                        ));
-                    }
-                }
-
-                "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout" => {
-                    let n: i64 = v
-                        .parse()
-                        .map_err(|_| config_err(format!("invalid value for option `{k}`")))?;
-
-                    let applied = n <= 0 || (k == "keepalives_idle" && n == KEEPALIVE_IDLE_SECS);
-                    if !applied {
-                        return Err(config_err(format!(
-                            "nondefault `{k}` is not supported: {FIXED_SOCKET_POLICY}"
-                        )));
-                    }
-                }
-                "keepalives_count" | "keepalives_retries" => {
-                    let n: u32 = v
-                        .parse()
-                        .map_err(|_| config_err(format!("invalid value for option `{k}`")))?;
-                    if n != 0 {
-                        return Err(config_err(format!(
-                            "nondefault `{k}` is not supported: {FIXED_SOCKET_POLICY}"
-                        )));
-                    }
-                }
-
-                "load_balance_hosts" => match v.as_str() {
-                    "disable" => {}
-                    "random" => {
-                        return Err(config_err(
-                            "load_balance_hosts=random is not supported: the endpoints are tried \
-                             in the order given, the one that last connected first; this store \
-                             does not shuffle them",
-                        ));
-                    }
-                    _ => return Err(config_err("invalid value for option `load_balance_hosts`")),
-                },
-
-                "sslnegotiation" => match v.as_str() {
-                    "postgres" => {}
-                    "direct" => {
-                        return Err(config_err(
-                            "sslnegotiation=direct is not supported: this store asks for TLS with \
-                             an SSLRequest (sslnegotiation=postgres); sslmode still decides \
-                             whether the connection is secured",
-                        ));
-                    }
-                    _ => return Err(config_err("invalid value for option `sslnegotiation`")),
-                },
-                _ if has_password => {
-                    return Err(config_err(
-                        "unknown option (its name is withheld: the connection string carries a \
-                         password)",
-                    ));
-                }
-                _ => return Err(config_err(format!("unknown option `{k}`"))),
-            }
-        }
-        c.endpoints = endpoints(hosts.as_deref(), hostaddrs.as_deref(), &ports)?;
-        if c.endpoints.iter().any(|e| e.dial.starts_with('/')) {
-            return Err(config_err(
-                "a Unix-socket host is not supported: the store reaches its server over TCP",
-            ));
-        }
-        if c.user.is_empty() {
-            return Err(config_err("user missing"));
-        }
-        if !sslmode_written && c.endpoints.iter().any(|e| !is_loopback(&e.dial)) {
-            return Err(opportunistic_refused(
-                "the connection string names no sslmode for a host that is not loopback",
-            ));
-        }
-        Ok(c)
-    }
-
     /// Scrub a peer's echoed password without exposing the sealed credential to the store.
     pub(crate) fn redact(&self, text: String) -> String {
         let text = zeroize::Zeroizing::new(text);
         self.credentials.redact_echo(&text)
-    }
-}
-
-fn target(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-/// libpq's host, hostaddr and port lists, paired by position: one port for every endpoint, or one
-/// per endpoint; a hostaddr is the address to dial (an IP) and its host the name.
-fn endpoints(
-    hosts: Option<&str>,
-    hostaddrs: Option<&str>,
-    ports: &str,
-) -> Result<Vec<Endpoint>, Error> {
-    let names: Vec<&str> = hosts.map_or_else(Vec::new, |h| h.split(',').collect());
-    let addrs: Vec<&str> = hostaddrs.map_or_else(Vec::new, |h| h.split(',').collect());
-    if !names.is_empty() && !addrs.is_empty() && names.len() != addrs.len() {
-        return Err(config_err(format!(
-            "could not match {} host names to {} hostaddr values",
-            names.len(),
-            addrs.len()
-        )));
-    }
-    let n = names.len().max(addrs.len()).max(1);
-    let ports = ports
-        .split(',')
-        .map(|p| {
-            if p.is_empty() {
-                Ok(5432)
-            } else {
-                p.parse()
-                    .map_err(|_| config_err("invalid value for option `port`"))
-            }
-        })
-        .collect::<Result<Vec<u16>, Error>>()?;
-    if ports.len() != 1 && ports.len() != n {
-        return Err(config_err(format!(
-            "could not match {} port numbers to {n} hosts",
-            ports.len()
-        )));
-    }
-    (0..n)
-        .map(|i| {
-            let name = names.get(i).copied().unwrap_or("");
-            let addr = addrs.get(i).copied().unwrap_or("");
-            if !addr.is_empty() && addr.parse::<std::net::IpAddr>().is_err() {
-                return Err(config_err("invalid value for option `hostaddr`"));
-            }
-            let (name, dial) = match (name.is_empty(), addr.is_empty()) {
-                (true, true) => ("localhost", "localhost"),
-                (true, false) => (addr, addr),
-                (false, true) => (name, name),
-                (false, false) => (if name.starts_with('/') { addr } else { name }, addr),
-            };
-            let port = ports[if ports.len() == 1 { 0 } else { i }];
-            Ok(Endpoint {
-                name: name.to_string(),
-                dial: dial.to_string(),
-                port,
-                target: target(dial, port),
-            })
-        })
-        .collect()
-}
-
-fn decode(s: &str) -> Result<String, Error> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = |c: u8| (c as char).to_digit(16);
-            match (
-                b.get(i + 1).and_then(|c| hex(*c)),
-                b.get(i + 2).and_then(|c| hex(*c)),
-            ) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => return Err(config_err("invalid percent encoding")),
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).map_err(|_| config_err("invalid percent encoding"))
-}
-
-/// The libpq keyword form: `key=value` pairs, whitespace around `=` allowed, single-quoted values
-/// with `\'` and `\\` escapes.
-pub(super) fn keywords(s: &str) -> Result<Vec<(String, String)>, Error> {
-    let mut out = Vec::new();
-    let mut it = s.chars().peekable();
-    loop {
-        while it.peek().is_some_and(|c| c.is_whitespace()) {
-            it.next();
-        }
-        if it.peek().is_none() {
-            return Ok(out);
-        }
-        let mut key = String::new();
-        while let Some(&c) = it.peek() {
-            if c == '=' || c.is_whitespace() {
-                break;
-            }
-            key.push(c);
-            it.next();
-        }
-        while it.peek().is_some_and(|c| c.is_whitespace()) {
-            it.next();
-        }
-        if it.next() != Some('=') {
-            return Err(config_err(
-                "unexpected EOF: a connection parameter without `=` (expected key=value)",
-            ));
-        }
-        while it.peek().is_some_and(|c| c.is_whitespace()) {
-            it.next();
-        }
-        let mut value = String::new();
-        if it.peek() == Some(&'\'') {
-            it.next();
-            loop {
-                match it.next() {
-                    None => {
-                        return Err(config_err("unterminated quoted connection parameter value"));
-                    }
-                    Some('\'') => break,
-                    Some('\\') => match it.next() {
-                        Some(c) => value.push(c),
-                        None => {
-                            return Err(config_err(
-                                "unterminated quoted connection parameter value",
-                            ));
-                        }
-                    },
-                    Some(c) => value.push(c),
-                }
-            }
-        } else {
-            while let Some(&c) = it.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                if c == '\\' {
-                    it.next();
-                    if let Some(n) = it.next() {
-                        value.push(n);
-                    }
-                    continue;
-                }
-                value.push(c);
-                it.next();
-            }
-        }
-        out.push((key, value));
     }
 }
 
@@ -624,7 +202,12 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            let mut v = zeroize::Zeroizing::new(crate::cold::lossy(f.value_bytes()));
+            // A server failure keeps its own fields, read once from its ErrorResponse: valid UTF-8
+            // is copied once into the field's String; a lossy read already is that String.
+            let mut v = zeroize::Zeroizing::new(match String::from_utf8_lossy(f.value_bytes()) {
+                std::borrow::Cow::Borrowed(text) => String::from(text),
+                std::borrow::Cow::Owned(text) => text,
+            });
             match f.type_() {
                 b'S' => {
                     zeroize::Zeroize::zeroize(&mut e.severity);
@@ -732,7 +315,7 @@ impl Error {
     /// A connect failure (the host's connector could not reach the server).
     #[must_use]
     pub fn connect(cause: impl fmt::Display) -> Self {
-        Self::new(Kind_::Connect(crate::cold::rendered(&cause)))
+        Self::new(Kind_::Connect(owned_text(&cause)))
     }
 }
 
@@ -770,28 +353,25 @@ pub(crate) fn owned_text(text: &(impl fmt::Display + ?Sized)) -> String {
 }
 
 fn parse_err(e: impl fmt::Display) -> Error {
-    Error::new(Kind_::Parse(crate::cold::rendered(&e)))
+    Error::new(Kind_::Parse(owned_text(&e)))
 }
 
 fn io_err(e: impl fmt::Display) -> Error {
-    Error::new(Kind_::Io(crate::cold::rendered(&e)))
+    Error::new(Kind_::Io(owned_text(&e)))
 }
 
 fn tls_err(e: impl fmt::Display) -> Error {
-    Error::new(Kind_::Tls(crate::cold::rendered(&e)))
+    Error::new(Kind_::Tls(owned_text(&e)))
 }
 
 /// A parameter that could not be written: its position and why.
 fn to_sql_err(i: usize, why: impl fmt::Display) -> Error {
-    Error::new(Kind_::ToSql(i, crate::cold::rendered(&why)))
+    Error::new(Kind_::ToSql(i, owned_text(&why)))
 }
 
 /// A column that could not be read as asked: its name and why.
 fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
-    Error::new(Kind_::FromSql(
-        crate::cold::owned(name),
-        crate::cold::rendered(&why),
-    ))
+    Error::new(Kind_::FromSql(String::from(name), owned_text(&why)))
 }
 
 /// A result column.
@@ -823,8 +403,7 @@ impl RowIndex for &str {
 pub struct Row {
     columns: Arc<[Column]>,
     body: DataRowBody,
-    /// How many fields the row holds: every one was read whole when the row arrived, so a
-    /// field's range is found again by reading the same lengths.
+    /// How many fields the row carries (each one's range was checked when the row came in).
     fields: usize,
 }
 
@@ -840,7 +419,7 @@ impl Row {
     /// Column `idx` as `T`.
     pub fn try_get<'a, I: RowIndex, T: FromSql<'a>>(&'a self, idx: I) -> Result<T, Error> {
         let Some(i) = idx.index(&self.columns) else {
-            return Err(Error::new(Kind_::Column(crate::cold::rendered(&idx))));
+            return Err(Error::new(Kind_::Column(owned_text(&idx))));
         };
         let ty = &self.columns[i].type_;
         let name = &self.columns[i].name;
@@ -855,25 +434,23 @@ impl Row {
             ));
         }
 
-        let short = || {
-            Error::new(Kind_::FromSql(
-                name.clone(),
-                format!(
+        let range = if i < self.fields {
+            self.body.ranges().nth(i).map_err(parse_err)?
+        } else {
+            None
+        };
+        let Some(range) = range else {
+            return Err(from_sql_err(
+                name,
+                format_args!(
                     "the server sent a row of {} fields for {} columns",
                     self.fields,
                     self.columns.len()
                 ),
-            ))
-        };
-        if i >= self.fields {
-            return Err(short());
-        }
-        let Some(range) = self.body.ranges().nth(i).map_err(parse_err)? else {
-            return Err(short());
+            ));
         };
         let raw = range.map(|r| &self.body.buffer()[r]);
-        T::from_sql_nullable(ty, raw)
-            .map_err(|e| Error::new(Kind_::FromSql(name.clone(), e.to_string())))
+        T::from_sql_nullable(ty, raw).map_err(|e| from_sql_err(name, e))
     }
 }
 
@@ -896,7 +473,7 @@ const STATEMENTS_KEPT: usize = 256;
 #[derive(Default)]
 struct Cache {
     backend_pid: Option<i32>,
-    by_sql: HashMap<String, (Arc<Statement>, u64), BuildHasherDefault<SqlHasher>>,
+    by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
     /// The use clock (least recently run goes first) and the next statement's number.
     tick: u64,
     next: u64,
@@ -1030,7 +607,7 @@ impl fmt::Debug for Client {
 }
 
 fn auth_err(why: impl fmt::Display) -> Error {
-    Error::new(Kind_::Authentication(crate::cold::rendered(&why)))
+    Error::new(Kind_::Authentication(owned_text(&why)))
 }
 
 /// Keep postgres-protocol's ordered, extension-free server-first grammar and its 100,000
@@ -1164,7 +741,7 @@ impl Client {
     /// One endpoint's connect: dial, secure, authenticate, check the session's kind.
     async fn attempt(wire: &Wire, cfg: &Config, endpoint: &Endpoint) -> Result<Client, Error> {
         let ms = cfg.connect_bound_ms();
-        wire.connect_timed(0, Some(&endpoint.target), ms)
+        wire.connect_timed(0, Some(&endpoint.address), ms)
             .await
             .map_err(Error::connect)?;
         let reused = wire.reused();
@@ -1206,12 +783,14 @@ impl Client {
             frontend::ssl_request(&mut out);
             self.send(&out).await?;
             let answer = self.read_byte().await?;
-            if answer != b'S' {
-                return Err(Error::new(Kind_::Tls(
-                    "server does not support TLS".to_string(),
-                )));
+            if answer != b'S' && cfg.ssl == SslMode::Require {
+                return Err(tls_err("server does not support TLS"));
             }
-            self.upgrade(endpoint).await?;
+            if answer == b'S' {
+                self.upgrade(cfg, endpoint).await?;
+            } else if answer != b'N' {
+                return Err(tls_err("unexpected answer to the SSLRequest"));
+            }
         }
         self.startup(cfg).await?;
         self.check_session_attrs(cfg).await
@@ -1223,10 +802,12 @@ impl Client {
             return Err(tls_err("server sent unencrypted data after accepting TLS"));
         }
         let name = Some(endpoint.name.as_str());
-        self.wire
-            .upgrade_secure(name)
-            .await
-            .map_err(|e| Error::new(Kind_::Tls(e.to_string())))
+        let secured = if cfg.ssl == SslMode::Prefer {
+            self.wire.upgrade_secure_unverified(name).await
+        } else {
+            self.wire.upgrade_secure(name).await
+        };
+        secured.map_err(tls_err)
     }
 
     async fn check_session_attrs(&mut self, cfg: &Config) -> Result<(), Error> {
@@ -1634,10 +1215,13 @@ impl Client {
                 Message::BindComplete | Message::EmptyQueryResponse => {}
                 Message::DataRow(body) => {
                     if failed.is_none() {
+                        // Every field's range is checked now; `Row::try_get` reads it again.
                         let mut fields = 0;
-                        let mut it = body.ranges();
-                        while it.next().map_err(parse_err)?.is_some() {
-                            fields += 1;
+                        {
+                            let mut it = body.ranges();
+                            while it.next().map_err(parse_err)?.is_some() {
+                                fields += 1;
+                            }
                         }
                         rows.row(Row {
                             columns: columns.clone(),
@@ -1716,8 +1300,7 @@ impl Client {
                         let Stmt::Query(sql, params) = stmt else {
                             unreachable!()
                         };
-                        let mut rows = Vec::new();
-                        let answer = self.run(sql, params, &mut rows).await.map(|n| (rows, n));
+                        let answer = self.run(sql, params).await;
                         let failed = answer.is_err();
                         answers.push(answer);
                         i += 1;
@@ -1784,11 +1367,7 @@ impl Client {
             let answer = match &prepared {
                 None => self.read_simple().await.map(|()| (Vec::new(), 0)),
                 Some(stmt) => {
-                    let mut rows = Vec::new();
-                    let answer = self
-                        .read_bound(&stmt.columns, &mut rows)
-                        .await
-                        .map(|n| (rows, n));
+                    let answer = self.read_bound(&stmt.columns).await;
                     if let Err(e) = &answer {
                         if is_stale_statement(e) {
                             if e.code().map(SqlState::code) == Some("26000") {
@@ -1895,8 +1474,7 @@ fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Re
     if types.len() != params.len() {
         return Err(Error::new(Kind_::Parameters(types.len(), params.len())));
     }
-    // The parameter whose conversion failed; its error comes back as the bind's own.
-    let mut failed: Option<usize> = None;
+    let mut failed: Option<(usize, String)> = None;
     let mut index = 0;
     let bound = frontend::bind(
         "",
@@ -1910,7 +1488,7 @@ fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Re
                 Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
                 Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
                 Err(e) => {
-                    failed = Some(i);
+                    failed = Some((i, e.to_string()));
                     Err(e)
                 }
             }
@@ -1919,9 +1497,12 @@ fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Re
         out,
     );
     if let Err(e) = bound {
-        return Err(match e {
-            frontend::BindError::Conversion(e) => to_sql_err(failed.unwrap_or(0), e),
-            frontend::BindError::Serialization(e) => parse_err(e),
+        return Err(match failed {
+            Some((i, t)) => Error::new(Kind_::ToSql(i, t)),
+            None => match e {
+                frontend::BindError::Conversion(e) => Error::new(Kind_::ToSql(0, e.to_string())),
+                frontend::BindError::Serialization(e) => parse_err(e),
+            },
         });
     }
     frontend::execute("", 0, out).map_err(parse_err)?;
@@ -1933,12 +1514,8 @@ fn type_of(oid: u32) -> Type {
     if let Some(ty) = Type::from_oid(oid) {
         return ty;
     }
-    Type::new(
-        crate::cold::rendered(&oid),
-        oid,
-        Kind::Simple,
-        String::new(),
-    )
+    // An unknown type is named once, when a statement using it is first prepared.
+    Type::new(owned_text(&oid), oid, Kind::Simple, String::new())
 }
 
 /// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and

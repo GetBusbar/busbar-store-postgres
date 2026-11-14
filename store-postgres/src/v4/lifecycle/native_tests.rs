@@ -245,9 +245,8 @@ fn checkpoint(
         result: Secret::new(vec![42]),
     })
     .unwrap();
-    let fingerprint = candidate.fingerprint();
-    let decision = run(target.commit_for_test(candidate)).unwrap();
-    let Decision::Applied(original_result) = decision else {
+    let decision = run(target.commit_test(candidate)).unwrap();
+    let Decision::Applied(_) = decision else {
         panic!("checkpoint not applied: {decision:?}")
     };
 }
@@ -409,7 +408,7 @@ fn released_source_guards_pages_and_completion_restart() {
     })
     .unwrap();
     assert!(matches!(
-        run(target.commit_for_test(initial)),
+        run(target.commit_test(initial)),
         Ok(Decision::Applied(_))
     ));
     checkpoint(target.as_ref(), up, CompletionPhase::Activation, None);

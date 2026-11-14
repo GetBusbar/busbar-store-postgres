@@ -21,51 +21,51 @@ fn test_secret(tag: &str) -> String {
 fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
     let s = test_secret("dsn");
     for (dsn, expected) in [
-        ("postgres://user:s3cr3t@127.0.0.1:5432/db", "s3cr3t"),
-        ("postgresql://u:p%40ss@127.0.0.1/db", "p@ss"),
+        (format!("postgres://user:{s}@host:5432/db"), s.clone()),
         (
-            "host=127.0.0.1 user=u password=kwsecret dbname=x",
-            "kwsecret",
+            format!("postgresql://u:{s}%40ss@host/db"),
+            format!("{s}@ss"),
+        ),
+        (format!("host=db user=u password={s} dbname=x"), s.clone()),
+        (
+            format!("host = db user = u password = {s} dbname = x"),
+            s.clone(),
         ),
         (
-            "host = 127.0.0.1 user = u password = spaced dbname = x",
-            "spaced",
+            format!("host=db password='{s} quoted' user=u"),
+            format!("{s} quoted"),
         ),
         (
-            "host=127.0.0.1 password='quoted secret' user=u",
-            "quoted secret",
+            format!("postgres://user@host:5432/db?password={s}"),
+            s.clone(),
         ),
         (
-            "postgres://user@127.0.0.1:5432/db?password=inquery",
-            "inquery",
+            format!("postgres://user@host:5432/db?connect_timeout=10&password={s}"),
+            s.clone(),
         ),
         (
-            "postgres://user@127.0.0.1:5432/db?connect_timeout=10&password=after",
-            "after",
+            format!("postgres://u:{s}@host/db?options=label@other"),
+            s.clone(),
         ),
         (
-            "postgres://u:secret@127.0.0.1/db?options=label@other",
-            "secret",
+            format!(r"host=db user=u password='{s}\' and\\slash'"),
+            format!("{s}' and\\slash"),
         ),
         (
-            r"host=127.0.0.1 user=u password='quote\' and\\slash'",
-            "quote' and\\slash",
+            format!(r"host=db user=u password={s}\ space"),
+            format!("{s} space"),
         ),
         (
-            r"host=127.0.0.1 user=u password=escaped\ space",
-            "escaped space",
+            format!("host=db user=u password='{s}  spaces'"),
+            format!("{s}  spaces"),
         ),
         (
-            "host=127.0.0.1 user=u password='two  spaces'",
-            "two  spaces",
+            format!("host=db user=u password='{s}?password=after'"),
+            format!("{s}?password=after"),
         ),
         (
-            "host=127.0.0.1 user=u password='before?password=after'",
-            "before?password=after",
-        ),
-        (
-            "host=127.0.0.1 user=u password='before://u:wrong@127.0.0.1'",
-            "before://u:wrong@127.0.0.1",
+            format!("host=db user=u password='{s}://u:x@host'"),
+            format!("{s}://u:x@host"),
         ),
     ] {
         let store = ConnectionSettings::new(&dsn).unwrap();
