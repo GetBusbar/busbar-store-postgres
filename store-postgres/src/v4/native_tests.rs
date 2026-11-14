@@ -1170,3 +1170,36 @@ fn native_pipelines_cross_the_request_bound_and_survive_a_failed_statement() {
         other => panic!("{other:?}"),
     }
 }
+
+/// WASTE-STORES W10 (test 6): a warm transaction begins (isolation, timeouts, synchronous commit
+/// and the durability check) in one round trip, before any advisory lock. The send counter is
+/// process-wide; nextest runs each test in its own process.
+#[test]
+#[ignore = "requires explicit disposable BUSBAR_TEST_POSTGRES_V4_URL; native qualification"]
+fn native_transaction_begins_in_one_round_trip() {
+    use super::native::BEGIN_TURNS;
+    let f = Fixture::fresh();
+    let at = address(10, b"k");
+    read(&f.store, vec![at.clone()], None).unwrap();
+    BEGIN_TURNS.store(0, Ordering::Relaxed);
+    read(&f.store, vec![at.clone()], None).unwrap();
+    assert_eq!(
+        BEGIN_TURNS.load(Ordering::Relaxed),
+        1,
+        "read: begin round trips"
+    );
+    BEGIN_TURNS.store(0, Ordering::Relaxed);
+    assert_applied(run(f.store.commit(candidate(
+        &f.store,
+        2,
+        1,
+        vec![],
+        vec![put(at, b"v")],
+        None,
+    ))));
+    assert_eq!(
+        BEGIN_TURNS.load(Ordering::Relaxed),
+        1,
+        "commit: begin round trips"
+    );
+}
