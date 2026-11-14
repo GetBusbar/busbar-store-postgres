@@ -84,3 +84,31 @@ fn raw_delimiters_do_not_turn_a_path_or_query_into_native_userinfo() {
         assert!(CredUrl::parse_postgres(text).is_err());
     }
 }
+
+/// The strict decoder every captured spelling goes through (DEPENDENCY-LADDER S19): any `%` not
+/// followed by two hex digits refuses, and the decoded bytes must be UTF-8.
+#[test]
+fn strict_percent_decoding_refuses_malformed_escapes_and_non_utf8() {
+    for (text, want) in [
+        ("postgres://u:p%41@h/db", &b"pA"[..]),
+        ("postgres://u:%2f%2F@h/db", b"//"),
+        ("postgres://u:a+b@h/db", b"a+b"),
+        ("postgres://u:%e2%82%ac@h/db", "\u{20ac}".as_bytes()),
+        ("postgres://u@h/db?%70assword=%25", b"%"),
+    ] {
+        let p = CredUrl::parse_postgres(text).unwrap();
+        assert_eq!(password(&p).as_deref(), Some(want), "{text:?}");
+    }
+    for text in [
+        "postgres://u:p%@h/db",
+        "postgres://u:p%4@h/db",
+        "postgres://u:p%zz@h/db",
+        "postgres://u:%%41@h/db",
+        "postgres://u:%FF@h/db",
+        "postgres://u@h/db?password=%4",
+        "postgres://u@h/db?pass%word=x",
+        "postgres://u@h/db?sslmode=%C3",
+    ] {
+        assert!(CredUrl::parse_postgres(text).is_err(), "{text:?}");
+    }
+}
