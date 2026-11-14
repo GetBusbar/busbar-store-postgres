@@ -10,8 +10,8 @@ use crate::{pgwire, Session};
 use busbar_contract::abi::sdk::store::wire::Wire;
 use busbar_contract::persistence::legacy_row::{self, Cell};
 use busbar_contract::redacted::{OwnerSeal, Secret};
+use busbar_contract::secure::SecureVec;
 use postgres_types::{FromSql, Type};
-use zeroize::Zeroizing;
 
 mod catalogue;
 
@@ -500,8 +500,8 @@ enum NativeCell {
     Null,
     Integer(i64),
     Real(u64),
-    Text(Zeroizing<Vec<u8>>),
-    Blob(Zeroizing<Vec<u8>>),
+    Text(SecureVec),
+    Blob(SecureVec),
 }
 impl Drop for NativeCell {
     fn drop(&mut self) {
@@ -549,8 +549,8 @@ impl<'a> FromSql<'a> for NativeCell {
             Type::FLOAT8 => {
                 Self::Real(u64::from_be_bytes(raw.try_into().map_err(|_| malformed())?))
             }
-            Type::TEXT => Self::Text(Zeroizing::new(raw.to_vec())),
-            Type::BYTEA => Self::Blob(Zeroizing::new(raw.to_vec())),
+            Type::TEXT => Self::Text(SecureVec::from(raw)),
+            Type::BYTEA => Self::Blob(SecureVec::from(raw)),
             _ => return Err(malformed().into()),
         })
     }

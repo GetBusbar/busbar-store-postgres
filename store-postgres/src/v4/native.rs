@@ -922,6 +922,11 @@ pub(super) async fn commit(
     expected_digests.extend(expected.iter().map(|e| locator(e.at())));
     let digest_values = digest_slices(&expected_digests);
     let get_params = digest_params(&digest_values);
+    // The control rows' locators live as long as the reads they are pipelined with.
+    let root_digest = locator(root_at);
+    let writer_digest = locator(writer_at);
+    let (root_digest, writer_digest): (&[u8], &[u8]) = (&root_digest, &writer_digest);
+    let (root_params, writer_params): ([Param; 1], [Param; 1]) = ([&root_digest], [&writer_digest]);
     let reads = || {
         std::iter::once(Stmt::Query(NOW, &[])).chain(get_params.iter().map(|p| Stmt::Query(GET, p)))
     };
@@ -949,11 +954,6 @@ pub(super) async fn commit(
         (root, writer, initializing, None)
     } else {
         // Both control rows, share-locked in the same order, then the reads: one round trip.
-        let root_digest = locator(root_at);
-        let writer_digest = locator(writer_at);
-        let (root_digest, writer_digest): (&[u8], &[u8]) = (&root_digest, &writer_digest);
-        let (root_params, writer_params): ([Param; 1], [Param; 1]) =
-            ([&root_digest], [&writer_digest]);
         let mut stmts: Vec<Stmt> = Vec::with_capacity(get_params.len() + 3);
         stmts.push(Stmt::Query(GET_SHARE, &root_params));
         stmts.push(Stmt::Query(GET_SHARE, &writer_params));

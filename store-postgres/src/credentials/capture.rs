@@ -11,7 +11,7 @@ fn strict(s: &str) -> Result<Bytes, &'static str> {
 }
 
 fn remember(echoes: &mut Vec<Cred>, raw: &str, decoded: &Bytes) {
-    echoes.push(Cred::captured(Zeroizing::new(raw.as_bytes().to_vec())));
+    echoes.push(Cred::captured(SecureVec::from(raw.as_bytes())));
     echoes.push(Cred::captured(decoded.clone()));
 }
 
@@ -43,7 +43,7 @@ pub(super) fn visit_postgres_keyword<'a>(
         while next(i).is_some_and(char::is_whitespace) {
             i += next(i).expect("character").len_utf8();
         }
-        let mut value = Zeroizing::new(String::with_capacity(text.len() - i));
+        let mut value = busbar_contract::secure::SecureString::with_capacity(text.len() - i);
         if next(i) == Some('\'') {
             i += 1;
             loop {
@@ -59,9 +59,9 @@ pub(super) fn visit_postgres_keyword<'a>(
                         return Err("unterminated quoted connection parameter value");
                     };
                     i += c.len_utf8();
-                    busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
+                    value.push(c);
                 } else {
-                    busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
+                    value.push(c);
                 }
             }
         } else {
@@ -70,14 +70,14 @@ pub(super) fn visit_postgres_keyword<'a>(
                 if c == '\\' {
                     if let Some(c) = next(i) {
                         i += c.len_utf8();
-                        busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
+                        value.push(c);
                     }
                 } else {
-                    busbar_contract::secure::append_str(&mut value, c.encode_utf8(&mut [0; 4]));
+                    value.push(c);
                 }
             }
         }
-        let bytes = Zeroizing::new(value.as_bytes().to_vec());
+        let bytes = value.into_bytes();
         visit(key, bytes, &text[start..i])?;
     }
 }

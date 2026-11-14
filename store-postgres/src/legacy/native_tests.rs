@@ -17,7 +17,7 @@ use std::sync::{
 
 busbar_contract::own_seal!(Own);
 struct Probe {
-    settings: Zeroizing<Vec<u8>>,
+    settings: SecureVec,
     own: Own,
 }
 impl Backend for Probe {
@@ -39,7 +39,7 @@ impl Backend for Probe {
         >,
     ) -> Result<Self, String> {
         Ok(Self {
-            settings: Zeroizing::new(settings.to_vec()),
+            settings: SecureVec::from(settings),
             own: Own::here(),
         })
     }

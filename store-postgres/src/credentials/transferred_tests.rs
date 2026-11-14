@@ -5,7 +5,7 @@ use busbar_contract::abi::sdk::cred::SealedWrite;
 use busbar_contract::abi::sdk::test_support::chip::drive_sealed;
 use std::task::Poll;
 fn cred(s: &str) -> Password {
-    Password::capture(Zeroizing::new(s.as_bytes().to_vec()), false)
+    Password::capture(SecureVec::from(s.as_bytes()), false)
 }
 fn allowing(s: &str) -> Password {
     let mut password = cred(s);
@@ -124,12 +124,12 @@ fn pg_scram_raw_fallback_uses_the_original_bytes_not_a_partly_mapped_password() 
         "a\u{0627}b".as_bytes(),
         "\u{0627}1".as_bytes(),
     ] {
-        let c = Password::capture(Zeroizing::new(bytes.to_vec()), false);
+        let c = Password::capture(SecureVec::from(bytes), false);
         let (_, link) = c
             .pg_scram_sha256("n=,r=abc", "r=abcdef,s=QUJD,i=4096", b"n,,")
             .expect("PostgreSQL accepts original bytes when SASLprep fails");
 
-        let mut salted = Zeroizing::new([0_u8; 32]);
+        let mut salted = busbar_contract::secure::SecureArray::<32>::zeroed();
         pbkdf2::derive(
             pbkdf2::PBKDF2_HMAC_SHA256,
             std::num::NonZeroU32::new(4096).unwrap(),

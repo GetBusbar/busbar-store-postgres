@@ -173,7 +173,8 @@ pub(super) async fn read(session: &mut Session) -> Result<Record, Error> {
     Ok(record)
 }
 pub(super) async fn write(session: &mut Session, record: &Record) -> Result<(), Error> {
-    let bytes = Zeroizing::new(serde_json::to_vec(record).map_err(|_| Error::Corrupt)?);
+    let mut bytes = SecureVec::new();
+    serde_json::to_writer(&mut bytes, record).map_err(|_| Error::Corrupt)?;
     if bytes.len() > 4 * 1024 * 1024 {
         return Err(Error::Bounds);
     }

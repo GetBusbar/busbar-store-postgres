@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 # Owner-side credential normalization and SCRAM public framing.
 base64 = { workspace = true }
-getrandom = { workspace = true }
 # SASLprep into a wiping buffer (`saslprep_into`, DEPENDENCY-LADDER F13 fork).
 stringprep = { workspace = true, features = ["zeroize"] }
 serde = { workspace = true }

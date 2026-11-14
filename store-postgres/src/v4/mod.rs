@@ -9,7 +9,6 @@ use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::*;
 use busbar_contract::redacted::Secret;
 use std::sync::{Arc, OnceLock};
-use zeroize::Zeroizing;
 mod lifecycle;
 // busbar:request-path
 #[cfg_attr(
@@ -273,8 +272,7 @@ fn refusal(error: native::Open) -> String {
     }
 }
 fn held(bytes: Vec<u8>) -> Secret<Vec<u8>, Own> {
-    let mut bytes = Zeroizing::new(bytes);
-    Secret::held(std::mem::take(&mut *bytes))
+    Secret::held(bytes)
 }
 
 #[cfg(test)]

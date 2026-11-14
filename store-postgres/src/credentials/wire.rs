@@ -42,12 +42,9 @@ pub fn pg_scram_nonce() -> Result<ScramNonce, Refused> {
     while len < 24 {
         // 48 draws almost always yield the 24 accepted bytes in one call.
         let mut random = [0u8; 48];
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: one kernel draw per SCRAM handshake, when a new server connection authenticates"
-        )]
-        let drawn = getrandom::fill(&mut random);
-        drawn.map_err(|_| Refused("no randomness for the SCRAM nonce"))?;
+        // The crypto seam's userspace CSPRNG (seeded once per thread), not a syscall per draw.
+        busbar_contract::crypto::fill(&mut random)
+            .map_err(|_| Refused("no randomness for the SCRAM nonce"))?;
         for b in random {
             if b >= 186 {
                 continue;
