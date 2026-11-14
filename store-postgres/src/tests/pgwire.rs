@@ -380,15 +380,11 @@ fn a_data_row_short_of_its_columns_is_an_error_not_a_panic() {
         type_: Type::TEXT,
     };
     let columns: Arc<[super::Column]> = vec![column("a"), column("b")].into();
-    let mut ranges = Vec::new();
-    let mut it = body.ranges();
-    while let Some(r) = it.next().unwrap() {
-        ranges.push(r);
-    }
+    let fields = body.ranges().count().unwrap();
     let row = super::Row {
         columns,
         body,
-        ranges,
+        fields,
     };
     assert_eq!(row.try_get::<_, &str>(0).unwrap(), "ab");
     let e = row.try_get::<_, &str>(1).unwrap_err();
@@ -425,11 +421,12 @@ fn prepared_statements_drop_the_least_recently_run_past_the_bound() {
     c.get("new");
     c.insert("new", stmt(9999));
     assert_eq!(c.by_sql.len(), super::STATEMENTS_KEPT);
-    assert_eq!(c.closing, ["s1"]);
+    let closing = |c: &super::Cache| c.closing.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    assert_eq!(closing(&c), ["s1"]);
     assert!(c.get("q1").is_none() && c.get("q0").is_some());
 
     c.forget("q0");
-    assert_eq!(c.closing, ["s1", "s0"]);
+    assert_eq!(closing(&c), ["s1", "s0"]);
     c.forget_all();
     assert!(c.by_sql.is_empty());
     assert_eq!(c.closing.len(), super::STATEMENTS_KEPT + 1);
@@ -715,14 +712,14 @@ fn native_row_debug_does_not_expose_cell_bytes() {
     let Message::DataRow(body) = buffer.message().unwrap().unwrap() else {
         panic!("row");
     };
-    let ranges = body.ranges().collect().unwrap();
+    let fields = body.ranges().count().unwrap();
     let row = Row {
         columns: Arc::from([Column {
             name: "secret".into(),
             type_: Type::TEXT,
         }]),
         body,
-        ranges,
+        fields,
     };
     assert_eq!(row.try_get::<_, &str>(0).unwrap(), "private-native-row");
     assert!(!format!("{row:?}").contains("private-native-row"));

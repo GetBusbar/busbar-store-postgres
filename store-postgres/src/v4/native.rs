@@ -8,7 +8,7 @@ use busbar_contract::abi::sdk::store::v4::metadata;
 pub(super) use busbar_contract::abi::sdk::store::v4::slot::PHYSICAL_VERSION;
 use busbar_contract::abi::sdk::store::v4::slot::{self as sdk_slot, Verdict};
 use busbar_contract::persistence::control;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 pub(super) const SCHEMA: &str = "CREATE SCHEMA busbar_persistence_v4;
 CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL);
 CREATE TABLE busbar_persistence_v4.records (locator bytea PRIMARY KEY, namespace bytea NOT NULL, key bytea NOT NULL, value bytea NOT NULL);
@@ -32,11 +32,46 @@ fn db(_: crate::pgwire::Error) -> Failure {
 fn exact<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], Failure> {
     bytes.try_into().map_err(|_| Failure::Corrupt)
 }
-fn locator(address: &Address) -> [u8; 32] {
-    let mut bytes = Vec::with_capacity(16 + address.key.len());
-    bytes.extend_from_slice(&address.namespace);
-    bytes.extend_from_slice(&address.key);
-    busbar_contract::abi::sdk::digest::sha256(&bytes)
+/// A record's address, borrowed: the namespace and key a lookup reads, with no owned copy.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    namespace: [u8; 16],
+    key: &'a [u8],
+}
+impl<'a> At<'a> {
+    fn control(key: &'a [u8]) -> Self {
+        Self {
+            namespace: control::NAMESPACE.0,
+            key,
+        }
+    }
+    fn generation(ns: &'a [u8; 16]) -> Self {
+        Self {
+            namespace: control::GENERATION_NAMESPACE.0,
+            key: ns,
+        }
+    }
+}
+impl<'a> From<&'a Address> for At<'a> {
+    fn from(address: &'a Address) -> Self {
+        Self {
+            namespace: address.namespace,
+            key: &address.key,
+        }
+    }
+}
+fn locator<'a>(at: impl Into<At<'a>>) -> [u8; 32] {
+    thread_local! {
+        /// The digest input (namespace, then key), reused by every lookup on this thread.
+        static INPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let at = at.into();
+    INPUT.with_borrow_mut(|bytes| {
+        bytes.clear();
+        bytes.extend_from_slice(&at.namespace);
+        bytes.extend_from_slice(at.key);
+        busbar_contract::abi::sdk::digest::sha256(bytes)
+    })
 }
 // This database-local key space is reserved for the canonical v4 adapter.
 // Gate sorts before every nonnegative namespace hash. Hash collisions only add
@@ -279,7 +314,7 @@ async fn observation(
 }
 async fn get(
     tx: &mut Transaction<'_>,
-    a: &Address,
+    a: At<'_>,
     share: bool,
 ) -> Result<Option<Secret<Vec<u8>, Own>>, Failure> {
     if a.namespace == control::GENERATION_NAMESPACE.0 && a.key.len() != 16 {
@@ -301,12 +336,14 @@ async fn get(
     }
     Ok(Some(held(row.try_get(2).map_err(db)?)))
 }
+#[cfg(test)]
 fn control_address(key: &[u8]) -> Address {
     Address {
         namespace: control::NAMESPACE.0,
         key: key.to_vec(),
     }
 }
+#[cfg(test)]
 fn generation_address(ns: [u8; 16]) -> Address {
     Address {
         namespace: control::GENERATION_NAMESPACE.0,
@@ -314,7 +351,7 @@ fn generation_address(ns: [u8; 16]) -> Address {
     }
 }
 async fn generation(tx: &mut Transaction<'_>, ns: [u8; 16]) -> Result<u64, Failure> {
-    match get(tx, &generation_address(ns), false).await? {
+    match get(tx, At::generation(&ns), false).await? {
         None => Ok(0),
         Some(v) => {
             let b: &[u8] = v.expose_own(&Own::here());
@@ -327,11 +364,11 @@ async fn generation(tx: &mut Transaction<'_>, ns: [u8; 16]) -> Result<u64, Failu
         }
     }
 }
-async fn put(tx: &mut Transaction<'_>, a: &Address, value: &[u8]) -> Result<(), Failure> {
+async fn put(tx: &mut Transaction<'_>, a: At<'_>, value: &[u8]) -> Result<(), Failure> {
     // Verify full address even for a digest conflict: never overwrite a collision.
     get(tx, a, false).await?;
     let digest = locator(a);
-    let changed=tx.execute("INSERT INTO busbar_persistence_v4.records(locator,namespace,key,value) VALUES($1,$2,$3,$4) ON CONFLICT(locator) DO UPDATE SET value=EXCLUDED.value WHERE records.namespace=EXCLUDED.namespace AND records.key=EXCLUDED.key",&[&&digest[..],&&a.namespace[..],&&a.key[..],&value]).await.map_err(db)?;
+    let changed=tx.execute("INSERT INTO busbar_persistence_v4.records(locator,namespace,key,value) VALUES($1,$2,$3,$4) ON CONFLICT(locator) DO UPDATE SET value=EXCLUDED.value WHERE records.namespace=EXCLUDED.namespace AND records.key=EXCLUDED.key",&[&&digest[..],&&a.namespace[..],&a.key,&value]).await.map_err(db)?;
     if changed != 1 {
         return Err(Failure::Corrupt);
     }
@@ -373,7 +410,7 @@ pub(super) async fn read(
     } else {
         let mut values = Vec::new();
         for a in &r.addresses {
-            values.push(get(&mut tx, a, false).await?)
+            values.push(get(&mut tx, a.into(), false).await?)
         }
         ReadResult::Values {
             observed_at: now,
@@ -592,7 +629,7 @@ pub(super) async fn commit(
         }
     }
     // Step 4: fence. A missing root or writer row is not admitted.
-    let root = get(&mut tx, &control_address(control::DATASET_KEY), true).await?;
+    let root = get(&mut tx, At::control(control::DATASET_KEY), true).await?;
     let initializing = if root.is_none() && control::initialization(c, info.dataset) {
         tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.slots IN EXCLUSIVE MODE").await.map_err(db)?;
         let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.slots)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
@@ -610,7 +647,7 @@ pub(super) async fn commit(
     };
     let writer = get(
         &mut tx,
-        &control_address(&control::writer_key(c.id.writer)),
+        At::control(&control::writer_key(c.id.writer)),
         true,
     )
     .await?;
@@ -665,7 +702,7 @@ pub(super) async fn commit(
         .await;
     }
     for p in &c.predicates {
-        let value = get(&mut tx, &p.address, false).await?;
+        let value = get(&mut tx, (&p.address).into(), false).await?;
         let matches = match (&p.expected, value.as_ref()) {
             (ExpectedValue::Absent, None) => true,
             (ExpectedValue::Exact(expected), Some(actual)) => {
@@ -686,7 +723,8 @@ pub(super) async fn commit(
             .await;
         }
     }
-    let mut namespaces = BTreeSet::new();
+    // Each touched namespace, and (filled below) the generation its commit advances to.
+    let mut namespaces = BTreeMap::new();
     // Step 7: writers this transaction closes (retired_through == admitted_through).
     let mut closed = Vec::new();
     for m in &c.mutations {
@@ -707,7 +745,7 @@ pub(super) async fn commit(
                 .iter()
                 .find(|p| p.address == *address)
                 .ok_or(Failure::Refused)?;
-            let previous = get(&mut tx, address, false).await?;
+            let previous = get(&mut tx, address.into(), false).await?;
             match (&p.expected, previous.as_ref()) {
                 (ExpectedValue::Absent, None) => {}
                 (ExpectedValue::Exact(e), Some(a))
@@ -732,27 +770,23 @@ pub(super) async fn commit(
                 }
             }
         }
-        namespaces.insert(namespace);
+        namespaces.insert(namespace, 0);
     }
     // Namespace-exclusive transaction locks stabilize predicates and ranges,
     // including absence, and protect every affected generation through COMMIT.
-    let mut advances = Vec::new();
-    for ns in namespaces {
-        advances.push((
-            ns,
-            generation(&mut tx, ns)
-                .await?
-                .checked_add(1)
-                .ok_or(Failure::Refused)?,
-        ))
+    for (ns, advance) in &mut namespaces {
+        *advance = generation(&mut tx, *ns)
+            .await?
+            .checked_add(1)
+            .ok_or(Failure::Refused)?;
     }
     for m in &c.mutations {
         match m {
             Mutation::Put { address, value } => {
-                put(&mut tx, address, value.expose_own(&Own::here())).await?
+                put(&mut tx, address.into(), value.expose_own(&Own::here())).await?
             }
             Mutation::Delete(address) => {
-                get(&mut tx, address, false).await?;
+                get(&mut tx, address.into(), false).await?;
                 let digest = locator(address);
                 tx.execute("DELETE FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3",&[&&digest[..],&&address.namespace[..],&&address.key[..]]).await.map_err(db)?;
             }
@@ -761,13 +795,22 @@ pub(super) async fn commit(
                 prefix,
                 exact_key_length,
             } => {
-                let length = exact_key_length.to_string();
+                // The length goes as text (`$3::text`), written into a stack buffer.
+                let mut text = [0u8; 20];
+                let free = {
+                    let mut out = &mut text[..];
+                    std::io::Write::write_fmt(&mut out, format_args!("{exact_key_length}"))
+                        .map_err(|_| Failure::Refused)?;
+                    out.len()
+                };
+                let length = std::str::from_utf8(&text[..text.len() - free])
+                    .map_err(|_| Failure::Refused)?;
                 tx.execute("DELETE FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND octet_length(key)::numeric=$3::text::numeric",&[&&namespace.0[..],&&prefix[..],&length]).await.map_err(db)?;
             }
         }
     }
-    for (ns, generation) in advances {
-        put(&mut tx, &generation_address(ns), &generation.to_le_bytes()).await?;
+    for (ns, generation) in &namespaces {
+        put(&mut tx, At::generation(ns), &generation.to_le_bytes()).await?;
     }
     record(&mut tx, writer_id, row, &fp, Verdict::Applied, observed_at).await?;
     // Closure deletes the closed writer's rows, serialized by the exclusive control-namespace
