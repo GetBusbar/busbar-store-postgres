@@ -328,10 +328,7 @@ pub fn initialize(store: &LoadedPersistence) {
         result: busbar_contract::Secret::new(Vec::new()),
     })
     .unwrap();
-    assert!(control::initialization(
-        candidate.candidate(),
-        store.info().dataset
-    ));
+    assert!(control::initialization(&candidate, store.info().dataset));
     assert!(matches!(
         run(store.commit_test(candidate)).unwrap(),
         Decision::Applied(_)
