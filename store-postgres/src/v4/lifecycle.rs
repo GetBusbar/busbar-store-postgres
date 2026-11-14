@@ -8,8 +8,8 @@ use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::abi::sdk::{digest::sha256, store::v4::metadata};
 use busbar_contract::persistence::{lifecycle::*, *};
 use busbar_contract::redacted::{constant_time_eq, Secret};
+use busbar_contract::secure::SecureVec;
 use std::sync::{Arc, Mutex};
-use zeroize::Zeroizing;
 mod control;
 mod guards;
 mod origin;
@@ -883,13 +883,12 @@ impl State {
         let mut rows = Vec::with_capacity(native.len());
         let mut last = None;
         for row in native {
-            let mut input = Zeroizing::new(Vec::new());
-            input
-                .try_reserve(32 + row.native_key.len() + row.bytes.expose_own(&Own::here()).len())
+            let held_bytes = row.bytes.expose_own(&Own::here());
+            let mut input = SecureVec::with_capacity(32 + row.native_key.len() + held_bytes.len())
                 .map_err(|_| Error::Bounds)?;
-            busbar_contract::secure::append(&mut input, &coverage);
-            busbar_contract::secure::append(&mut input, &row.native_key);
-            busbar_contract::secure::append(&mut input, row.bytes.expose_own(&Own::here()));
+            for part in [&coverage[..], &row.native_key[..], &held_bytes[..]] {
+                input.extend(part).map_err(|_| Error::Bounds)?;
+            }
             coverage = sha256(&input);
             last = Some(row.native_key.clone());
             rows.push(SourceRow {
@@ -1134,7 +1133,10 @@ async fn read_value(
     address: &Address,
 ) -> Result<Option<Secret<Vec<u8>, Own>>, Error> {
     // One exact allocation (LINT-RULES LR-117).
-    let key = Zeroizing::new([&address.namespace[..], &address.key[..]].concat());
+    let mut key = SecureVec::with_capacity(address.namespace.len() + address.key.len())
+        .map_err(|_| Error::Bounds)?;
+    key.extend(&address.namespace).map_err(|_| Error::Bounds)?;
+    key.extend(&address.key).map_err(|_| Error::Bounds)?;
     let locator = sha256(&key);
     let rows=session.client().query("SELECT CASE WHEN octet_length(value)<=67108864 THEN value ELSE NULL END FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3",&[&&locator[..],&&address.namespace[..],&address.key.as_slice()]).await.map_err(db)?;
     if rows.len() > 1 {
@@ -1493,20 +1495,22 @@ impl State {
                 if capacity > bounds.bytes as usize {
                     return Err(Error::Bounds);
                 }
-                let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-                busbar_contract::secure::append(&mut bytes, &[1]);
-                busbar_contract::secure::append(&mut bytes, &reader.decoder_digest());
-                busbar_contract::secure::append(&mut bytes, &table.to_le_bytes());
-                busbar_contract::secure::append(
-                    &mut bytes,
-                    &u32::try_from(length)
-                        .map_err(|_| Error::Bounds)?
-                        .to_le_bytes(),
-                );
-                if let Some(position) = &position {
-                    busbar_contract::secure::append(&mut bytes, position.expose_own(owner));
+                let mut bytes = SecureVec::with_capacity(capacity).map_err(|_| Error::Bounds)?;
+                let length = u32::try_from(length).map_err(|_| Error::Bounds)?;
+                for part in [
+                    &[1_u8][..],
+                    &reader.decoder_digest()[..],
+                    &table.to_le_bytes()[..],
+                    &length.to_le_bytes()[..],
+                ] {
+                    bytes.extend(part).map_err(|_| Error::Bounds)?;
                 }
-                Some(Secret::held(std::mem::take(&mut *bytes)))
+                if let Some(position) = &position {
+                    bytes
+                        .extend(position.expose_own(owner))
+                        .map_err(|_| Error::Bounds)?;
+                }
+                Some(Secret::held(bytes.into_vec()))
             };
             let mut coverage = busbar_contract::persistence::archive::Hasher::new();
             coverage.update(&source_digest);

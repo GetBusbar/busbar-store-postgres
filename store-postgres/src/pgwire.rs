@@ -22,6 +22,7 @@ use crate::credentials::{CredUrl, PgAuth};
 pub(crate) use crate::settings::dsn::{keywords, target};
 use busbar_contract::abi::sdk::cred::Seal;
 use busbar_contract::abi::sdk::store::wire::Wire;
+use busbar_contract::secure::SecureString;
 
 mod receive;
 use receive::ReceiveBuffer;
@@ -149,8 +150,8 @@ impl Config {
 
     /// Scrub a peer's echoed password without exposing the sealed credential to the store.
     pub(crate) fn redact(&self, text: String) -> String {
-        let text = zeroize::Zeroizing::new(text);
-        self.credentials.redact_echo(&text)
+        let text = SecureString::from(text);
+        self.credentials.redact_echo(text.as_str())
     }
 }
 
@@ -169,10 +170,10 @@ impl SqlState {
 /// A server-side failure (an `ErrorResponse`).
 #[derive(Clone)]
 pub struct DbError {
-    severity: String,
+    severity: SecureString,
     code: SqlState,
-    message: String,
-    constraint: Option<String>,
+    message: SecureString,
+    constraint: Option<SecureString>,
 }
 
 impl fmt::Debug for DbError {
@@ -182,46 +183,28 @@ impl fmt::Debug for DbError {
             .finish_non_exhaustive()
     }
 }
-impl Drop for DbError {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.severity.zeroize();
-        self.code.0.zeroize();
-        self.message.zeroize();
-        self.constraint.zeroize();
-    }
-}
 
 impl DbError {
     fn parse(body: &ErrorResponseBody) -> Result<Self, Error> {
         let mut e = DbError {
-            severity: String::new(),
+            severity: SecureString::new(),
             code: SqlState(String::new()),
-            message: String::new(),
+            message: SecureString::new(),
             constraint: None,
         };
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            let mut v = zeroize::Zeroizing::new(crate::cold::lossy(f.value_bytes()));
+            // Each field moves into custody as read; a replaced value is wiped as it drops.
+            let v = SecureString::from(crate::cold::lossy(f.value_bytes()));
             match f.type_() {
-                b'S' => {
-                    zeroize::Zeroize::zeroize(&mut e.severity);
-                    e.severity = std::mem::take(&mut *v);
-                }
-                b'C' => {
-                    zeroize::Zeroize::zeroize(&mut e.code.0);
-                    e.code = SqlState(std::mem::take(&mut *v));
-                }
+                b'S' => e.severity = v,
+                b'C' => e.code = SqlState(v.into_string()),
                 b'M' => {
                     has_message = true;
-                    zeroize::Zeroize::zeroize(&mut e.message);
-                    e.message = std::mem::take(&mut *v);
+                    e.message = v;
                 }
-                b'n' => {
-                    zeroize::Zeroize::zeroize(&mut e.constraint);
-                    e.constraint = Some(std::mem::take(&mut *v));
-                }
+                b'n' => e.constraint = Some(v),
                 _ => {}
             }
         }
@@ -256,7 +239,7 @@ impl DbError {
     /// The violated constraint, if one.
     #[must_use]
     pub fn constraint(&self) -> Option<&str> {
-        self.constraint.as_deref()
+        self.constraint.as_ref().map(SecureString::as_str)
     }
 }
 
@@ -318,7 +301,12 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &*self.0 {
-            Kind_::Db(d) => write!(f, "db error: {}: {}", d.severity, d.message),
+            Kind_::Db(d) => write!(
+                f,
+                "db error: {}: {}",
+                d.severity.as_str(),
+                d.message.as_str()
+            ),
             Kind_::Connect(c) => write!(f, "error connecting to server: {c}"),
             Kind_::Io(c) => write!(f, "error communicating with the server: {c}"),
             Kind_::Closed => f.write_str("connection closed"),
@@ -643,14 +631,13 @@ impl Client {
     fn response(&self, body: &ErrorResponseBody) -> Error {
         let mut error = Error::response(body);
         if let Kind_::Db(db) = &mut *error.0 {
-            let message = zeroize::Zeroizing::new(std::mem::take(&mut db.message));
-            db.message = self.credentials.redact_echo(&message);
+            db.message = SecureString::from(self.credentials.redact_echo(db.message.as_str()));
             if let Some(constraint) = db.constraint.take() {
-                let constraint = zeroize::Zeroizing::new(constraint);
-                db.constraint = Some(self.credentials.redact_echo(&constraint));
+                db.constraint = Some(SecureString::from(
+                    self.credentials.redact_echo(constraint.as_str()),
+                ));
             }
-            let severity = zeroize::Zeroizing::new(std::mem::take(&mut db.severity));
-            db.severity = self.credentials.redact_echo(&severity);
+            db.severity = SecureString::from(self.credentials.redact_echo(db.severity.as_str()));
         }
         error
     }

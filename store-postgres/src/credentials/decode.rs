@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::Bytes;
+use busbar_contract::secure::SecureVec;
 use percent_encoding::percent_decode_str;
-use zeroize::Zeroizing;
 
 /// Every `%` in `s` is followed by two hex digits (the strict spelling libpq and the URL rules
 /// accept).
@@ -16,11 +16,11 @@ pub(crate) fn well_formed(s: &str) -> bool {
 
 /// Lenient percent-decoding into a wiping buffer: a malformed escape stays literal.
 pub(super) fn decode(s: &str) -> Bytes {
-    let mut out = Zeroizing::new(Vec::with_capacity(s.len()));
-    // Decoding never lengthens: every byte goes through the SDK's one wiping growth path
-    // (LINT-RULES LR-117) into the one exact allocation.
+    // Decoding never lengthens: every byte lands in the one exact zeroed allocation, and any
+    // growth moves the live bytes into a fresh block and wipes the old one (SecureVec).
+    let mut out = SecureVec::with_capacity(s.len()).unwrap_or_default();
     for b in percent_decode_str(s) {
-        busbar_contract::secure::push(&mut out, b);
+        out.extend_from_slice(&[b]);
     }
     out
 }

@@ -5,7 +5,7 @@
 //! Password preprocessing occurs only during initial ingestion, before capture into SDK custody.
 
 use busbar_contract::abi::sdk::cred::{redact_encoded_echoes, Cred};
-use zeroize::Zeroizing;
+use busbar_contract::secure::SecureVec;
 
 mod capture;
 // busbar:request-path
@@ -80,7 +80,7 @@ pub(crate) use decode::well_formed;
 pub(crate) use policy::{PgAuth, RequireAuth};
 pub(crate) use wire::pg_scram_nonce;
 
-type Bytes = Zeroizing<Vec<u8>>;
+type Bytes = SecureVec;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasswordAt {
@@ -101,7 +101,7 @@ impl Password {
     fn capture(bytes: Bytes, secure: bool) -> Self {
         let contains_nul = bytes.contains(&0);
         let prepared = saslprep::password(&bytes)
-            .map(|text| Zeroizing::new(text.as_bytes().to_vec()))
+            .map(busbar_contract::secure::SecureString::into_bytes)
             .unwrap_or_else(|| bytes.clone());
         Self {
             original: Cred::captured(bytes).require_secure_if(secure),
@@ -220,7 +220,7 @@ impl<'de> serde::Deserialize<'de> for PostgresUrl {
                     .map_err(|_| E::custom("invalid credential DSN"))
             }
             fn visit_string<E: serde::de::Error>(self, value: String) -> Result<PostgresUrl, E> {
-                self.visit_str(&Zeroizing::new(value))
+                self.visit_str(busbar_contract::secure::SecureString::from(value).as_str())
             }
         }
         deserializer.deserialize_string(Capture)

@@ -4,14 +4,17 @@
 //! SASLprep with guarded owned buffers: stringprep's `saslprep_into` (the `zeroize` feature)
 //! wipes every intermediate buffer and writes the result with one exact-size allocation.
 
-use zeroize::Zeroizing;
+use busbar_contract::secure::SecureString;
 
 /// `None` preserves the original bytes, as PostgreSQL requires on preparation failure.
-pub(super) fn password(bytes: &[u8]) -> Option<Zeroizing<String>> {
+pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let mut out = Zeroizing::new(String::new());
+    // The fork's out-parameter is its own wiping wrapper (its type comes from the signature): the
+    // result is written at its final size, so it moves into custody without a copy and the
+    // emptied wrapper wipes nothing more on drop.
+    let mut out = Default::default();
     stringprep::saslprep_into(text, &mut out).ok()?;
-    Some(out)
+    Some(SecureString::from(std::mem::take(&mut *out)))
 }
 
 #[cfg(test)]

@@ -578,7 +578,6 @@ dependencies = [
  "bytes",
  "fallible-iterator",
  "foldhash",
- "getrandom 0.3.4",
  "jsonschema",
  "percent-encoding",
  "postgres",
