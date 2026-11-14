@@ -88,7 +88,12 @@ async fn locks(
     }
     Ok(())
 }
+/// Test-only: the round trips the last `begin` took, durability check included.
+#[cfg(test)]
+pub(super) static BEGIN_TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
+    #[cfg(test)]
+    let start = crate::pgwire::SENDS.load(std::sync::atomic::Ordering::Relaxed);
     let mut tx = s.client().transaction().await.map_err(db)?;
     tx.batch_execute(
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on",
@@ -99,6 +104,11 @@ async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
     if !row.try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Refused);
     }
+    #[cfg(test)]
+    BEGIN_TURNS.store(
+        crate::pgwire::SENDS.load(std::sync::atomic::Ordering::Relaxed) - start,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(tx)
 }
 pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<BackendInfo, Failure> {
