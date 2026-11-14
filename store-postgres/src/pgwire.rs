@@ -5,9 +5,7 @@
 //! goes through the op's one connection ([`Wire`], the store SDK's `wire`), so this store opens no
 //! socket of its own.
 
-use std::collections::HashMap;
 use std::fmt;
-use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -19,7 +17,9 @@ use postgres_protocol::message::frontend;
 use postgres_types::{FromSql, Kind, ToSql, Type};
 
 use crate::credentials::pg_scram_nonce;
-use crate::credentials::{CredUrl, PgAuth, RequireAuth};
+use crate::credentials::{CredUrl, PgAuth};
+#[cfg(test)]
+pub(crate) use crate::settings::dsn::{keywords, target};
 use busbar_contract::abi::sdk::cred::Seal;
 use busbar_contract::abi::sdk::store::wire::Wire;
 
@@ -57,9 +57,12 @@ pub enum SessionAttrs {
 /// address the connector dials (libpq's `hostaddr` when given, else the name) and its port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    name: String,
-    dial: String,
-    port: u16,
+    pub(crate) name: String,
+    pub(crate) dial: String,
+    pub(crate) port: u16,
+    /// The connector's `host:port` target (`[v6]:port` for an IPv6 address), written once at
+    /// parse so a connect formats nothing.
+    pub(crate) address: String,
 }
 
 /// A parsed connection string (the URL or the libpq keyword form).
@@ -67,18 +70,18 @@ pub struct Endpoint {
 pub struct Config {
     /// The servers, in the DSN's order (libpq's multi-host list). A connect tries the endpoint that
     /// last connected first, then the rest in this order.
-    endpoints: Vec<Endpoint>,
+    pub(crate) endpoints: Vec<Endpoint>,
     pub user: String,
     /// Public connection text and SDK-sealed passwords, including redaction aliases.
-    credentials: CredUrl,
+    pub(crate) credentials: CredUrl,
     pub dbname: Option<String>,
     pub application_name: Option<String>,
     pub options: Option<String>,
     pub ssl: SslMode,
     /// `connect_timeout` in milliseconds (whole seconds in the string, as the driver read it);
     /// `None` = unset (the default bound); `Some(0)` = no store handshake bound, host dial default.
-    connect_timeout_ms: Option<u32>,
-    target_session_attrs: SessionAttrs,
+    pub(crate) connect_timeout_ms: Option<u32>,
+    pub(crate) target_session_attrs: SessionAttrs,
 }
 
 impl fmt::Debug for Config {
@@ -93,19 +96,9 @@ impl fmt::Debug for Config {
     }
 }
 
-fn config_err(what: impl Into<String>) -> Error {
+pub(crate) fn config_err(what: impl Into<String>) -> Error {
     Error::new(Kind_::Config(what.into()))
 }
-
-/// How long the host's connector lets a dialled socket sit idle before the OS probes it
-/// (`busbar-core-connector`'s `KEEPALIVE_IDLE`, 1.5.5's `tcp_keepalive(60s)`), in seconds.
-const KEEPALIVE_IDLE_SECS: i64 = 60;
-
-/// Why a nondefault socket-tuning request cannot be honoured.
-const FIXED_SOCKET_POLICY: &str =
-    "the host's connector dials every connection with TCP keepalive on, \
-                            probing after 60 s idle at the OS's interval and count, and has no \
-                            per-store setting for it";
 
 /// The most a message may declare: Postgres' own ceiling on a value (1 GiB) plus the four bytes
 /// of the length word, which the declared length counts.
@@ -132,421 +125,10 @@ impl Config {
         self.connect_timeout_ms
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS)
     }
-
-    /// Parse a libpq connection string: `postgres[ql]://user:pass@host:port/db?key=value&...` or
-    /// `host=... port=... user=... password=... dbname=... sslmode=...`.
-    #[cfg(test)]
-    pub fn parse(s: &str) -> Result<Self, Error> {
-        Self::captured(CredUrl::parse_postgres(s).map_err(config_err)?)
-    }
-
-    /// Parse only public connection text, after the SDK has captured every password spelling.
-    pub(crate) fn captured(captured: CredUrl) -> Result<Self, Error> {
-        let public = captured.parsed().map_err(config_err)?.to_owned();
-        let s = public.as_str();
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        if let Some(rest) = s
-            .strip_prefix("postgresql://")
-            .or_else(|| s.strip_prefix("postgres://"))
-        {
-            let (main, query) = match rest.split_once('?') {
-                Some((m, q)) => (m, Some(q)),
-                None => (rest, None),
-            };
-            let (authority, path) = match main.split_once('/') {
-                Some((a, p)) => (a, Some(p)),
-                None => (main, None),
-            };
-            let (userinfo, hostport) = match authority.rsplit_once('@') {
-                Some((u, h)) => (Some(u), h),
-                None => (None, authority),
-            };
-            if let Some(u) = userinfo {
-                pairs.push(("user".into(), decode(u)?));
-            }
-            if !hostport.is_empty() {
-                let (mut hosts, mut ports) = (Vec::new(), Vec::new());
-                for one in hostport.split(',') {
-                    let (host, port) = if let Some(v6) = one.strip_prefix('[') {
-                        match v6.split_once(']') {
-                            Some((h, rest)) => {
-                                let port = if rest.is_empty() {
-                                    None
-                                } else {
-                                    Some(rest.strip_prefix(':').ok_or_else(|| {
-                                        config_err("unexpected text after bracketed IPv6 host")
-                                    })?)
-                                };
-                                (h.to_string(), port)
-                            }
-                            None => return Err(config_err("unterminated IPv6 host")),
-                        }
-                    } else {
-                        match one.rsplit_once(':') {
-                            Some((h, p)) => (h.to_string(), Some(p)),
-                            None => (one.to_string(), None),
-                        }
-                    };
-                    hosts.push(decode(&host)?);
-                    ports.push(port.unwrap_or("").to_string());
-                }
-                if hosts.iter().any(|h| !h.is_empty()) {
-                    pairs.push(("host".into(), hosts.join(",")));
-                }
-                if ports.iter().any(|p| !p.is_empty()) {
-                    pairs.push(("port".into(), ports.join(",")));
-                }
-            }
-            if let Some(db) = path.filter(|p| !p.is_empty()) {
-                pairs.push(("dbname".into(), decode(db)?));
-            }
-            if let Some(q) = query {
-                for kv in q.split('&').filter(|kv| !kv.is_empty()) {
-                    let (k, v) = kv.split_once('=').ok_or_else(|| {
-                        config_err("invalid query parameter (expected key=value)")
-                    })?;
-                    pairs.push((decode(k)?, decode(v)?));
-                }
-            }
-        } else {
-            pairs = keywords(s)?;
-        }
-        let has_password = captured.password().is_some();
-        let mut c = Config {
-            endpoints: Vec::new(),
-            user: String::new(),
-            credentials: captured,
-            dbname: None,
-            application_name: None,
-            options: None,
-            ssl: SslMode::Plain,
-            connect_timeout_ms: None,
-            target_session_attrs: SessionAttrs::Any,
-        };
-        let (mut hosts, mut hostaddrs, mut ports) = (None, None, String::new());
-        for (k, v) in pairs {
-            if matches!(
-                k.as_str(),
-                "user" | "dbname" | "application_name" | "options"
-            ) && v.as_bytes().contains(&0)
-            {
-                return Err(config_err(format!("NUL byte in startup option `{k}`")));
-            }
-            match k.as_str() {
-                "host" => hosts = Some(v),
-                "hostaddr" => hostaddrs = Some(v),
-                "port" => ports = v,
-                "user" => c.user = v,
-
-                "password" => return Err(config_err("password was not captured")),
-                "require_auth" => {
-                    RequireAuth::parse(&v).map_err(config_err)?;
-                }
-                "dbname" => c.dbname = Some(v),
-                "application_name" => c.application_name = Some(v),
-                "options" => c.options = Some(v),
-                "sslmode" => {
-                    c.ssl = match v.as_str() {
-                        "disable" | "allow" => SslMode::Plain,
-                        "prefer" => SslMode::Prefer,
-                        "require" | "verify-ca" | "verify-full" => SslMode::Require,
-                        _ => {
-                            return Err(config_err("invalid value for option `sslmode`"));
-                        }
-                    }
-                }
-
-                "connect_timeout" => {
-                    let secs: i64 = v.parse().map_err(|_| {
-                        config_err(
-                            "invalid value for option `connect_timeout` (a whole number of \
-                             seconds; 0 or less means no bound)",
-                        )
-                    })?;
-
-                    c.connect_timeout_ms = Some(if secs > 0 {
-                        u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)
-                    } else {
-                        0
-                    });
-                }
-                "target_session_attrs" => {
-                    c.target_session_attrs = match v.as_str() {
-                        "any" => SessionAttrs::Any,
-                        "read-write" => SessionAttrs::ReadWrite,
-                        "read-only" => SessionAttrs::ReadOnly,
-                        _ => {
-                            return Err(config_err(
-                                "invalid value for option `target_session_attrs` \
-                                 (any, read-write or read-only)",
-                            ));
-                        }
-                    }
-                }
-
-                "channel_binding" => match v.as_str() {
-                    "disable" | "prefer" => {}
-                    "require" => {
-                        return Err(config_err(
-                            "channel_binding=require is not supported: this client has no \
-                             SCRAM-SHA-256-PLUS, so it could not authenticate the way that asks \
-                             (use prefer or disable)",
-                        ));
-                    }
-                    _ => return Err(config_err("invalid value for option `channel_binding`")),
-                },
-
-                "sslrootcert" => {
-                    return Err(config_err(
-                        "sslrootcert is not supported: the connection is verified against \
-                         busbar's trust anchors, not a per-store root certificate",
-                    ));
-                }
-
-                "keepalives" => {
-                    let on: u64 = v
-                        .parse()
-                        .map_err(|_| config_err("invalid value for option `keepalives`"))?;
-                    if on == 0 {
-                        return Err(config_err(
-                            "keepalives=0 is not supported: the host's connector keeps TCP \
-                             keepalive on for every connection it dials and cannot turn it off \
-                             for this store (remove the option, or set keepalives=1)",
-                        ));
-                    }
-                }
-
-                "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout" => {
-                    let n: i64 = v
-                        .parse()
-                        .map_err(|_| config_err(format!("invalid value for option `{k}`")))?;
-
-                    let applied = n <= 0 || (k == "keepalives_idle" && n == KEEPALIVE_IDLE_SECS);
-                    if !applied {
-                        return Err(config_err(format!(
-                            "nondefault `{k}` is not supported: {FIXED_SOCKET_POLICY}"
-                        )));
-                    }
-                }
-                "keepalives_count" | "keepalives_retries" => {
-                    let n: u32 = v
-                        .parse()
-                        .map_err(|_| config_err(format!("invalid value for option `{k}`")))?;
-                    if n != 0 {
-                        return Err(config_err(format!(
-                            "nondefault `{k}` is not supported: {FIXED_SOCKET_POLICY}"
-                        )));
-                    }
-                }
-
-                "load_balance_hosts" => match v.as_str() {
-                    "disable" => {}
-                    "random" => {
-                        return Err(config_err(
-                            "load_balance_hosts=random is not supported: the endpoints are tried \
-                             in the order given, the one that last connected first; this store \
-                             does not shuffle them",
-                        ));
-                    }
-                    _ => return Err(config_err("invalid value for option `load_balance_hosts`")),
-                },
-
-                "sslnegotiation" => match v.as_str() {
-                    "postgres" => {}
-                    "direct" => {
-                        return Err(config_err(
-                            "sslnegotiation=direct is not supported: this store asks for TLS with \
-                             an SSLRequest (sslnegotiation=postgres); sslmode still decides \
-                             whether the connection is secured",
-                        ));
-                    }
-                    _ => return Err(config_err("invalid value for option `sslnegotiation`")),
-                },
-                _ if has_password => {
-                    return Err(config_err(
-                        "unknown option (its name is withheld: the connection string carries a \
-                         password)",
-                    ));
-                }
-                _ => return Err(config_err(format!("unknown option `{k}`"))),
-            }
-        }
-        c.endpoints = endpoints(hosts.as_deref(), hostaddrs.as_deref(), &ports)?;
-        if c.endpoints.iter().any(|e| e.dial.starts_with('/')) {
-            return Err(config_err(
-                "a Unix-socket host is not supported: the store reaches its server over TCP",
-            ));
-        }
-        if c.user.is_empty() {
-            return Err(config_err("user missing"));
-        }
-        Ok(c)
-    }
-
     /// Scrub a peer's echoed password without exposing the sealed credential to the store.
     pub(crate) fn redact(&self, text: String) -> String {
         let text = zeroize::Zeroizing::new(text);
         self.credentials.redact_echo(&text)
-    }
-}
-
-fn target(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-/// libpq's host, hostaddr and port lists, paired by position: one port for every endpoint, or one
-/// per endpoint; a hostaddr is the address to dial (an IP) and its host the name.
-fn endpoints(
-    hosts: Option<&str>,
-    hostaddrs: Option<&str>,
-    ports: &str,
-) -> Result<Vec<Endpoint>, Error> {
-    let names: Vec<&str> = hosts.map_or_else(Vec::new, |h| h.split(',').collect());
-    let addrs: Vec<&str> = hostaddrs.map_or_else(Vec::new, |h| h.split(',').collect());
-    if !names.is_empty() && !addrs.is_empty() && names.len() != addrs.len() {
-        return Err(config_err(format!(
-            "could not match {} host names to {} hostaddr values",
-            names.len(),
-            addrs.len()
-        )));
-    }
-    let n = names.len().max(addrs.len()).max(1);
-    let ports = ports
-        .split(',')
-        .map(|p| {
-            if p.is_empty() {
-                Ok(5432)
-            } else {
-                p.parse()
-                    .map_err(|_| config_err("invalid value for option `port`"))
-            }
-        })
-        .collect::<Result<Vec<u16>, Error>>()?;
-    if ports.len() != 1 && ports.len() != n {
-        return Err(config_err(format!(
-            "could not match {} port numbers to {n} hosts",
-            ports.len()
-        )));
-    }
-    (0..n)
-        .map(|i| {
-            let name = names.get(i).copied().unwrap_or("");
-            let addr = addrs.get(i).copied().unwrap_or("");
-            if !addr.is_empty() && addr.parse::<std::net::IpAddr>().is_err() {
-                return Err(config_err("invalid value for option `hostaddr`"));
-            }
-            let (name, dial) = match (name.is_empty(), addr.is_empty()) {
-                (true, true) => ("localhost", "localhost"),
-                (true, false) => (addr, addr),
-                (false, true) => (name, name),
-                (false, false) => (if name.starts_with('/') { addr } else { name }, addr),
-            };
-            Ok(Endpoint {
-                name: name.to_string(),
-                dial: dial.to_string(),
-                port: ports[if ports.len() == 1 { 0 } else { i }],
-            })
-        })
-        .collect()
-}
-
-fn decode(s: &str) -> Result<String, Error> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = |c: u8| (c as char).to_digit(16);
-            match (
-                b.get(i + 1).and_then(|c| hex(*c)),
-                b.get(i + 2).and_then(|c| hex(*c)),
-            ) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => return Err(config_err("invalid percent encoding")),
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).map_err(|_| config_err("invalid percent encoding"))
-}
-
-/// The libpq keyword form: `key=value` pairs, whitespace around `=` allowed, single-quoted values
-/// with `\'` and `\\` escapes.
-pub(super) fn keywords(s: &str) -> Result<Vec<(String, String)>, Error> {
-    let mut out = Vec::new();
-    let mut it = s.chars().peekable();
-    loop {
-        while it.peek().is_some_and(|c| c.is_whitespace()) {
-            it.next();
-        }
-        if it.peek().is_none() {
-            return Ok(out);
-        }
-        let mut key = String::new();
-        while let Some(&c) = it.peek() {
-            if c == '=' || c.is_whitespace() {
-                break;
-            }
-            key.push(c);
-            it.next();
-        }
-        while it.peek().is_some_and(|c| c.is_whitespace()) {
-            it.next();
-        }
-        if it.next() != Some('=') {
-            return Err(config_err(
-                "unexpected EOF: a connection parameter without `=` (expected key=value)",
-            ));
-        }
-        while it.peek().is_some_and(|c| c.is_whitespace()) {
-            it.next();
-        }
-        let mut value = String::new();
-        if it.peek() == Some(&'\'') {
-            it.next();
-            loop {
-                match it.next() {
-                    None => {
-                        return Err(config_err("unterminated quoted connection parameter value"));
-                    }
-                    Some('\'') => break,
-                    Some('\\') => match it.next() {
-                        Some(c) => value.push(c),
-                        None => {
-                            return Err(config_err(
-                                "unterminated quoted connection parameter value",
-                            ));
-                        }
-                    },
-                    Some(c) => value.push(c),
-                }
-            }
-        } else {
-            while let Some(&c) = it.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                if c == '\\' {
-                    it.next();
-                    if let Some(n) = it.next() {
-                        value.push(n);
-                    }
-                    continue;
-                }
-                value.push(c);
-                it.next();
-            }
-        }
-        out.push((key, value));
     }
 }
 
@@ -599,6 +181,10 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a server failure keeps its own fields, read once from its ErrorResponse"
+            )]
             let mut v =
                 zeroize::Zeroizing::new(String::from_utf8_lossy(f.value_bytes()).into_owned());
             match f.type_() {
@@ -708,7 +294,12 @@ impl Error {
     /// A connect failure (the host's connector could not reach the server).
     #[must_use]
     pub fn connect(cause: impl fmt::Display) -> Self {
-        Self::new(Kind_::Connect(cause.to_string()))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a connect failure keeps its cause's text"
+        )]
+        let cause = cause.to_string();
+        Self::new(Kind_::Connect(cause))
     }
 }
 
@@ -737,7 +328,50 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 fn parse_err(e: impl fmt::Display) -> Error {
-    Error::new(Kind_::Parse(e.to_string()))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a parse failure keeps its cause's text"
+    )]
+    let why = e.to_string();
+    Error::new(Kind_::Parse(why))
+}
+
+fn io_err(e: impl fmt::Display) -> Error {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an I/O failure keeps its cause's text"
+    )]
+    let why = e.to_string();
+    Error::new(Kind_::Io(why))
+}
+
+fn tls_err(e: impl fmt::Display) -> Error {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a TLS failure keeps its cause's text"
+    )]
+    let why = e.to_string();
+    Error::new(Kind_::Tls(why))
+}
+
+/// A parameter that could not be written: its position and why.
+fn to_sql_err(i: usize, why: impl fmt::Display) -> Error {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a parameter that cannot be written keeps its cause's text"
+    )]
+    let why = why.to_string();
+    Error::new(Kind_::ToSql(i, why))
+}
+
+/// A column that could not be read as asked: its name and why.
+fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a column that cannot be read names itself and why"
+    )]
+    let (name, why) = (name.to_owned(), why.to_string());
+    Error::new(Kind_::FromSql(name, why))
 }
 
 /// A result column.
@@ -748,7 +382,7 @@ pub struct Column {
 }
 
 /// What names a column of a [`Row`]: its index or its name.
-pub trait RowIndex: fmt::Display {
+pub trait RowIndex: fmt::Display + Copy {
     #[doc(hidden)]
     fn index(&self, columns: &[Column]) -> Option<usize>;
 }
@@ -769,7 +403,8 @@ impl RowIndex for &str {
 pub struct Row {
     columns: Arc<[Column]>,
     body: DataRowBody,
-    ranges: Vec<Option<Range<usize>>>,
+    /// How many fields the row carries (each one's range was checked when the row came in).
+    fields: usize,
 }
 
 impl fmt::Debug for Row {
@@ -784,34 +419,43 @@ impl Row {
     /// Column `idx` as `T`.
     pub fn try_get<'a, I: RowIndex, T: FromSql<'a>>(&'a self, idx: I) -> Result<T, Error> {
         let Some(i) = idx.index(&self.columns) else {
-            return Err(Error::new(Kind_::Column(idx.to_string())));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an unknown column is named in its error"
+            )]
+            let column = idx.to_string();
+            return Err(Error::new(Kind_::Column(column)));
         };
         let ty = &self.columns[i].type_;
         let name = &self.columns[i].name;
         if !T::accepts(ty) {
-            return Err(Error::new(Kind_::FromSql(
-                name.clone(),
-                format!(
+            return Err(from_sql_err(
+                name,
+                format_args!(
                     "cannot convert between the Rust type `{}` and the Postgres type `{}`",
                     std::any::type_name::<T>(),
                     ty
                 ),
-            )));
+            ));
         }
 
-        let Some(range) = self.ranges.get(i) else {
-            return Err(Error::new(Kind_::FromSql(
-                name.clone(),
-                format!(
+        let range = if i < self.fields {
+            self.body.ranges().nth(i).map_err(parse_err)?
+        } else {
+            None
+        };
+        let Some(range) = range else {
+            return Err(from_sql_err(
+                name,
+                format_args!(
                     "the server sent a row of {} fields for {} columns",
-                    self.ranges.len(),
+                    self.fields,
                     self.columns.len()
                 ),
-            )));
+            ));
         };
-        let raw = range.clone().map(|r| &self.body.buffer()[r]);
-        T::from_sql_nullable(ty, raw)
-            .map_err(|e| Error::new(Kind_::FromSql(name.clone(), e.to_string())))
+        let raw = range.map(|r| &self.body.buffer()[r]);
+        T::from_sql_nullable(ty, raw).map_err(|e| from_sql_err(name, e))
     }
 }
 
@@ -834,12 +478,12 @@ const STATEMENTS_KEPT: usize = 256;
 #[derive(Default)]
 struct Cache {
     backend_pid: Option<i32>,
-    by_sql: HashMap<String, (Arc<Statement>, u64)>,
+    by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
     /// The use clock (least recently run goes first) and the next statement's number.
     tick: u64,
     next: u64,
     /// Statements dropped from the cache whose Close goes out ahead of the next Parse.
-    closing: Vec<String>,
+    closing: Vec<Arc<Statement>>,
 }
 
 /// [`Cache`], shared with the wire's session.
@@ -857,27 +501,39 @@ impl Cache {
 
     fn insert(&mut self, sql: &str, stmt: Arc<Statement>) {
         if self.by_sql.len() >= STATEMENTS_KEPT {
+            // busbar:expect(bp::state_scan, reason = "boot: eviction runs only when a new SQL text is first prepared on this connection, beside its Parse round trip")
             let oldest = self
                 .by_sql
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(k, _)| k.clone());
-            if let Some(k) = oldest {
-                self.forget(&k);
+                .values()
+                .min_by_key(|(_, used)| *used)
+                .map(|(_, used)| *used);
+            if let Some(oldest) = oldest {
+                let evicted = self
+                    .by_sql
+                    .extract_if(|_, (_, used)| *used == oldest)
+                    .next();
+                if let Some((_, (s, _))) = evicted {
+                    self.closing.push(s);
+                }
             }
         }
-        self.by_sql.insert(sql.to_owned(), (stmt, self.tick));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the cache keeps each SQL text once per connection, when it is first prepared"
+        )]
+        let sql = sql.to_owned();
+        self.by_sql.insert(sql, (stmt, self.tick));
     }
 
     fn forget(&mut self, sql: &str) {
         if let Some((s, _)) = self.by_sql.remove(sql) {
-            self.closing.push(s.name.clone());
+            self.closing.push(s);
         }
     }
 
     fn forget_all(&mut self) {
-        let names = self.by_sql.drain().map(|(_, (s, _))| s.name.clone());
-        self.closing.extend(names);
+        self.closing
+            .extend(self.by_sql.drain().map(|(_, (s, _))| s));
     }
 }
 
@@ -925,7 +581,12 @@ impl fmt::Debug for Client {
 }
 
 fn auth_err(why: impl fmt::Display) -> Error {
-    Error::new(Kind_::Authentication(why.to_string()))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an authentication failure keeps its cause's text"
+    )]
+    let why = why.to_string();
+    Error::new(Kind_::Authentication(why))
 }
 
 /// Keep postgres-protocol's ordered, extension-free server-first grammar and its 100,000
@@ -1019,6 +680,7 @@ impl Client {
         let n = cfg.endpoints.len();
         let first = preferred.load(Ordering::Relaxed);
         let first = if first < n { first } else { 0 };
+        // busbar:expect(bp::fresh_buffer, reason = "error: only a failed endpoint is pushed (an empty Vec allocates nothing), kept to name each in the refusal")
         let mut failures: Vec<(usize, Error)> = Vec::new();
         for i in std::iter::once(first).chain((0..n).filter(|i| *i != first)) {
             match Self::attempt(&wire, cfg, &cfg.endpoints[i]).await {
@@ -1035,14 +697,19 @@ impl Client {
         }
 
         if failures.len() > 1 {
-            let joined: Vec<String> = failures
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: every endpoint failed; the refusal names each one's cause"
+            )]
+            let joined = failures
                 .iter()
                 .map(|(i, e)| {
                     let ep = &cfg.endpoints[*i];
                     format!("{}:{}: {}", ep.name, ep.port, crate::render_pg_error(e))
                 })
-                .collect();
-            return Err(Error::connect(joined.join("; ")));
+                .collect::<Vec<String>>()
+                .join("; ");
+            return Err(Error::connect(joined));
         }
         Err(failures
             .pop()
@@ -1052,7 +719,7 @@ impl Client {
     /// One endpoint's connect: dial, secure, authenticate, check the session's kind.
     async fn attempt(wire: &Wire, cfg: &Config, endpoint: &Endpoint) -> Result<Client, Error> {
         let ms = cfg.connect_bound_ms();
-        wire.connect_timed(0, Some(&target(&endpoint.dial, endpoint.port)), ms)
+        wire.connect_timed(0, Some(&endpoint.address), ms)
             .await
             .map_err(Error::connect)?;
         let reused = wire.reused();
@@ -1095,16 +762,12 @@ impl Client {
             self.send(&out).await?;
             let answer = self.read_byte().await?;
             if answer != b'S' && cfg.ssl == SslMode::Require {
-                return Err(Error::new(Kind_::Tls(
-                    "server does not support TLS".to_string(),
-                )));
+                return Err(tls_err("server does not support TLS"));
             }
             if answer == b'S' {
                 self.upgrade(cfg, endpoint).await?;
             } else if answer != b'N' {
-                return Err(Error::new(Kind_::Tls(
-                    "unexpected answer to the SSLRequest".to_string(),
-                )));
+                return Err(tls_err("unexpected answer to the SSLRequest"));
             }
         }
         self.startup(cfg).await?;
@@ -1115,9 +778,7 @@ impl Client {
     /// `require` and up, unverified for `prefer` (libpq).
     async fn upgrade(&mut self, cfg: &Config, endpoint: &Endpoint) -> Result<(), Error> {
         if !self.buf.is_empty() {
-            return Err(Error::new(Kind_::Tls(
-                "server sent unencrypted data after accepting TLS".to_string(),
-            )));
+            return Err(tls_err("server sent unencrypted data after accepting TLS"));
         }
         let name = Some(endpoint.name.as_str());
         let secured = if cfg.ssl == SslMode::Prefer {
@@ -1125,7 +786,7 @@ impl Client {
         } else {
             self.wire.upgrade_secure(name).await
         };
-        secured.map_err(|e| Error::new(Kind_::Tls(e.to_string())))
+        secured.map_err(tls_err)
     }
 
     async fn check_session_attrs(&mut self, cfg: &Config) -> Result<(), Error> {
@@ -1207,8 +868,14 @@ impl Client {
                         return Err(auth_err("require_auth does not allow SCRAM-SHA-256"));
                     }
 
-                    let first_bare = format!("n=,r={}", pg_scram_nonce().map_err(auth_err)?);
-                    let first = format!("n,,{first_bare}");
+                    // `n,,n=,r=<nonce>`, written inline: the bare message is its tail after `n,,`.
+                    let nonce = pg_scram_nonce().map_err(auth_err)?;
+                    let mut client_first = [0u8; 32];
+                    client_first[..8].copy_from_slice(b"n,,n=,r=");
+                    client_first[8..].copy_from_slice(nonce.as_bytes());
+                    let first = std::str::from_utf8(&client_first)
+                        .map_err(|_| auth_err("malformed SCRAM nonce"))?;
+                    let first_bare = &first[3..];
                     let mut out = BytesMut::new();
                     frontend::sasl_initial_response(
                         sasl::SCRAM_SHA_256,
@@ -1222,7 +889,7 @@ impl Client {
                     };
                     let server_first = scram_server_first(cont.data())?;
                     let (message, link) = password
-                        .pg_scram_sha256_postgres(&first_bare, server_first, b"n,,")
+                        .pg_scram_sha256_postgres(first_bare, server_first, b"n,,")
                         .map_err(auth_err)?;
                     self.send_sealed(message).await?;
                     let Message::AuthenticationSaslFinal(fin) = self.read_auth().await? else {
@@ -1237,9 +904,7 @@ impl Client {
                 Message::ErrorResponse(e) => return Err(self.response(&e)),
                 Message::NoticeResponse(_) => {}
                 _ => {
-                    return Err(Error::new(Kind_::Authentication(
-                        "unsupported authentication method".to_string(),
-                    )));
+                    return Err(auth_err("unsupported authentication method"));
                 }
             }
         }
@@ -1287,10 +952,7 @@ impl Client {
         #[cfg(test)]
         SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
-        self.wire
-            .write_all(bytes)
-            .await
-            .map_err(|e| Error::new(Kind_::Io(e.to_string())))
+        self.wire.write_all(bytes).await.map_err(io_err)
     }
 
     /// A whole credential-bearing frame stays inside the SDK through partial writes and Pending.
@@ -1298,18 +960,11 @@ impl Client {
         #[cfg(test)]
         SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
-        self.wire
-            .write_sealed(message)
-            .await
-            .map_err(|e| Error::new(Kind_::Io(e.to_string())))
+        self.wire.write_sealed(message).await.map_err(io_err)
     }
 
     async fn more(&mut self) -> Result<(), Error> {
-        let n = self
-            .wire
-            .fill()
-            .await
-            .map_err(|e| Error::new(Kind_::Io(e.to_string())))?;
+        let n = self.wire.fill().await.map_err(io_err)?;
         if n == 0 {
             return Err(Error::new(Kind_::Closed));
         }
@@ -1336,9 +991,9 @@ impl Client {
             if let Some(h) = self.buf.get(1..5) {
                 let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
                 if len > message_limit(self.buf[0], self.authenticated) {
-                    return Err(Error::new(Kind_::Parse(format!(
+                    return Err(parse_err(format_args!(
                         "protocol error: the server declared a message of {len} bytes (over the protocol message limit)"
-                    ))));
+                    )));
                 }
             }
             match self.buf.message().map_err(parse_err)? {
@@ -1443,16 +1098,22 @@ impl Client {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run one statement with `params`: its rows and the rows it affected. A statement the
-    /// connection has prepared runs in one round trip; one it has not is prepared first.
-    async fn run(&mut self, sql: &str, params: &[Param<'_>]) -> Result<(Vec<Row>, u64), Error> {
+    /// Run one statement with `params`: its rows go to `rows`, and the rows it affected are
+    /// returned. A statement the connection has prepared runs in one round trip; one it has not
+    /// is prepared first.
+    async fn run<R: Rows>(
+        &mut self,
+        sql: &str,
+        params: &[Param<'_>],
+        rows: &mut R,
+    ) -> Result<u64, Error> {
         self.settle().await?;
         let cached = self.cache().get(sql);
         let Some(stmt) = cached else {
             let stmt = self.prepare(sql).await?;
-            return self.bind_execute(&stmt, params).await;
+            return self.bind_execute(&stmt, params, rows).await;
         };
-        match self.bind_execute(&stmt, params).await {
+        match self.bind_execute(&stmt, params, rows).await {
             Err(e) if is_stale_statement(&e) => {
                 if e.code().map(SqlState::code) == Some("26000") {
                     self.cache().forget_all();
@@ -1463,7 +1124,7 @@ impl Client {
                     return Err(e);
                 }
                 let stmt = self.prepare(sql).await?;
-                self.bind_execute(&stmt, params).await
+                self.bind_execute(&stmt, params, rows).await
             }
             r => r,
         }
@@ -1472,22 +1133,29 @@ impl Client {
     /// Prepare `sql` under a new name (the parameter and column types: one round trip, which also
     /// closes the statements the cache dropped) and cache it.
     async fn prepare(&mut self, sql: &str) -> Result<Arc<Statement>, Error> {
-        let name = {
+        let next = {
             let mut c = self.cache();
             c.next += 1;
-            format!("s{}", c.next)
+            c.next
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a statement is named once, when its SQL text is first prepared on this connection"
+        )]
+        let name = format!("s{next}");
         let mut tail = BytesMut::new();
         frontend::parse(&name, sql, std::iter::empty(), &mut tail).map_err(parse_err)?;
         frontend::describe(b'S', &name, &mut tail).map_err(parse_err)?;
         frontend::sync(&mut tail);
         let mut out = BytesMut::new();
         for old in std::mem::take(&mut self.cache().closing) {
-            frontend::close(b'S', &old, &mut out).map_err(parse_err)?;
+            frontend::close(b'S', &old.name, &mut out).map_err(parse_err)?;
         }
         out.extend_from_slice(&tail);
         self.send(&out).await?;
+        // busbar:expect(bp::fresh_buffer, reason = "boot: a statement's parameter types are kept once, when its SQL text is first prepared on this connection")
         let mut types: Vec<Type> = Vec::new();
+        // busbar:expect(bp::fresh_buffer, reason = "boot: a statement's columns are kept once, when its SQL text is first prepared on this connection")
         let mut columns: Vec<Column> = Vec::new();
         loop {
             match self.read().await? {
@@ -1501,8 +1169,13 @@ impl Client {
                 Message::RowDescription(r) => {
                     let mut it = r.fields();
                     while let Some(f) = it.next().map_err(parse_err)? {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "boot: a column's name is kept once, when its statement is first prepared on this connection"
+                        )]
+                        let name = f.name().to_string();
                         columns.push(Column {
-                            name: f.name().to_string(),
+                            name,
                             type_: type_of(f.type_oid()),
                         });
                     }
@@ -1526,18 +1199,21 @@ impl Client {
         Ok(stmt)
     }
 
-    /// Run the prepared `stmt` with `params` (one round trip): its rows and the rows it affected.
-    async fn bind_execute(
+    /// Run the prepared `stmt` with `params` (one round trip): its rows go to `rows`, and the
+    /// rows it affected are returned. A failed run leaves `rows` empty.
+    async fn bind_execute<R: Rows>(
         &mut self,
         stmt: &Statement,
         params: &[Param<'_>],
-    ) -> Result<(Vec<Row>, u64), Error> {
+        rows: &mut R,
+    ) -> Result<u64, Error> {
         let types = &stmt.types;
         if types.len() != params.len() {
             return Err(Error::new(Kind_::Parameters(types.len(), params.len())));
         }
         let mut out = BytesMut::new();
-        let mut failed: Option<(usize, String)> = None;
+        // The parameter whose conversion failed; its error comes back as the bind's own.
+        let mut failed: Option<usize> = None;
         let mut index = 0;
         let bound = frontend::bind(
             "",
@@ -1551,7 +1227,7 @@ impl Client {
                     Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
                     Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
                     Err(e) => {
-                        failed = Some((i, e.to_string()));
+                        failed = Some(i);
                         Err(e)
                     }
                 }
@@ -1560,21 +1236,15 @@ impl Client {
             &mut out,
         );
         if let Err(e) = bound {
-            return Err(match failed {
-                Some((i, t)) => Error::new(Kind_::ToSql(i, t)),
-                None => match e {
-                    frontend::BindError::Conversion(e) => {
-                        Error::new(Kind_::ToSql(0, e.to_string()))
-                    }
-                    frontend::BindError::Serialization(e) => parse_err(e),
-                },
+            return Err(match e {
+                frontend::BindError::Conversion(e) => to_sql_err(failed.unwrap_or(0), e),
+                frontend::BindError::Serialization(e) => parse_err(e),
             });
         }
         frontend::execute("", 0, &mut out).map_err(parse_err)?;
         frontend::sync(&mut out);
         self.send(&out).await?;
         let columns = &stmt.columns;
-        let mut rows = Vec::new();
         let mut affected = 0;
         let mut failed = None;
         loop {
@@ -1586,15 +1256,18 @@ impl Client {
                 Message::BindComplete | Message::EmptyQueryResponse => {}
                 Message::DataRow(body) => {
                     if failed.is_none() {
-                        let mut ranges = Vec::with_capacity(columns.len());
-                        let mut it = body.ranges();
-                        while let Some(r) = it.next().map_err(parse_err)? {
-                            ranges.push(r);
+                        // Every field's range is checked now; `Row::try_get` reads it again.
+                        let mut fields = 0;
+                        {
+                            let mut it = body.ranges();
+                            while it.next().map_err(parse_err)?.is_some() {
+                                fields += 1;
+                            }
                         }
-                        rows.push(Row {
+                        rows.row(Row {
                             columns: columns.clone(),
                             body,
-                            ranges,
+                            fields,
                         });
                     }
                 }
@@ -1614,28 +1287,37 @@ impl Client {
             }
         }
         match failed {
-            Some(e) => Err(e),
-            None => Ok((rows, affected)),
+            Some(e) => {
+                rows.clear();
+                Err(e)
+            }
+            None => Ok(affected),
         }
     }
 
     /// The rows `sql` answers.
     pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, Error> {
-        self.run(sql, params).await.map(|(r, _)| r)
+        let mut rows = Vec::new();
+        self.run(sql, params, &mut rows).await?;
+        Ok(rows)
     }
 
     /// How many rows `sql` affected.
     pub async fn execute(&mut self, sql: &str, params: &[Param<'_>]) -> Result<u64, Error> {
-        self.run(sql, params).await.map(|(_, n)| n)
+        self.run(sql, params, &mut Discard).await
     }
 
     /// The one row `sql` answers.
     pub async fn query_one(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Row, Error> {
-        let mut rows = self.query(sql, params).await?;
-        if rows.len() != 1 {
-            return Err(Error::new(Kind_::RowCount));
+        let mut rows = First::default();
+        self.run(sql, params, &mut rows).await?;
+        match rows {
+            First {
+                row: Some(row),
+                count: 1,
+            } => Ok(row),
+            _ => Err(Error::new(Kind_::RowCount)),
         }
-        Ok(rows.remove(0))
     }
 
     /// The row `sql` answers, if one.
@@ -1644,10 +1326,10 @@ impl Client {
         sql: &str,
         params: &[Param<'_>],
     ) -> Result<Option<Row>, Error> {
-        let mut rows = self.query(sql, params).await?;
-        match rows.len() {
-            0 => Ok(None),
-            1 => Ok(Some(rows.remove(0))),
+        let mut rows = First::default();
+        self.run(sql, params, &mut rows).await?;
+        match rows.count {
+            0 | 1 => Ok(rows.row),
             _ => Err(Error::new(Kind_::RowCount)),
         }
     }
@@ -1676,8 +1358,59 @@ impl Client {
 }
 
 fn type_of(oid: u32) -> Type {
-    Type::from_oid(oid)
-        .unwrap_or_else(|| Type::new(format!("{oid}"), oid, Kind::Simple, String::new()))
+    if let Some(ty) = Type::from_oid(oid) {
+        return ty;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: an unknown type is named once, when a statement using it is first prepared on this connection"
+    )]
+    let name = format!("{oid}");
+    Type::new(name, oid, Kind::Simple, String::new())
+}
+
+/// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
+/// [`Client::query_one`] / [`Client::query_opt`] the first and a count.
+trait Rows {
+    fn row(&mut self, row: Row);
+    /// The run failed: forget the rows it sent.
+    fn clear(&mut self);
+}
+
+impl Rows for Vec<Row> {
+    fn row(&mut self, row: Row) {
+        self.push(row);
+    }
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+}
+
+/// The rows are not wanted.
+struct Discard;
+
+impl Rows for Discard {
+    fn row(&mut self, _: Row) {}
+    fn clear(&mut self) {}
+}
+
+/// The first row, and how many came.
+#[derive(Default)]
+struct First {
+    row: Option<Row>,
+    count: usize,
+}
+
+impl Rows for First {
+    fn row(&mut self, row: Row) {
+        self.count += 1;
+        if self.row.is_none() {
+            self.row = Some(row);
+        }
+    }
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Test-only: frontend writes, one per round trip's request half (a pipelined batch is one write).

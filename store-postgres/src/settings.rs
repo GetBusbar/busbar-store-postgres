@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 //! Connection admission shared by normal primitive serving and explicit source reading.
 use crate::ConnectionSettings;
+
+pub(crate) mod dsn;
 use busbar_contract::abi::host::conn::connector::{
     Need, DIRECTION_OUTBOUND, EGRESS_OPERATOR_INFRASTRUCTURE, KEEP_NAMED,
 };
