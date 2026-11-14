@@ -33,7 +33,7 @@ fn all_store_slots_match_through_linked_and_fresh_dropped_postgres() {
             )],
         );
         assert!(matches!(
-            common::run(store.commit_test(attempt.clone())).unwrap(),
+            common::run(store.commit_for_test(attempt.clone())).unwrap(),
             Decision::Applied(_)
         ));
         drop(store);
@@ -48,7 +48,7 @@ fn all_store_slots_match_through_linked_and_fresh_dropped_postgres() {
         .unwrap();
         assert_eq!(reopened.info(), original);
         assert!(matches!(
-            common::run(reopened.commit_test(attempt)).unwrap(),
+            common::run(reopened.commit_for_test(attempt)).unwrap(),
             Decision::Applied(_)
         ));
         assert_eq!(
@@ -102,5 +102,26 @@ fn postgres_refuses_a_schema_newer_than_its_build_through_both_doors() {
             .unwrap()
             .get(0);
         assert_eq!(facts, after, "refusal cannot rewrite source metadata");
+    }
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
     }
 }

@@ -311,7 +311,7 @@ fn mcp_call_log_survives_an_unload_and_reload_over_the_real_plugin_abi() {
             vec![common::put(at, &bytes)],
         );
         assert!(matches!(
-            common::run(store.commit_test(candidate.clone())).unwrap(),
+            common::run(store.commit_for_test(candidate.clone())).unwrap(),
             Decision::Applied(_)
         ));
         last = Some(candidate);
@@ -352,7 +352,7 @@ fn mcp_call_log_survives_an_unload_and_reload_over_the_real_plugin_abi() {
     assert_eq!(calls[1]["content"]["pin_generation"], 3);
     assert_eq!(page(&store, 31).rows.len(), 1);
     assert!(matches!(
-        common::run(store.commit_test(last.unwrap())).unwrap(),
+        common::run(store.commit_for_test(last.unwrap())).unwrap(),
         Decision::Applied(_)
     ));
     assert!(matches!(
@@ -622,4 +622,25 @@ fn trust_state_survives_an_unload_and_reload_over_the_real_plugin_abi() {
     let direct = common::linked(&settings).unwrap();
     assert!(common::present(&direct, demoted));
     assert!(common::present(&direct, nonce));
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }

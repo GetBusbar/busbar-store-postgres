@@ -122,11 +122,11 @@ fn a_closed_product_connection_fails_its_write_and_the_next_op_connects_fresh() 
         None,
     );
     assert!(
-        run(store.commit_test(original)).is_err(),
+        run(store.commit_for_test(original)).is_err(),
         "the write on the terminated kept connection reports EOF/unknown"
     );
     let fresh_key = address(80, b"fresh-eof");
-    assert_applied(run(store.commit_test(candidate(
+    assert_applied(run(store.commit_for_test(candidate(
         &store,
         3,
         1,
@@ -147,4 +147,25 @@ fn a_closed_product_connection_fails_its_write_and_the_next_op_connects_fresh() 
         "the EOF attempt had no effects in this terminated-connection fixture"
     );
     assert!(values[1].is_some(), "the fresh native commit is readable");
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }

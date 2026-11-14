@@ -245,8 +245,9 @@ fn checkpoint(
         result: Secret::new(vec![42]),
     })
     .unwrap();
-    let decision = run(target.commit_test(candidate)).unwrap();
-    let Decision::Applied(_) = decision else {
+    let fingerprint = candidate.fingerprint();
+    let decision = run(target.commit_for_test(candidate)).unwrap();
+    let Decision::Applied(original_result) = decision else {
         panic!("checkpoint not applied: {decision:?}")
     };
 }
@@ -408,7 +409,7 @@ fn released_source_guards_pages_and_completion_restart() {
     })
     .unwrap();
     assert!(matches!(
-        run(target.commit_test(initial)),
+        run(target.commit_for_test(initial)),
         Ok(Decision::Applied(_))
     ));
     checkpoint(target.as_ref(), up, CompletionPhase::Activation, None);
@@ -554,4 +555,25 @@ fn fresh_origin_blocks_released_startup_and_remains_logically_empty() {
     assert_eq!(i.state, InspectionState::Empty);
     assert!(i.source.is_none());
     run(resumed.open(OpenBinding::Empty)).unwrap();
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }
