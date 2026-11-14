@@ -72,8 +72,9 @@ pub struct Config {
     /// last connected first, then the rest in this order.
     pub(crate) endpoints: Vec<Endpoint>,
     pub user: String,
-    /// Public connection text and SDK-sealed passwords, including redaction aliases.
-    pub(crate) credentials: CredUrl,
+    /// Public connection text and SDK-sealed passwords, including redaction aliases: one copy,
+    /// shared with every connection's client.
+    pub(crate) credentials: Arc<CredUrl>,
     pub dbname: Option<String>,
     pub application_name: Option<String>,
     pub options: Option<String>,
@@ -551,7 +552,7 @@ fn is_stale_statement(e: &Error) -> bool {
 pub struct Client {
     wire: Wire,
     authenticated: bool,
-    credentials: CredUrl,
+    credentials: Arc<CredUrl>,
     buf: ReceiveBuffer,
     /// A `Transaction` was dropped uncommitted: roll it back before the next statement.
     rollback_pending: bool,
@@ -1031,6 +1032,11 @@ impl Client {
         let mut out = BytesMut::new();
         frontend::query(sql, &mut out).map_err(parse_err)?;
         self.send(&out).await?;
+        self.read_simple().await
+    }
+
+    /// A simple query's answer: everything to its `ReadyForQuery`, the first failure kept.
+    async fn read_simple(&mut self) -> Result<(), Error> {
         let mut failed = None;
         loop {
             match self.read().await {
@@ -1167,44 +1173,20 @@ impl Client {
         params: &[Param<'_>],
         rows: &mut R,
     ) -> Result<u64, Error> {
-        let types = &stmt.types;
-        if types.len() != params.len() {
-            return Err(Error::new(Kind_::Parameters(types.len(), params.len())));
-        }
         let mut out = BytesMut::new();
-        // The parameter whose conversion failed; its error comes back as the bind's own.
-        let mut failed: Option<usize> = None;
-        let mut index = 0;
-        let bound = frontend::bind(
-            "",
-            &stmt.name,
-            std::iter::repeat_n(1_i16, params.len()),
-            params.iter().zip(types.iter()),
-            |(p, ty), buf| {
-                let i = index;
-                index += 1;
-                match p.to_sql_checked(ty, buf) {
-                    Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
-                    Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
-                    Err(e) => {
-                        failed = Some(i);
-                        Err(e)
-                    }
-                }
-            },
-            std::iter::once(1_i16),
-            &mut out,
-        );
-        if let Err(e) = bound {
-            return Err(match e {
-                frontend::BindError::Conversion(e) => to_sql_err(failed.unwrap_or(0), e),
-                frontend::BindError::Serialization(e) => parse_err(e),
-            });
-        }
-        frontend::execute("", 0, &mut out).map_err(parse_err)?;
-        frontend::sync(&mut out);
+        encode_bind(stmt, params, &mut out)?;
         self.send(&out).await?;
-        let columns = &stmt.columns;
+        self.read_bound(&stmt.columns, rows).await
+    }
+
+    /// A bound statement's answer, everything to its `ReadyForQuery`, the first failure kept: its
+    /// rows go to `rows`, and the rows it affected are returned. A failed answer leaves `rows`
+    /// empty.
+    async fn read_bound<R: Rows>(
+        &mut self,
+        columns: &Arc<[Column]>,
+        rows: &mut R,
+    ) -> Result<u64, Error> {
         let mut affected = 0;
         let mut failed = None;
         loop {
@@ -1255,6 +1237,147 @@ impl Client {
         }
     }
 
+    /// Run `stmts` in order, as many as fit in one write ahead of reading their answers: the
+    /// answers, one per statement, in order.
+    ///
+    /// The server sees exactly the messages, in exactly the order, that running each statement
+    /// in turn would send (each statement keeps its own `Sync`); only the waiting differs. A caller
+    /// therefore reads the answers in order and stops at the first failure or refusal, as it would
+    /// have stopped running: inside a transaction, every statement after a server failure fails
+    /// unexecuted, so the only extra work a pipelined caller can cause is the statements after a
+    /// refusal the CALLER decides on a successful answer. Callers pipeline only statements whose
+    /// running after such a refusal changes nothing the transaction keeps (it rolls back).
+    ///
+    /// A statement the connection has not prepared runs on its own (prepared first, as
+    /// [`Client::query`] would). A statement that cannot be encoded answers its error and
+    /// stops the pipeline there, unsent, as running it would; every later statement answers
+    /// [`Kind_::Closed`] unsent. Requests in flight together stay under [`PIPELINE_BYTES`], so a
+    /// write never waits on a server that is itself waiting for its answers to be read.
+    pub(crate) async fn pipeline(&mut self, stmts: &[Stmt<'_>]) -> Vec<Answer> {
+        let mut answers = Vec::with_capacity(stmts.len());
+        if let Err(e) = self.settle().await {
+            // Running in turn stops at the first statement's settle.
+            answers.push(Err(e));
+            answers.resize_with(stmts.len(), || Err(Error::new(Kind_::Closed)));
+            return answers;
+        }
+        let mut out = BytesMut::new();
+        // What the batch in `out` answers, in order: a simple query, or a bound statement.
+        let mut sent: Vec<(&str, Option<Arc<Statement>>)> = Vec::new();
+        let mut i = 0;
+        while answers.len() < stmts.len() && i < stmts.len() {
+            let stmt = &stmts[i];
+            let cached = match stmt {
+                Stmt::Simple(_) => None,
+                Stmt::Query(sql, _) => self.cache().get(sql),
+            };
+            let (sql, prepared) = match stmt {
+                Stmt::Simple(sql) => (*sql, None),
+                Stmt::Query(sql, _) => match cached {
+                    Some(s) => (*sql, Some(s)),
+                    None => {
+                        // Not prepared here yet: flush, then prepare and run it on its own.
+                        if !self.flush_pipeline(&mut out, &mut sent, &mut answers).await {
+                            break;
+                        }
+                        let Stmt::Query(sql, params) = stmt else {
+                            unreachable!()
+                        };
+                        let mut rows = Vec::new();
+                        let answer = self.run(sql, params, &mut rows).await.map(|n| (rows, n));
+                        let failed = answer.is_err();
+                        answers.push(answer);
+                        i += 1;
+                        if failed {
+                            // Running in turn stops here: nothing after it is sent.
+                            break;
+                        }
+                        continue;
+                    }
+                },
+            };
+            let base = out.len();
+            let encoded = match (stmt, &prepared) {
+                (Stmt::Simple(sql), _) => frontend::query(sql, &mut out).map_err(parse_err),
+                (Stmt::Query(_, params), Some(p)) => encode_bind(p, params, &mut out),
+                (Stmt::Query(..), None) => unreachable!(),
+            };
+            if let Err(e) = encoded {
+                out.truncate(base);
+                if self.flush_pipeline(&mut out, &mut sent, &mut answers).await {
+                    answers.push(Err(e));
+                }
+                break;
+            }
+            if base > 0 && out.len() > PIPELINE_BYTES {
+                // Over the bound with this statement: send the batch before it, then start the
+                // next batch with it.
+                let tail = out.split_off(base);
+                if !self.flush_pipeline(&mut out, &mut sent, &mut answers).await {
+                    break;
+                }
+                out = tail;
+            }
+            sent.push((sql, prepared));
+            i += 1;
+        }
+        self.flush_pipeline(&mut out, &mut sent, &mut answers).await;
+        while answers.len() < stmts.len() {
+            answers.push(Err(Error::new(Kind_::Closed)));
+        }
+        answers
+    }
+
+    /// Send the batch in `out` and read its answers onto `answers`. `false`: the connection
+    /// failed (its later answers are not read; the session is no longer whole).
+    async fn flush_pipeline(
+        &mut self,
+        out: &mut BytesMut,
+        sent: &mut Vec<(&str, Option<Arc<Statement>>)>,
+        answers: &mut Vec<Answer>,
+    ) -> bool {
+        if sent.is_empty() {
+            return true;
+        }
+        let batch = std::mem::take(sent);
+        if let Err(e) = self.send(&out[..]).await {
+            answers.push(Err(e));
+            return false;
+        }
+        out.clear();
+        for (sql, prepared) in batch {
+            // Until this answer's `ReadyForQuery`, the session is not at rest: more is owed.
+            self.at_ready = false;
+            let answer = match &prepared {
+                None => self.read_simple().await.map(|()| (Vec::new(), 0)),
+                Some(stmt) => {
+                    let mut rows = Vec::new();
+                    let answer = self
+                        .read_bound(&stmt.columns, &mut rows)
+                        .await
+                        .map(|n| (rows, n));
+                    if let Err(e) = &answer {
+                        if is_stale_statement(e) {
+                            if e.code().map(SqlState::code) == Some("26000") {
+                                self.cache().forget_all();
+                            } else {
+                                self.cache().forget(sql);
+                            }
+                        }
+                    }
+                    answer
+                }
+            };
+            // An answer cut short (I/O, a malformed message) leaves the session unread.
+            let whole = answer.is_ok() || self.at_ready;
+            answers.push(answer);
+            if !whole {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The rows `sql` answers.
     pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, Error> {
         let mut rows = Vec::new();
@@ -1294,14 +1417,83 @@ impl Client {
         }
     }
 
-    /// Begin a READ COMMITTED transaction.
-    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
-        self.batch_execute(begin_sql()).await?;
-        Ok(Transaction {
-            client: self,
-            done: false,
-        })
+    /// Begin a READ COMMITTED transaction, with `then` pipelined behind the `BEGIN` inside it:
+    /// the transaction and the answers to `then` ([`Client::pipeline`]). A failed `BEGIN` is the
+    /// error, and no transaction is open.
+    pub(crate) async fn transaction_then(
+        &mut self,
+        then: &[Stmt<'_>],
+    ) -> Result<(Transaction<'_>, std::vec::IntoIter<Answer>), Error> {
+        let mut stmts = Vec::with_capacity(then.len() + 1);
+        stmts.push(Stmt::Simple(begin_sql()));
+        stmts.extend_from_slice(then);
+        let mut answers = self.pipeline(&stmts).await.into_iter();
+        answers.next().unwrap_or(Err(Error::new(Kind_::Closed)))?;
+        Ok((
+            Transaction {
+                client: self,
+                done: false,
+            },
+            answers,
+        ))
     }
+}
+
+/// The most request bytes a pipeline keeps in flight ahead of reading answers: well under the
+/// socket buffering between the store and the server, so a write always completes even while the
+/// server waits for its own answers to be read.
+const PIPELINE_BYTES: usize = 8 * 1024;
+
+/// One statement of a [`Client::pipeline`].
+#[derive(Clone, Copy)]
+pub(crate) enum Stmt<'a> {
+    /// A simple query ([`Client::batch_execute`]).
+    Simple(&'a str),
+    /// A statement with parameters ([`Client::query`]).
+    Query(&'a str, &'a [Param<'a>]),
+}
+
+/// One statement's answer in a [`Client::pipeline`]: its rows and the rows it affected.
+pub(crate) type Answer = Result<(Vec<Row>, u64), Error>;
+
+/// Bind `params` to the prepared `stmt` and execute it, onto `out`: Bind, Execute, Sync.
+fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Result<(), Error> {
+    let types = &stmt.types;
+    if types.len() != params.len() {
+        return Err(Error::new(Kind_::Parameters(types.len(), params.len())));
+    }
+    // The parameter whose conversion failed; its error comes back as the bind's own.
+    let mut failed: Option<usize> = None;
+    let mut index = 0;
+    let bound = frontend::bind(
+        "",
+        &stmt.name,
+        std::iter::repeat_n(1_i16, params.len()),
+        params.iter().zip(types.iter()),
+        |(p, ty), buf| {
+            let i = index;
+            index += 1;
+            match p.to_sql_checked(ty, buf) {
+                Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
+                Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
+                Err(e) => {
+                    failed = Some(i);
+                    Err(e)
+                }
+            }
+        },
+        std::iter::once(1_i16),
+        out,
+    );
+    if let Err(e) = bound {
+        return Err(match e {
+            frontend::BindError::Conversion(e) => to_sql_err(failed.unwrap_or(0), e),
+            frontend::BindError::Serialization(e) => parse_err(e),
+        });
+    }
+    frontend::execute("", 0, out).map_err(parse_err)?;
+    frontend::sync(out);
+    Ok(())
 }
 
 fn type_of(oid: u32) -> Type {
@@ -1394,6 +1586,11 @@ impl Transaction<'_> {
     /// [`Client::batch_execute`] inside the transaction.
     pub async fn batch_execute(&mut self, sql: &str) -> Result<(), Error> {
         self.client.batch_execute(sql).await
+    }
+
+    /// [`Client::pipeline`] inside the transaction.
+    pub(crate) async fn pipeline(&mut self, stmts: &[Stmt<'_>]) -> Vec<Answer> {
+        self.client.pipeline(stmts).await
     }
 
     /// [`Client::query`] inside the transaction.

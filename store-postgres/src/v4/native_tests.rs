@@ -915,3 +915,110 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
         Ok(Decision::ExpiredUnknown)
     ));
 }
+
+/// The pipelined ops: batches past the in-flight request bound (many small statements, and one
+/// statement alone over it) answer exactly what running each statement in turn answers, and a
+/// server failure in the middle of a pipeline fails the op, releases its locks and leaves the
+/// next op whole.
+#[test]
+#[ignore = "requires explicit disposable BUSBAR_TEST_POSTGRES_V4_URL; native qualification"]
+fn native_pipelines_cross_the_request_bound_and_survive_a_failed_statement() {
+    let mut f = Fixture::fresh();
+    let keys: Vec<Address> = (0..300u16).map(|i| address(14, &i.to_be_bytes())).collect();
+    let big = address(14, b"big");
+    let large = vec![7u8; 64 * 1024];
+    let mut mutations: Vec<Mutation> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, a)| put(a.clone(), format!("value-{i}").as_bytes()))
+        .collect();
+    mutations.push(put(big.clone(), &large));
+    mutations.push(Mutation::DeleteRange {
+        namespace: NamespaceId([15; 16]),
+        prefix: vec![],
+        exact_key_length: 1,
+    });
+    mutations.push(Mutation::Delete(address(16, b"absent")));
+    assert_applied(run(f.store.commit(candidate(
+        &f.store,
+        2,
+        1,
+        vec![],
+        mutations,
+        None,
+    ))));
+    let count: i64 = f
+        .raw
+        .query_one(
+            "SELECT count(*) FROM busbar_persistence_v4.records WHERE namespace=$1",
+            &[&&[14u8; 16][..]],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 301);
+    let mut wanted = keys.clone();
+    wanted.push(big.clone());
+    wanted.push(address(14, b"never-written"));
+    wanted.push(Address {
+        namespace: control::GENERATION_NAMESPACE.0,
+        key: vec![0; 15],
+    });
+    for time in [
+        None,
+        Some(TimeGuard {
+            not_before: None,
+            before: Some(u64::MAX),
+        }),
+    ] {
+        match read(&f.store, wanted.clone(), time).unwrap() {
+            ReadResult::Values { values, .. } => {
+                assert_eq!(values.len(), wanted.len());
+                for (i, v) in values[..300].iter().enumerate() {
+                    assert_eq!(
+                        v,
+                        &Some(KernelSecret::new(format!("value-{i}").into_bytes()))
+                    );
+                }
+                assert_eq!(values[300], Some(KernelSecret::new(large.clone())));
+                assert!(values[301].is_none() && values[302].is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A statement in the middle of the pipeline fails on the server: the op fails, its
+    // transaction and locks are gone, and the next op runs whole on the kept connection.
+    let facts: Vec<u8> = f
+        .raw
+        .query_one("SELECT facts FROM busbar_persistence_v4.metadata", &[])
+        .unwrap()
+        .get(0);
+    f.raw
+        .batch_execute("DROP TABLE busbar_persistence_v4.metadata")
+        .unwrap();
+    assert!(read(&f.store, vec![keys[0].clone()], None).is_err());
+    assert!(run(f.store.clock(f.store.info().dataset)).is_err());
+    let free: bool = f
+        .raw
+        .query_one(
+            "SELECT pg_try_advisory_lock($1) AND pg_advisory_unlock($1)",
+            &[&-1i64],
+        )
+        .unwrap()
+        .get(0);
+    assert!(free, "the failed op's gate lock was released");
+    f.raw
+        .batch_execute("CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL)")
+        .unwrap();
+    f.raw
+        .execute(
+            "INSERT INTO busbar_persistence_v4.metadata VALUES(true,$1)",
+            &[&facts],
+        )
+        .unwrap();
+    match read(&f.store, vec![keys[1].clone()], None).unwrap() {
+        ReadResult::Values { values, .. } => {
+            assert_eq!(values, [Some(KernelSecret::new(b"value-1".to_vec()))])
+        }
+        other => panic!("{other:?}"),
+    }
+}
