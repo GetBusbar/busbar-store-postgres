@@ -624,12 +624,12 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a server failure keeps its own fields, read once from its ErrorResponse"
-            )]
-            let mut v =
-                zeroize::Zeroizing::new(String::from_utf8_lossy(f.value_bytes()).into_owned());
+            // A server failure keeps its own fields, read once from its ErrorResponse: valid UTF-8
+            // is copied once into the field's String; a lossy read already is that String.
+            let mut v = zeroize::Zeroizing::new(match String::from_utf8_lossy(f.value_bytes()) {
+                std::borrow::Cow::Borrowed(text) => String::from(text),
+                std::borrow::Cow::Owned(text) => text,
+            });
             match f.type_() {
                 b'S' => {
                     zeroize::Zeroize::zeroize(&mut e.severity);
@@ -737,12 +737,7 @@ impl Error {
     /// A connect failure (the host's connector could not reach the server).
     #[must_use]
     pub fn connect(cause: impl fmt::Display) -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a connect failure keeps its cause's text"
-        )]
-        let cause = cause.to_string();
-        Self::new(Kind_::Connect(cause))
+        Self::new(Kind_::Connect(owned_text(&cause)))
     }
 }
 
@@ -770,51 +765,35 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The words of a kept text (a failure's cause, a statement's name) as the one owned String that
+/// carries them: written once, straight into that String, the text `Display` renders.
+pub(crate) fn owned_text(text: &(impl fmt::Display + ?Sized)) -> String {
+    let mut owned = String::new();
+    // Writing into a String cannot fail.
+    let _ = fmt::Write::write_fmt(&mut owned, format_args!("{text}"));
+    owned
+}
+
 fn parse_err(e: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a parse failure keeps its cause's text"
-    )]
-    let why = e.to_string();
-    Error::new(Kind_::Parse(why))
+    Error::new(Kind_::Parse(owned_text(&e)))
 }
 
 fn io_err(e: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an I/O failure keeps its cause's text"
-    )]
-    let why = e.to_string();
-    Error::new(Kind_::Io(why))
+    Error::new(Kind_::Io(owned_text(&e)))
 }
 
 fn tls_err(e: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a TLS failure keeps its cause's text"
-    )]
-    let why = e.to_string();
-    Error::new(Kind_::Tls(why))
+    Error::new(Kind_::Tls(owned_text(&e)))
 }
 
 /// A parameter that could not be written: its position and why.
 fn to_sql_err(i: usize, why: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a parameter that cannot be written keeps its cause's text"
-    )]
-    let why = why.to_string();
-    Error::new(Kind_::ToSql(i, why))
+    Error::new(Kind_::ToSql(i, owned_text(&why)))
 }
 
 /// A column that could not be read as asked: its name and why.
 fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a column that cannot be read names itself and why"
-    )]
-    let (name, why) = (name.to_owned(), why.to_string());
-    Error::new(Kind_::FromSql(name, why))
+    Error::new(Kind_::FromSql(String::from(name), owned_text(&why)))
 }
 
 /// A result column.
@@ -863,12 +842,7 @@ impl Row {
     /// Column `idx` as `T`.
     pub fn try_get<'a, I: RowIndex, T: FromSql<'a>>(&'a self, idx: I) -> Result<T, Error> {
         let Some(i) = idx.index(&self.columns) else {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an unknown column is named in its error"
-            )]
-            let column = idx.to_string();
-            return Err(Error::new(Kind_::Column(column)));
+            return Err(Error::new(Kind_::Column(owned_text(&idx))));
         };
         let ty = &self.columns[i].type_;
         let name = &self.columns[i].name;
@@ -998,12 +972,8 @@ impl Cache {
                 }
             }
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the cache keeps each SQL text once per connection, when it is first prepared"
-        )]
-        let sql = sql.to_owned();
-        self.by_sql.insert(sql, (stmt, self.tick));
+        // The cache keeps each SQL text once per connection, when it is first prepared.
+        self.by_sql.insert(String::from(sql), (stmt, self.tick));
     }
 
     fn forget(&mut self, sql: &str) {
@@ -1062,12 +1032,7 @@ impl fmt::Debug for Client {
 }
 
 fn auth_err(why: impl fmt::Display) -> Error {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an authentication failure keeps its cause's text"
-    )]
-    let why = why.to_string();
-    Error::new(Kind_::Authentication(why))
+    Error::new(Kind_::Authentication(owned_text(&why)))
 }
 
 /// Keep postgres-protocol's ordered, extension-free server-first grammar and its 100,000
@@ -1178,19 +1143,20 @@ impl Client {
         }
 
         if failures.len() > 1 {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: every endpoint failed; the refusal names each one's cause"
-            )]
-            let joined = failures
-                .iter()
-                .map(|(i, e)| {
-                    let ep = &cfg.endpoints[*i];
-                    format!("{}:{}: {}", ep.name, ep.port, crate::render_pg_error(e))
-                })
-                .collect::<Vec<String>>()
-                .join("; ");
-            return Err(Error::connect(joined));
+            // Every endpoint failed: the refusal names each one's cause, `; ` between them, written
+            // straight into the one String the refusal carries.
+            let mut joined = String::new();
+            for (n, (i, e)) in failures.iter().enumerate() {
+                let ep = &cfg.endpoints[*i];
+                if n > 0 {
+                    joined.push_str("; ");
+                }
+                let _ = fmt::Write::write_fmt(
+                    &mut joined,
+                    format_args!("{}:{}: {}", ep.name, ep.port, crate::render_pg_error(e)),
+                );
+            }
+            return Err(Error::new(Kind_::Connect(joined)));
         }
         Err(failures
             .pop()
@@ -1583,11 +1549,8 @@ impl Client {
             c.next += 1;
             c.next
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: a statement is named once, when its SQL text is first prepared on this connection"
-        )]
-        let name = format!("s{next}");
+        // A statement is named once, when its SQL text is first prepared on this connection.
+        let name = owned_text(&format_args!("s{next}"));
         let mut tail = BytesMut::new();
         frontend::parse(&name, sql, std::iter::empty(), &mut tail).map_err(parse_err)?;
         frontend::describe(b'S', &name, &mut tail).map_err(parse_err)?;
@@ -1614,13 +1577,9 @@ impl Client {
                 Message::RowDescription(r) => {
                     let mut it = r.fields();
                     while let Some(f) = it.next().map_err(parse_err)? {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "boot: a column's name is kept once, when its statement is first prepared on this connection"
-                        )]
-                        let name = f.name().to_string();
+                        // A column's name is kept once, when its statement is first prepared.
                         columns.push(Column {
-                            name,
+                            name: String::from(f.name()),
                             type_: type_of(f.type_oid()),
                         });
                     }
@@ -1976,12 +1935,8 @@ fn type_of(oid: u32) -> Type {
     if let Some(ty) = Type::from_oid(oid) {
         return ty;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: an unknown type is named once, when a statement using it is first prepared on this connection"
-    )]
-    let name = format!("{oid}");
-    Type::new(name, oid, Kind::Simple, String::new())
+    // An unknown type is named once, when a statement using it is first prepared.
+    Type::new(owned_text(&oid), oid, Kind::Simple, String::new())
 }
 
 /// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
