@@ -33,24 +33,24 @@ fn the_keyword_form_parses_with_spaces_and_quotes() {
 
 #[test]
 fn what_the_host_cannot_dial_is_refused() {
-    assert!(Config::parse("host=/var/run/postgresql user=u").is_err());
-    assert!(Config::parse("host=db").is_err(), "no user");
-    assert!(Config::parse("host=db user=u bogus=1").is_err());
+    assert!(Config::parse("host=/var/run/postgresql user=u sslmode=disable").is_err());
+    assert!(Config::parse("host=db sslmode=disable").is_err(), "no user");
+    assert!(Config::parse("host=db user=u bogus=1 sslmode=disable").is_err());
     assert!(Config::parse("host=db user=u sslmode=sometimes").is_err());
-    assert!(Config::parse("host=a,b port=1,2,3 user=u").is_err());
+    assert!(Config::parse("host=a,b port=1,2,3 user=u sslmode=disable").is_err());
 }
 
 /// libpq's MULTI-HOST list (busbar oracle store.boot|postgres|multi-host): every endpoint, in
 /// order, each with its own port or the one shared; a connect the first refuses tries the next.
 #[test]
 fn a_multi_host_list_names_every_endpoint_in_order() {
-    let c = Config::parse("postgres://u:p@127.0.0.1:1,db:5433,[::1]/d").unwrap();
+    let c = Config::parse("postgres://u:p@127.0.0.1:1,db:5433,[::1]/d?sslmode=disable").unwrap();
     let t: Vec<String> = c.targets().into_iter().map(|(_, t)| t).collect();
     assert_eq!(t, ["127.0.0.1:1", "db:5433", "[::1]:5432"]);
-    let c = Config::parse("host=a,b port=6000 user=u").unwrap();
+    let c = Config::parse("host=a,b port=6000 user=u sslmode=disable").unwrap();
     let t: Vec<String> = c.targets().into_iter().map(|(_, t)| t).collect();
     assert_eq!(t, ["a:6000", "b:6000"]);
-    let c = Config::parse("host=a,b port=1,2 user=u").unwrap();
+    let c = Config::parse("host=a,b port=1,2 user=u sslmode=disable").unwrap();
     assert_eq!(c.targets()[1], ("b", "b:2".to_string()));
 }
 
@@ -60,9 +60,10 @@ fn a_multi_host_list_names_every_endpoint_in_order() {
 /// refused.
 #[test]
 fn hostaddr_is_dialled_and_host_is_the_name() {
-    let c = Config::parse("host=db.internal hostaddr=10.1.2.3 port=6000 user=u").unwrap();
+    let c = Config::parse("host=db.internal hostaddr=10.1.2.3 port=6000 user=u sslmode=disable")
+        .unwrap();
     assert_eq!(c.targets(), [("db.internal", "10.1.2.3:6000".to_string())]);
-    let c = Config::parse("host=a,b hostaddr=10.0.0.1,::1 user=u").unwrap();
+    let c = Config::parse("host=a,b hostaddr=10.0.0.1,::1 user=u sslmode=disable").unwrap();
     assert_eq!(
         c.targets(),
         [
@@ -70,13 +71,13 @@ fn hostaddr_is_dialled_and_host_is_the_name() {
             ("b", "[::1]:5432".to_string())
         ]
     );
-    let c = Config::parse("hostaddr=10.1.2.3 user=u").unwrap();
+    let c = Config::parse("hostaddr=10.1.2.3 user=u sslmode=disable").unwrap();
     assert_eq!(c.targets(), [("10.1.2.3", "10.1.2.3:5432".to_string())]);
-    let e = Config::parse("host=db hostaddr=not-an-ip user=u").unwrap_err();
+    let e = Config::parse("host=db hostaddr=not-an-ip user=u sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("hostaddr"), "{e}");
-    assert!(Config::parse("host=a,b hostaddr=10.0.0.1 user=u").is_err());
+    assert!(Config::parse("host=a,b hostaddr=10.0.0.1 user=u sslmode=disable").is_err());
 
-    let c = Config::parse("hostaddr=10.0.0.1,10.0.0.2 port=1,2 user=u").unwrap();
+    let c = Config::parse("hostaddr=10.0.0.1,10.0.0.2 port=1,2 user=u sslmode=disable").unwrap();
     assert_eq!(c.targets()[1].1, "10.0.0.2:2");
 }
 
@@ -85,9 +86,13 @@ fn hostaddr_is_dialled_and_host_is_the_name() {
 #[test]
 fn target_session_attrs_takes_the_drivers_values_only() {
     for ok in ["any", "read-write", "read-only"] {
-        Config::parse(&format!("host=db user=u target_session_attrs={ok}")).unwrap();
+        Config::parse(&format!(
+            "host=db user=u sslmode=disable target_session_attrs={ok}"
+        ))
+        .unwrap();
     }
-    let e = Config::parse("host=db user=u target_session_attrs=primary").unwrap_err();
+    let e =
+        Config::parse("host=db user=u target_session_attrs=primary sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("target_session_attrs"), "{e}");
     assert!(
         e.to_string().contains("read-write"),
@@ -100,44 +105,76 @@ fn target_session_attrs_takes_the_drivers_values_only() {
 /// busbar's trust anchors, so a per-store `sslrootcert` could not be.
 #[test]
 fn what_this_client_cannot_honour_is_refused_not_ignored() {
-    let e = Config::parse("host=db user=u channel_binding=require").unwrap_err();
+    let e = Config::parse("host=db user=u channel_binding=require sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("channel_binding"), "{e}");
-    Config::parse("host=db user=u channel_binding=prefer").unwrap();
-    Config::parse("host=db user=u channel_binding=disable").unwrap();
-    assert!(Config::parse("host=db user=u channel_binding=sometimes").is_err());
-    let e = Config::parse("host=db user=u sslrootcert=/etc/ca.pem").unwrap_err();
+    Config::parse("host=db user=u channel_binding=prefer sslmode=disable").unwrap();
+    Config::parse("host=db user=u channel_binding=disable sslmode=disable").unwrap();
+    assert!(Config::parse("host=db user=u channel_binding=sometimes sslmode=disable").is_err());
+    let e = Config::parse("host=db user=u sslrootcert=/etc/ca.pem sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("sslrootcert"), "{e}");
     let e = Config::parse("postgres://u@db/d?sslmode=verify-full&sslrootcert=/ca.pem").unwrap_err();
     assert!(e.to_string().contains("sslrootcert"), "{e}");
 }
 
-/// libpq's `prefer` and `allow` parse (1.5.5 accepted them); the password is never echoed by a
-/// later refusal.
+/// `prefer` and `allow` are refused with their code (BUSBAR-3142, owner sign-off 2026-11-13:
+/// encryption required): an on-path attacker can strip them to plaintext. The password is never
+/// echoed by the refusal.
 #[test]
-fn sslmode_prefer_and_allow_parse() {
+fn sslmode_prefer_and_allow_are_refused() {
     for mode in ["prefer", "allow"] {
         for dsn in [
             format!("host=db user=u password=zq9pw sslmode={mode}"),
             format!("postgres://u:zq9pw@db/d?sslmode={mode}"),
+            format!("postgres://u:zq9pw@127.0.0.1/d?sslmode={mode}"),
         ] {
-            Config::parse(&dsn).unwrap_or_else(|e| panic!("{dsn}: {e}"));
+            let e = Config::parse(&dsn).expect_err(&dsn).to_string();
+            assert!(e.contains("BUSBAR-3142"), "{dsn}: {e}");
+            assert!(!e.contains("zq9pw"), "{e}");
         }
     }
 }
 
-/// Each `sslmode` maps to its libpq behaviour: `disable` and `allow` are plaintext, `prefer` asks
-/// for TLS and takes plaintext on `N`, the `require` family insists.
+/// A missing sslmode is refused for a host that is not loopback (the owner-signed oracle cell
+/// `store.boot|postgres|private-validate`), and stays plaintext to loopback (1.5.5's cells).
+#[test]
+fn a_missing_sslmode_is_refused_for_a_host_that_is_not_loopback() {
+    for dsn in [
+        "postgres://oracle:oracle-pw@10.255.255.1:5432/busbar",
+        "host=db user=u",
+        "host=127.0.0.1,db.internal user=u",
+        "host=a.internal,b.internal hostaddr=127.0.0.1,10.0.0.1 user=u",
+    ] {
+        let e = Config::parse(dsn).err().map(|e| e.to_string());
+        assert!(
+            e.as_deref().is_some_and(|e| e.contains("BUSBAR-3142")),
+            "{dsn}: {e:?}"
+        );
+    }
+    for dsn in [
+        "postgres://u@127.0.0.1:5432/busbar",
+        "postgres://u@localhost/busbar",
+        "postgres://u@127.0.0.1:1,127.0.0.1:2/busbar",
+        "host=127.0.0.1 user=u",
+        "postgres://u@db.internal/busbar?sslmode=disable",
+    ] {
+        assert_eq!(
+            Config::parse(dsn)
+                .unwrap_or_else(|e| panic!("{dsn}: {e}"))
+                .ssl,
+            SslMode::Plain,
+            "{dsn}"
+        );
+    }
+}
+
+/// Each accepted `sslmode`: `disable` is plaintext (the host admits it only to loopback or an
+/// exact plaintext entry); the `require` family insists, verified.
 #[test]
 fn sslmode_values_map_to_their_modes() {
-    for (mode, want) in [("allow", SslMode::Plain), ("prefer", SslMode::Prefer)] {
-        let c = Config::parse(&format!("host=db user=u sslmode={mode}")).unwrap();
-        assert_eq!(c.ssl, want, "{mode}");
-    }
     assert_eq!(
         Config::parse("host=db user=u sslmode=disable").unwrap().ssl,
         SslMode::Plain
     );
-    assert_eq!(Config::parse("host=db user=u").unwrap().ssl, SslMode::Plain);
     for mode in ["require", "verify-ca", "verify-full"] {
         let c = Config::parse(&format!("host=db user=u sslmode={mode}")).unwrap();
         assert_eq!(c.ssl, SslMode::Require, "{mode}");
@@ -178,8 +215,8 @@ fn socket_options_accept_only_effective_settings() {
         "sslnegotiation=postgres",
     ] {
         for dsn in [
-            format!("host=db user=u password=zq9pw {opt}"),
-            format!("postgres://u:zq9pw@db/d?{opt}"),
+            format!("host=db user=u sslmode=disable password=zq9pw {opt}"),
+            format!("postgres://u:zq9pw@db/d?sslmode=disable&{opt}"),
         ] {
             let (r, text) = logged(&dsn);
             assert_eq!(r, Ok(()), "{dsn}");
@@ -197,8 +234,8 @@ fn socket_options_accept_only_effective_settings() {
         ("sslnegotiation=direct", "SSLRequest"),
     ] {
         for dsn in [
-            format!("host=db user=u password=zq9pw {opt}"),
-            format!("postgres://u:zq9pw@db/d?{opt}"),
+            format!("host=db user=u sslmode=disable password=zq9pw {opt}"),
+            format!("postgres://u:zq9pw@db/d?sslmode=disable&{opt}"),
         ] {
             let (r, text) = logged(&dsn);
             let error = r.expect_err("unsupported behavior must fail validation");
@@ -225,8 +262,8 @@ fn socket_options_accept_only_effective_settings() {
     }
 
     for dsn in [
-        "host=db user=u password=zq9pw keepalives=0",
-        "postgres://u:zq9pw@db/d?keepalives=0",
+        "host=db user=u password=zq9pw keepalives=0 sslmode=disable",
+        "postgres://u:zq9pw@db/d?keepalives=0&sslmode=disable",
     ] {
         let e = Config::parse(dsn).unwrap_err().to_string();
         assert!(
@@ -249,7 +286,7 @@ fn socket_options_accept_only_effective_settings() {
         "sslnegotiation=tls",
     ] {
         let name = opt.split('=').next().unwrap();
-        let e = Config::parse(&format!("postgres://u:zq9pw@db/d?{opt}"))
+        let e = Config::parse(&format!("postgres://u:zq9pw@db/d?sslmode=disable&{opt}"))
             .unwrap_err()
             .to_string();
         assert!(
@@ -277,17 +314,23 @@ impl std::io::Write for Sink {
 #[test]
 fn connect_timeout_is_whole_seconds() {
     for ok in ["5", "0", "-1"] {
-        Config::parse(&format!("host=db user=u connect_timeout={ok}")).unwrap();
+        Config::parse(&format!(
+            "host=db user=u sslmode=disable connect_timeout={ok}"
+        ))
+        .unwrap();
     }
-    let e = Config::parse("host=db user=u connect_timeout=soon").unwrap_err();
+    let e = Config::parse("host=db user=u connect_timeout=soon sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("connect_timeout"), "{e}");
-    let fractional = Config::parse("postgres://u@db/d?connect_timeout=2.5").unwrap_err();
+    let fractional =
+        Config::parse("postgres://u@db/d?connect_timeout=2.5&sslmode=disable").unwrap_err();
     assert!(fractional.to_string().contains("whole number of seconds"));
 
     let ms = |v: &str| {
-        Config::parse(&format!("host=db user=u connect_timeout={v}"))
-            .unwrap()
-            .connect_timeout_ms
+        Config::parse(&format!(
+            "host=db user=u sslmode=disable connect_timeout={v}"
+        ))
+        .unwrap()
+        .connect_timeout_ms
     };
     assert_eq!((ms("5"), ms("0"), ms("-1")), (Some(5000), Some(0), Some(0)));
     assert!(e.to_string().contains("whole number of seconds"), "{e}");
@@ -298,10 +341,16 @@ fn connect_timeout_is_whole_seconds() {
 #[test]
 fn an_unset_connect_timeout_defaults_to_thirty_seconds() {
     let bound = |dsn: &str| Config::parse(dsn).unwrap().connect_bound_ms();
-    assert_eq!(bound("host=db user=u"), 30_000);
-    assert_eq!(bound("host=db user=u connect_timeout=5"), 5_000);
-    assert_eq!(bound("host=db user=u connect_timeout=0"), 0);
-    assert_eq!(bound("host=db user=u connect_timeout=-1"), 0);
+    assert_eq!(bound("host=db user=u sslmode=disable"), 30_000);
+    assert_eq!(
+        bound("host=db user=u connect_timeout=5 sslmode=disable"),
+        5_000
+    );
+    assert_eq!(bound("host=db user=u connect_timeout=0 sslmode=disable"), 0);
+    assert_eq!(
+        bound("host=db user=u connect_timeout=-1 sslmode=disable"),
+        0
+    );
 }
 
 /// D26 (RED before: the unparsed fragment was echoed): a configuration error never repeats a
@@ -311,11 +360,11 @@ fn an_unset_connect_timeout_defaults_to_thirty_seconds() {
 #[test]
 fn a_config_error_never_echoes_a_password_tail() {
     for dsn in [
-        "host=db user=u password=pa zq9tail",
-        "postgres://u:pa?zq9tail@h/db",
-        "postgres://u:pa?zq9tail=value@h/db",
+        "host=db user=u password=pa zq9tail sslmode=disable",
+        "postgres://u:pa?zq9tail@h/db&sslmode=disable",
+        "postgres://u:pa?zq9tail=value@h/db&sslmode=disable",
         "u:zq9tail@h/db",
-        "host=db user=u password='pa zq9tail' zq9tail",
+        "host=db user=u password='pa zq9tail' zq9tail sslmode=disable",
     ] {
         let e = Config::parse(dsn).unwrap_err().to_string();
         assert!(
@@ -324,15 +373,15 @@ fn a_config_error_never_echoes_a_password_tail() {
         );
     }
 
-    let e = Config::parse("host=db user=u zq9key=1")
+    let e = Config::parse("host=db user=u zq9key=1 sslmode=disable")
         .unwrap_err()
         .to_string();
     assert!(e.contains("zq9key"), "{e}");
-    let e = Config::parse("host=db user=u password=s3 zq9key=1")
+    let e = Config::parse("host=db user=u password=s3 zq9key=1 sslmode=disable")
         .unwrap_err()
         .to_string();
     assert!(!e.contains("zq9key") && e.contains("unknown option"), "{e}");
-    let e = Config::parse("postgres://u:s3@db/d?zq9key=1")
+    let e = Config::parse("postgres://u:s3@db/d?zq9key=1&sslmode=disable")
         .unwrap_err()
         .to_string();
     assert!(!e.contains("zq9key") && e.contains("unknown option"), "{e}");
@@ -342,11 +391,11 @@ fn a_config_error_never_echoes_a_password_tail() {
 /// forms too (RED by mutation: drop the `starts_with('/')` refusal).
 #[test]
 fn a_unix_socket_host_is_refused_in_every_url_form() {
-    let e = Config::parse("postgres://u@%2Fvar%2Frun%2Fpostgresql/d").unwrap_err();
+    let e = Config::parse("postgres://u@%2Fvar%2Frun%2Fpostgresql/d?sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("Unix-socket"), "{e}");
-    let e = Config::parse("postgres://u@/d?host=/tmp").unwrap_err();
+    let e = Config::parse("postgres://u@/d?host=/tmp&sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("Unix-socket"), "{e}");
-    let e = Config::parse("postgres://u@db1,%2Ftmp/d").unwrap_err();
+    let e = Config::parse("postgres://u@db1,%2Ftmp/d?sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("Unix-socket"), "{e}");
 }
 
@@ -354,11 +403,11 @@ fn a_unix_socket_host_is_refused_in_every_url_form() {
 /// hostaddr worked; the Unix-socket refusal is of what is DIALLED (RED before: refused).
 #[test]
 fn a_socket_path_host_beside_a_hostaddr_is_dialled_by_address() {
-    let c = Config::parse("host=/tmp hostaddr=127.0.0.1 user=u").unwrap();
+    let c = Config::parse("host=/tmp hostaddr=127.0.0.1 user=u sslmode=disable").unwrap();
     assert_eq!(c.targets(), [("127.0.0.1", "127.0.0.1:5432".to_string())]);
-    let c = Config::parse("postgres://u@%2Ftmp/d?hostaddr=127.0.0.1").unwrap();
+    let c = Config::parse("postgres://u@%2Ftmp/d?hostaddr=127.0.0.1&sslmode=disable").unwrap();
     assert_eq!(c.targets(), [("127.0.0.1", "127.0.0.1:5432".to_string())]);
-    assert!(Config::parse("host=/tmp user=u").is_err());
+    assert!(Config::parse("host=/tmp user=u sslmode=disable").is_err());
 }
 
 /// D28 (RED before: `ranges[i]` indexed out of bounds, a panic): a DataRow with fewer fields
@@ -475,21 +524,36 @@ fn nul_bytes_in_postgres_startup_fields_are_refused_during_parse() {
 #[test]
 fn captured_passwords_preserve_last_wins_and_decode_semantics() {
     for (dsn, decoded) in [
-        ("postgres://u:first@host/db?password=second", "second"),
         (
-            "postgres://u:first@host/db?password=second&password=third",
+            "postgres://u:first@host/db?password=second&sslmode=disable",
+            "second",
+        ),
+        (
+            "postgres://u:first@host/db?password=second&password=third&sslmode=disable",
             "third",
         ),
         (
-            "postgres://u:first@host/db?%70assword=second%40value",
+            "postgres://u:first@host/db?%70assword=second%40value&sslmode=disable",
             "second@value",
         ),
-        ("postgres://u:first@host/db?password=second&password=", ""),
-        ("host=db user=u password=first password=second", "second"),
-        ("host=db user=u password=first password=", ""),
-        ("postgres://u@host/db?password=literal+plus", "literal+plus"),
         (
-            "postgres://u@host/db?password=literal%2Bplus",
+            "postgres://u:first@host/db?password=second&password=&sslmode=disable",
+            "",
+        ),
+        (
+            "host=db user=u password=first password=second sslmode=disable",
+            "second",
+        ),
+        (
+            "host=db user=u sslmode=disable password=first password=",
+            "",
+        ),
+        (
+            "postgres://u@host/db?password=literal+plus&sslmode=disable",
+            "literal+plus",
+        ),
+        (
+            "postgres://u@host/db?password=literal%2Bplus&sslmode=disable",
             "literal+plus",
         ),
     ] {
@@ -513,12 +577,12 @@ fn captured_passwords_preserve_last_wins_and_decode_semantics() {
 #[test]
 fn captured_passwords_do_not_hide_invalid_options_or_invalid_encoding() {
     for dsn in [
-        "postgres://u@host/db?pass=hidden",
-        "postgres://u@host/db?password=bad%zz",
-        "postgres://u@host/db?password=bad%ff",
-        "postgres://u:bad%4@host/db",
-        "host=db user=u password='unterminated",
-        "host=db user=u password=hidden unknown=hidden",
+        "postgres://u@host/db?pass=hidden&sslmode=disable",
+        "postgres://u@host/db?password=bad%zz&sslmode=disable",
+        "postgres://u@host/db?password=bad%ff&sslmode=disable",
+        "postgres://u:bad%4@host/db?sslmode=disable",
+        "host=db user=u password='unterminated sslmode=disable",
+        "host=db user=u password=hidden unknown=hidden sslmode=disable",
     ] {
         let error = Config::parse(dsn).unwrap_err().to_string();
         assert!(!error.contains("hidden"), "{error}");
@@ -528,21 +592,22 @@ fn captured_passwords_do_not_hide_invalid_options_or_invalid_encoding() {
 #[test]
 fn require_auth_is_validated_and_captured_without_relaxing_the_floor() {
     use crate::credentials::PgAuth;
-    let strict = Config::parse("postgres://u:hidden@host/db").unwrap();
+    let strict = Config::parse("postgres://u:hidden@host/db?sslmode=disable").unwrap();
     assert!(strict.credentials.floor().allows(PgAuth::ScramSha256));
     assert!(strict.credentials.floor().allows(PgAuth::None));
     assert!(!strict.credentials.floor().allows(PgAuth::Password));
     assert!(!strict.credentials.floor().allows(PgAuth::Md5));
     let explicit =
-        Config::parse("host=db user=u password=hidden require_auth=md5,password").unwrap();
+        Config::parse("host=db user=u password=hidden require_auth=md5,password sslmode=disable")
+            .unwrap();
     assert!(explicit.credentials.floor().allows(PgAuth::Password));
     assert!(explicit.credentials.floor().allows(PgAuth::Md5));
     assert!(!explicit.credentials.floor().allows(PgAuth::None));
     assert!(!explicit.credentials.floor().allows(PgAuth::ScramSha256));
     for dsn in [
-        r"host=db user=u password=hidden require_auth=pass\word",
-        "host=db user=u password=hidden require_auth = 'password'",
-        "postgres://u:hidden@host/db?%72equire_auth=%70assword",
+        r"host=db user=u password=hidden sslmode=disable require_auth=pass\word",
+        "host=db user=u password=hidden require_auth = 'password' sslmode=disable",
+        "postgres://u:hidden@host/db?%72equire_auth=%70assword&sslmode=disable",
     ] {
         let config = Config::parse(dsn).unwrap();
         assert!(config.credentials.floor().allows(PgAuth::Password));
@@ -551,9 +616,11 @@ fn require_auth_is_validated_and_captured_without_relaxing_the_floor() {
     let tls = Config::parse("postgres://u:hidden@host/db?sslmode=require").unwrap();
     assert!(tls.credentials.password().unwrap().secure_required());
     for value in ["", "hidden", "md5,md5", "password,!md5"] {
-        let error = Config::parse(&format!("host=db user=u require_auth={value}"))
-            .unwrap_err()
-            .to_string();
+        let error = Config::parse(&format!(
+            "host=db user=u sslmode=disable require_auth={value}"
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(!error.contains("hidden"), "{error}");
     }
 }
@@ -602,7 +669,9 @@ fn scram_public_message_validation_preserves_strict_native_grammar() {
 
 #[test]
 fn captured_dsn_redaction_covers_raw_decoded_and_superseded_passwords() {
-    let config = Config::parse("postgres://u:first%40value@host/db?password=last%2Bvalue").unwrap();
+    let config =
+        Config::parse("postgres://u:first%40value@host/db?password=last%2Bvalue&sslmode=disable")
+            .unwrap();
     assert_eq!(
         config.redact("first%40value first@value last%2Bvalue last+value".into()),
         "<redacted> <redacted> <redacted> <redacted>",
@@ -611,7 +680,7 @@ fn captured_dsn_redaction_covers_raw_decoded_and_superseded_passwords() {
 
 #[test]
 fn the_owner_verifier_link_accepts_the_known_native_scram_exchange() {
-    let config = Config::parse("host=db user=u password=foobar").unwrap();
+    let config = Config::parse("host=db user=u password=foobar sslmode=disable").unwrap();
     let (_, link) = config
         .credentials
         .password()

@@ -193,15 +193,18 @@ that crate and exports its `door` through `export_door!`.
   dropped transaction is rolled back before reuse. A connection that fails or
   cannot return to an idle session is closed, and
   the next operation connects afresh rather than needing a restart.
-- **TLS through busbar.** `sslmode=require`, `verify-ca` and
-  `verify-full` secure the connection through busbar's connector and its
-  trust anchors (always verifying the certificate and name); `disable`
-  connects in plaintext, as 1.5.x (`NoTls`) did. `allow` is plaintext (no
-  `SSLRequest`); `prefer` sends the `SSLRequest`, secures the connection on
-  the server's `S` WITHOUT verifying its certificate, and goes on in plaintext
-  on `N`. Any other answer or a TLS handshake failure is refused; `prefer` does not retry
-  that endpoint in plaintext after a failed TLS handshake. An ABSENT `sslmode` is plaintext (the same as
-  `disable`; libpq's default of `prefer` is not applied): set `sslmode`
+- **TLS through busbar, encryption required.** `sslmode=require`, `verify-ca`
+  and `verify-full` secure the connection through busbar's connector and its
+  trust store (`advanced.tls`; always verifying the certificate and name: list
+  a private CA under `advanced.tls.destinations`). `disable` connects in
+  plaintext, which busbar's host admits only to a loopback database or to a host
+  an exact `advanced.tls.destinations` entry with `plaintext: true` names.
+  `prefer` and `allow` are refused (BUSBAR-3142; an on-path attacker can strip
+  them to plaintext), and so is an ABSENT `sslmode` for a host that is not
+  loopback (owner sign-off 2026-11-13: encryption required); `busbar
+  --migrate-config` rewrites them to `require`. A server that declines TLS, or a
+  TLS handshake failure, is refused. To loopback an absent `sslmode` is still
+  plaintext (1.5.x parity), but set `sslmode`
   explicitly. A Unix-socket
   `host` is refused: the store reaches its server over TCP.
 
@@ -253,8 +256,8 @@ SCRAM proof for passwords provisioned with the former normalization.
 comma-separated list of several endpoints, tried in order), `user`,
 `password`, `dbname`, `application_name`, `options`, `target_session_attrs`
 (`any`, `read-write`, `read-only`), `require_auth`, `channel_binding` (`disable` or `prefer`),
-`sslmode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`;
-absent means `disable`) and `connect_timeout` (whole seconds; it bounds a new
+`sslmode` (`disable`, `require`, `verify-ca`, `verify-full`; `prefer` and
+`allow` are refused; absent means `disable` to loopback and is refused for any other host) and `connect_timeout` (whole seconds; it bounds a new
 connection's dial and handshake and defaults to 30 when absent; `0` or less removes
 this store's handshake bound and leaves the dial timeout to the declared need or host default.
 Positive values are used as written, including `1`; a value that is not a whole number is refused).

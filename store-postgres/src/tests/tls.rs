@@ -362,22 +362,6 @@ fn an_untrusted_server_certificate_refuses_the_native_door() {
     );
 }
 
-#[test]
-#[ignore = "requires explicit disposable BUSBAR_TEST_POSTGRES_V4_URL; native qualification"]
-fn prefer_secures_the_native_door_when_the_server_accepts_tls() {
-    let fixture = Fixture::empty();
-    let (ca_der, server) = minted();
-    let (upstream, _) = through_proxy(&fixture.url, 0);
-    let port = tls_proxy(upstream, server);
-    let (_, url) = through_proxy(&fixture.url, port);
-    let url = url.replace("sslmode=verify-full", "sslmode=prefer");
-    let store = open_over(&url, |dispatcher| {
-        trusting_host(dispatcher.conn_waker(), &ca_der, None, true)
-    })
-    .expect("prefer upgrades on the server's S");
-    read(&store, vec![address(80, b"not-present")], None).expect("primitive read over TLS");
-}
-
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -558,48 +542,24 @@ fn a_server_that_declines_tls_fails_the_open() {
     assert!(!e.is_empty());
 }
 
+/// RED before the trust store: `prefer` asked for TLS, took the server's `N` and went on in
+/// plaintext (an on-path attacker's downgrade), and `allow` sent no SSLRequest at all. Both are now
+/// refused before any byte is dialled (BUSBAR-3142), even to loopback.
 #[test]
-fn prefer_continues_in_plaintext_when_the_server_answers_n() {
-    let port = fake_server(|mut s| {
-        let mut req = [0_u8; 8];
-        if s.read_exact(&mut req).is_ok() && req == [0, 0, 0, 8, 4, 210, 22, 47] {
-            let _ = s.write_all(b"N");
-            if read_startup(&mut s).is_ok() {
-                let _ = s.write_all(&fatal("3D000", "no such database"));
-            }
-        }
+fn prefer_and_allow_are_refused_before_anything_is_dialled() {
+    let dialled = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = dialled.clone();
+    let port = fake_server(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
     });
-    let e = open_loaded(&settings_of(&format!(
-        "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=prefer"
-    )))
-    .expect_err("the fake server refuses the startup");
-    assert!(!e.is_empty());
-}
-
-#[test]
-fn allow_sends_no_sslrequest() {
-    let first = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let seen = first.clone();
-    let port = fake_server(move |mut s| {
-        let mut head = [0_u8; 8];
-        if s.read_exact(&mut head).is_ok() {
-            seen.store(
-                u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
-                Ordering::SeqCst,
-            );
-            let _ = s.write_all(&fatal("3D000", "no such database"));
-        }
-    });
-    let e = open_loaded(&settings_of(&format!(
-        "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=allow"
-    )))
-    .expect_err("the fake server refuses the startup");
-    assert!(!e.is_empty());
-    assert_eq!(
-        first.load(Ordering::SeqCst),
-        196_608,
-        "a v3.0 startup, not an SSLRequest"
-    );
+    for mode in ["prefer", "allow"] {
+        let e = open_loaded(&settings_of(&format!(
+            "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode={mode}"
+        )))
+        .expect_err("refused");
+        assert!(!e.contains("zq9pw"), "{e}");
+    }
+    assert_eq!(dialled.load(Ordering::SeqCst), 0, "nothing was dialled");
 }
 
 #[test]

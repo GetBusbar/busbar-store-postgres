@@ -26,19 +26,39 @@ use busbar_contract::abi::sdk::store::wire::Wire;
 mod receive;
 use receive::ReceiveBuffer;
 
-/// Whether the connection is secured (libpq's `sslmode`). `disable` and `allow` connect in
-/// plaintext (no SSLRequest); `prefer` asks the server for TLS and secures the connection when it
-/// accepts, without verifying its certificate, else goes on in plaintext; `require`, `verify-ca`
-/// and `verify-full` ask for TLS and secure the connection through the host (its trust anchors),
-/// refusing a server that declines.
+/// Whether the connection is secured (libpq's `sslmode`). `disable` connects in plaintext (no
+/// SSLRequest), which busbar's host admits only to loopback or to a host an exact
+/// `advanced.tls.destinations` entry with `plaintext: true` names; `require`, `verify-ca` and
+/// `verify-full` ask for TLS and secure the connection through the host (busbar's trust store,
+/// `advanced.tls`), refusing a server that declines. `prefer` and `allow` (opportunistic: an
+/// on-path attacker can strip them to plaintext) are refused, and so is a missing sslmode for a
+/// host that is not loopback (BUSBAR-3142; owner sign-off 2026-11-13: encryption required).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
     /// Plaintext.
     Plain,
-    /// TLS (unverified) when the server accepts it, else plaintext.
-    Prefer,
     /// TLS, or no connection.
     Require,
+}
+
+/// The refusal of an opportunistic or missing `sslmode` (BUSBAR-3142).
+fn opportunistic_refused(what: &str) -> Error {
+    config_err(format!(
+        "BUSBAR-3142: {what}: busbar requires encryption to a database that is not loopback, and \
+         has no opportunistic TLS (an on-path attacker can answer the SSLRequest with N and strip \
+         the session to plaintext). Set sslmode=require (or verify-ca/verify-full; all are \
+         verified against busbar's trust store, advanced.tls); busbar --migrate-config rewrites \
+         it. sslmode=disable is accepted for a loopback database or one an exact \
+         advanced.tls.destinations entry with plaintext: true names"
+    ))
+}
+
+/// Whether `host` is loopback by its spelling (`localhost`, or a loopback literal).
+fn is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Which kind of session a connect accepts (libpq's `target_session_attrs`): the others libpq has
@@ -125,6 +145,266 @@ impl Config {
         self.connect_timeout_ms
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS)
     }
+
+    /// Parse a libpq connection string: `postgres[ql]://user:pass@host:port/db?key=value&...` or
+    /// `host=... port=... user=... password=... dbname=... sslmode=...`.
+    #[cfg(test)]
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        Self::captured(CredUrl::parse_postgres(s).map_err(config_err)?)
+    }
+
+    /// Parse only public connection text, after the SDK has captured every password spelling.
+    pub(crate) fn captured(captured: CredUrl) -> Result<Self, Error> {
+        let public = captured.parsed().map_err(config_err)?.to_owned();
+        let s = public.as_str();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        if let Some(rest) = s
+            .strip_prefix("postgresql://")
+            .or_else(|| s.strip_prefix("postgres://"))
+        {
+            let (main, query) = match rest.split_once('?') {
+                Some((m, q)) => (m, Some(q)),
+                None => (rest, None),
+            };
+            let (authority, path) = match main.split_once('/') {
+                Some((a, p)) => (a, Some(p)),
+                None => (main, None),
+            };
+            let (userinfo, hostport) = match authority.rsplit_once('@') {
+                Some((u, h)) => (Some(u), h),
+                None => (None, authority),
+            };
+            if let Some(u) = userinfo {
+                pairs.push(("user".into(), decode(u)?));
+            }
+            if !hostport.is_empty() {
+                let (mut hosts, mut ports) = (Vec::new(), Vec::new());
+                for one in hostport.split(',') {
+                    let (host, port) = if let Some(v6) = one.strip_prefix('[') {
+                        match v6.split_once(']') {
+                            Some((h, rest)) => {
+                                let port = if rest.is_empty() {
+                                    None
+                                } else {
+                                    Some(rest.strip_prefix(':').ok_or_else(|| {
+                                        config_err("unexpected text after bracketed IPv6 host")
+                                    })?)
+                                };
+                                (h.to_string(), port)
+                            }
+                            None => return Err(config_err("unterminated IPv6 host")),
+                        }
+                    } else {
+                        match one.rsplit_once(':') {
+                            Some((h, p)) => (h.to_string(), Some(p)),
+                            None => (one.to_string(), None),
+                        }
+                    };
+                    hosts.push(decode(&host)?);
+                    ports.push(port.unwrap_or("").to_string());
+                }
+                if hosts.iter().any(|h| !h.is_empty()) {
+                    pairs.push(("host".into(), hosts.join(",")));
+                }
+                if ports.iter().any(|p| !p.is_empty()) {
+                    pairs.push(("port".into(), ports.join(",")));
+                }
+            }
+            if let Some(db) = path.filter(|p| !p.is_empty()) {
+                pairs.push(("dbname".into(), decode(db)?));
+            }
+            if let Some(q) = query {
+                for kv in q.split('&').filter(|kv| !kv.is_empty()) {
+                    let (k, v) = kv.split_once('=').ok_or_else(|| {
+                        config_err("invalid query parameter (expected key=value)")
+                    })?;
+                    pairs.push((decode(k)?, decode(v)?));
+                }
+            }
+        } else {
+            pairs = keywords(s)?;
+        }
+        let has_password = captured.password().is_some();
+        let mut c = Config {
+            endpoints: Vec::new(),
+            user: String::new(),
+            credentials: captured,
+            dbname: None,
+            application_name: None,
+            options: None,
+            ssl: SslMode::Plain,
+            connect_timeout_ms: None,
+            target_session_attrs: SessionAttrs::Any,
+        };
+        let (mut hosts, mut hostaddrs, mut ports) = (None, None, String::new());
+        let mut sslmode_written = false;
+        for (k, v) in pairs {
+            if matches!(
+                k.as_str(),
+                "user" | "dbname" | "application_name" | "options"
+            ) && v.as_bytes().contains(&0)
+            {
+                return Err(config_err(format!("NUL byte in startup option `{k}`")));
+            }
+            match k.as_str() {
+                "host" => hosts = Some(v),
+                "hostaddr" => hostaddrs = Some(v),
+                "port" => ports = v,
+                "user" => c.user = v,
+
+                "password" => return Err(config_err("password was not captured")),
+                "require_auth" => {
+                    RequireAuth::parse(&v).map_err(config_err)?;
+                }
+                "dbname" => c.dbname = Some(v),
+                "application_name" => c.application_name = Some(v),
+                "options" => c.options = Some(v),
+                "sslmode" => {
+                    sslmode_written = true;
+                    c.ssl = match v.as_str() {
+                        "disable" => SslMode::Plain,
+                        "prefer" | "allow" => {
+                            return Err(opportunistic_refused(&format!("sslmode={v} is refused")));
+                        }
+                        "require" | "verify-ca" | "verify-full" => SslMode::Require,
+                        _ => {
+                            return Err(config_err("invalid value for option `sslmode`"));
+                        }
+                    }
+                }
+
+                "connect_timeout" => {
+                    let secs: i64 = v.parse().map_err(|_| {
+                        config_err(
+                            "invalid value for option `connect_timeout` (a whole number of \
+                             seconds; 0 or less means no bound)",
+                        )
+                    })?;
+
+                    c.connect_timeout_ms = Some(if secs > 0 {
+                        u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)
+                    } else {
+                        0
+                    });
+                }
+                "target_session_attrs" => {
+                    c.target_session_attrs = match v.as_str() {
+                        "any" => SessionAttrs::Any,
+                        "read-write" => SessionAttrs::ReadWrite,
+                        "read-only" => SessionAttrs::ReadOnly,
+                        _ => {
+                            return Err(config_err(
+                                "invalid value for option `target_session_attrs` \
+                                 (any, read-write or read-only)",
+                            ));
+                        }
+                    }
+                }
+
+                "channel_binding" => match v.as_str() {
+                    "disable" | "prefer" => {}
+                    "require" => {
+                        return Err(config_err(
+                            "channel_binding=require is not supported: this client has no \
+                             SCRAM-SHA-256-PLUS, so it could not authenticate the way that asks \
+                             (use prefer or disable)",
+                        ));
+                    }
+                    _ => return Err(config_err("invalid value for option `channel_binding`")),
+                },
+
+                "sslrootcert" => {
+                    return Err(config_err(
+                        "sslrootcert is not supported: the connection is verified against \
+                         busbar's trust anchors, not a per-store root certificate",
+                    ));
+                }
+
+                "keepalives" => {
+                    let on: u64 = v
+                        .parse()
+                        .map_err(|_| config_err("invalid value for option `keepalives`"))?;
+                    if on == 0 {
+                        return Err(config_err(
+                            "keepalives=0 is not supported: the host's connector keeps TCP \
+                             keepalive on for every connection it dials and cannot turn it off \
+                             for this store (remove the option, or set keepalives=1)",
+                        ));
+                    }
+                }
+
+                "keepalives_idle" | "keepalives_interval" | "tcp_user_timeout" => {
+                    let n: i64 = v
+                        .parse()
+                        .map_err(|_| config_err(format!("invalid value for option `{k}`")))?;
+
+                    let applied = n <= 0 || (k == "keepalives_idle" && n == KEEPALIVE_IDLE_SECS);
+                    if !applied {
+                        return Err(config_err(format!(
+                            "nondefault `{k}` is not supported: {FIXED_SOCKET_POLICY}"
+                        )));
+                    }
+                }
+                "keepalives_count" | "keepalives_retries" => {
+                    let n: u32 = v
+                        .parse()
+                        .map_err(|_| config_err(format!("invalid value for option `{k}`")))?;
+                    if n != 0 {
+                        return Err(config_err(format!(
+                            "nondefault `{k}` is not supported: {FIXED_SOCKET_POLICY}"
+                        )));
+                    }
+                }
+
+                "load_balance_hosts" => match v.as_str() {
+                    "disable" => {}
+                    "random" => {
+                        return Err(config_err(
+                            "load_balance_hosts=random is not supported: the endpoints are tried \
+                             in the order given, the one that last connected first; this store \
+                             does not shuffle them",
+                        ));
+                    }
+                    _ => return Err(config_err("invalid value for option `load_balance_hosts`")),
+                },
+
+                "sslnegotiation" => match v.as_str() {
+                    "postgres" => {}
+                    "direct" => {
+                        return Err(config_err(
+                            "sslnegotiation=direct is not supported: this store asks for TLS with \
+                             an SSLRequest (sslnegotiation=postgres); sslmode still decides \
+                             whether the connection is secured",
+                        ));
+                    }
+                    _ => return Err(config_err("invalid value for option `sslnegotiation`")),
+                },
+                _ if has_password => {
+                    return Err(config_err(
+                        "unknown option (its name is withheld: the connection string carries a \
+                         password)",
+                    ));
+                }
+                _ => return Err(config_err(format!("unknown option `{k}`"))),
+            }
+        }
+        c.endpoints = endpoints(hosts.as_deref(), hostaddrs.as_deref(), &ports)?;
+        if c.endpoints.iter().any(|e| e.dial.starts_with('/')) {
+            return Err(config_err(
+                "a Unix-socket host is not supported: the store reaches its server over TCP",
+            ));
+        }
+        if c.user.is_empty() {
+            return Err(config_err("user missing"));
+        }
+        if !sslmode_written && c.endpoints.iter().any(|e| !is_loopback(&e.dial)) {
+            return Err(opportunistic_refused(
+                "the connection string names no sslmode for a host that is not loopback",
+            ));
+        }
+        Ok(c)
+    }
+
     /// Scrub a peer's echoed password without exposing the sealed credential to the store.
     pub(crate) fn redact(&self, text: String) -> String {
         let text = zeroize::Zeroizing::new(text);
@@ -761,32 +1041,27 @@ impl Client {
             frontend::ssl_request(&mut out);
             self.send(&out).await?;
             let answer = self.read_byte().await?;
-            if answer != b'S' && cfg.ssl == SslMode::Require {
-                return Err(tls_err("server does not support TLS"));
+            if answer != b'S' {
+                return Err(Error::new(Kind_::Tls(
+                    "server does not support TLS".to_string(),
+                )));
             }
-            if answer == b'S' {
-                self.upgrade(cfg, endpoint).await?;
-            } else if answer != b'N' {
-                return Err(tls_err("unexpected answer to the SSLRequest"));
-            }
+            self.upgrade(endpoint).await?;
         }
         self.startup(cfg).await?;
         self.check_session_attrs(cfg).await
     }
 
-    /// Secure the stream after the server's `S`: verified against the host's trust anchors for
-    /// `require` and up, unverified for `prefer` (libpq).
-    async fn upgrade(&mut self, cfg: &Config, endpoint: &Endpoint) -> Result<(), Error> {
+    /// Secure the stream after the server's `S`: always verified against the host's trust store.
+    async fn upgrade(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
         if !self.buf.is_empty() {
             return Err(tls_err("server sent unencrypted data after accepting TLS"));
         }
         let name = Some(endpoint.name.as_str());
-        let secured = if cfg.ssl == SslMode::Prefer {
-            self.wire.upgrade_secure_unverified(name).await
-        } else {
-            self.wire.upgrade_secure(name).await
-        };
-        secured.map_err(tls_err)
+        self.wire
+            .upgrade_secure(name)
+            .await
+            .map_err(|e| Error::new(Kind_::Tls(e.to_string())))
     }
 
     async fn check_session_attrs(&mut self, cfg: &Config) -> Result<(), Error> {
