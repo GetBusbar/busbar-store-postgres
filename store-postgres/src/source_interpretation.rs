@@ -79,17 +79,9 @@ pub(crate) fn interpret<O: OwnerSeal>(
     }
     let profile = profile(physical)?;
     let role = AccountingRole::Fragment;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the one-time 1.5.5 upgrade lists each historical table's column names per row"
-    )]
     let columns = table.columns.iter().map(String::as_str).collect::<Vec<_>>();
     let row = Row::decode(bytes).map_err(|_| Error::Corrupt)?;
     let decoded = decode::decode(profile, &table.name, &columns, row).map_err(corrupt)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the one-time 1.5.5 upgrade copies each historical row into its owned fact"
-    )]
     let fact = match decoded {
         HistoricalRow::Key { key, updated_at } => HistoricalFact::Key {
             value: key,
@@ -169,10 +161,6 @@ pub(crate) fn interpret<O: OwnerSeal>(
     group.update(b"postgres.interpreted-row/1\0");
     group.update(&original.table.to_le_bytes());
     group.update(original.native_key.expose_own(owner));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the one-time 1.5.5 upgrade keeps each interpreted row's group digest"
-    )]
     let group = Secret::held(group.finish().to_vec());
     Ok(SourceChunk {
         reader: descriptor(physical)?,
@@ -209,10 +197,6 @@ fn archival<O: OwnerSeal>(
     let text = |name| -> Result<&str, Error> {
         std::str::from_utf8(bytes(name)?).map_err(|_| Error::Corrupt)
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the one-time 1.5.5 upgrade copies each archived optional text into its owned fact"
-    )]
     let optional = |name| -> Result<Option<String>, Error> {
         if cell(name)? == Cell::Null {
             Ok(None)
@@ -226,10 +210,6 @@ fn archival<O: OwnerSeal>(
             _ => Err(Error::Corrupt),
         }
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: the one-time 1.5.5 upgrade copies each archived row into its owned fact"
-    )]
     let fact = match table {
         "store_records" => HistoricalFact::Record {
             schema: text("schema_id")?.to_owned(),
