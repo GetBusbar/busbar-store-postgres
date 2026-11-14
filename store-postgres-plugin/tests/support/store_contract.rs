@@ -33,7 +33,7 @@ fn all_store_slots_match_through_linked_and_fresh_dropped_postgres() {
             )],
         );
         assert!(matches!(
-            common::run(store.commit(attempt.clone())).unwrap(),
+            common::run(store.commit_test(attempt.clone())).unwrap(),
             Decision::Applied(_)
         ));
         drop(store);
@@ -48,7 +48,7 @@ fn all_store_slots_match_through_linked_and_fresh_dropped_postgres() {
         .unwrap();
         assert_eq!(reopened.info(), original);
         assert!(matches!(
-            common::run(reopened.commit(attempt)).unwrap(),
+            common::run(reopened.commit_test(attempt)).unwrap(),
             Decision::Applied(_)
         ));
         assert_eq!(

@@ -2,7 +2,7 @@
 //! Automatic lifecycle witnesses across the actual fifth ABI slot and native sockets.
 use super::*;
 use crate::tests::{postgres_clock, postgres_io};
-use crate::v4::native_tests::run;
+use crate::v4::native_tests::{run, CommitTest};
 use busbar_contract::persistence::lifecycle::PreparedStore;
 use busbar_contract::redacted::Kernel;
 use busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4;
@@ -172,27 +172,33 @@ fn put(address: Address, bytes: &[u8]) -> Mutation {
         value: Secret::new(bytes.to_vec()),
     }
 }
+/// Commit the core checkpoint and its completion marker for `phase`. `marker` replaces
+/// the encoded marker with opaque bytes (the store must not judge them).
 fn checkpoint(
     target: &dyn MigrationTarget,
     up: &Upgrade<Kernel>,
     phase: CompletionPhase,
-) -> ActivationReceipt<Kernel> {
+    marker: Option<&[u8]>,
+) {
     let value = if phase == CompletionPhase::Activation {
         b"checkpoint-activation".as_slice()
     } else {
         b"checkpoint-complete".as_slice()
     };
     let checkpoint_address = address(b"checkpoint");
-    let marker = CompletionMarker {
-        version: VERSION,
-        phase,
-        upgrade: up.reference.id,
-        source: up.source.dataset,
-        target: up.target.dataset,
-        checkpoint_address: checkpoint_address.clone(),
-        checkpoint_value_digest: sha256(value),
-    };
-    let encoded = codec::encode_completion_marker(&marker, BOUNDS).unwrap();
+    let encoded = codec::encode_completion_marker(
+        &CompletionMarker {
+            version: VERSION,
+            phase,
+            upgrade: up.reference.id,
+            source: up.source.dataset,
+            target: up.target.dataset,
+            checkpoint_address: checkpoint_address.clone(),
+            checkpoint_value_digest: sha256(value),
+        },
+        BOUNDS,
+    )
+    .unwrap();
     let marker_address = completion_marker_address(up.reference.id);
     let mut predicates = Vec::new();
     let mut mutations = Vec::new();
@@ -212,24 +218,26 @@ fn checkpoint(
             Some(b"checkpoint-activation"),
         ));
     }
-    mutations.push(put(checkpoint_address.clone(), value));
-    mutations.push(Mutation::Put {
-        address: marker_address,
-        value: encoded,
-    });
-    let attempt = AttemptId {
-        dataset: up.target.dataset,
-        writer_epoch: 1,
-        writer: [2; 16],
-        execution_epoch: 1,
-        operation: if phase == CompletionPhase::Activation {
-            [1; 16]
-        } else {
-            [2; 16]
+    mutations.push(put(checkpoint_address, value));
+    mutations.push(match marker {
+        Some(bytes) => put(marker_address, bytes),
+        None => Mutation::Put {
+            address: marker_address,
+            value: encoded,
         },
-    };
+    });
     let candidate = PreparedCandidate::new(Candidate {
-        id: attempt,
+        id: AttemptId {
+            dataset: up.target.dataset,
+            writer_epoch: 1,
+            writer: [2; 16],
+            execution_epoch: 1,
+            operation: if phase == CompletionPhase::Activation {
+                [1; 16]
+            } else {
+                [2; 16]
+            },
+        },
         codec: CANDIDATE_VERSION,
         predicates,
         mutations,
@@ -237,19 +245,52 @@ fn checkpoint(
         result: Secret::new(vec![42]),
     })
     .unwrap();
-    let fingerprint = candidate.fingerprint();
-    let decision = run(target.commit(candidate)).unwrap();
-    let Decision::Applied(original_result) = decision else {
+    let decision = run(target.commit_test(candidate)).unwrap();
+    let Decision::Applied(_) = decision else {
         panic!("checkpoint not applied: {decision:?}")
     };
-    ActivationReceipt {
-        attempt,
-        candidate_fingerprint: fingerprint,
-        original_result,
-        checkpoint_address,
-        checkpoint_value_digest: sha256(value),
+}
+/// The exact stored bytes at `address`, read natively.
+fn stored(raw: &mut postgres::Client, address: &Address) -> Vec<u8> {
+    raw.query_one(
+        "SELECT value FROM busbar_persistence_v4.records WHERE namespace=$1 AND key=$2",
+        &[&&address.namespace[..], &address.key],
+    )
+    .unwrap()
+    .get(0)
+}
+/// What the host decides after verifying the proof (decision 185): here a fixed
+/// `phase_digest` and the digests of the bytes actually stored.
+fn decision(
+    raw: &mut postgres::Client,
+    up: &Upgrade<Kernel>,
+    phase: CompletionPhase,
+    phase_digest: u8,
+) -> FinishDecision {
+    let checkpoint_address = address(b"checkpoint");
+    FinishDecision {
         phase,
+        phase_digest: [phase_digest; 32],
+        checkpoint_value_digest: sha256(&stored(raw, &checkpoint_address)),
+        marker_value_digest: sha256(&stored(raw, &completion_marker_address(up.reference.id))),
+        checkpoint_address,
     }
+}
+/// The native control record bytes, to prove a refused or replayed Finish wrote nothing.
+fn control_body(raw: &mut postgres::Client) -> Vec<u8> {
+    raw.query_one("SELECT body FROM busbar_upgrade_v1.control", &[])
+        .unwrap()
+        .get(0)
+}
+fn finish(
+    p: &LoadedPrepared,
+    up: &Upgrade<Kernel>,
+    decision: &FinishDecision,
+) -> Result<Arc<Response<Kernel>>, Error> {
+    run(p.bootstrap(Arc::new(Request::Finish {
+        upgrade: up.reference.clone(),
+        decision: decision.clone(),
+    })))
 }
 #[test]
 #[ignore = "requires explicit disposable PostgreSQL"]
@@ -367,30 +408,67 @@ fn released_source_guards_pages_and_completion_restart() {
     })
     .unwrap();
     assert!(matches!(
-        run(target.commit(initial)),
+        run(target.commit_test(initial)),
         Ok(Decision::Applied(_))
     ));
-    let activation = checkpoint(target.as_ref(), up, CompletionPhase::Activation);
-    let ready = run(p.bootstrap(Arc::new(Request::Finish {
-        upgrade: up.reference.clone(),
-        activation_receipt: activation.clone(),
-    })))
-    .unwrap();
+    checkpoint(target.as_ref(), up, CompletionPhase::Activation, None);
+    let activation = decision(&mut fixture.raw, up, CompletionPhase::Activation, 0xA1);
+    let before = control_body(&mut fixture.raw);
+    // Supplied digests that do not match the stored bytes are refused, writing nothing;
+    // so is a Complete before the Activation slot is filled.
+    for refused in [
+        FinishDecision {
+            checkpoint_value_digest: [0; 32],
+            ..activation.clone()
+        },
+        FinishDecision {
+            marker_value_digest: [0; 32],
+            ..activation.clone()
+        },
+        FinishDecision {
+            phase: CompletionPhase::Complete,
+            phase_digest: [0xC1; 32],
+            ..activation.clone()
+        },
+    ] {
+        assert!(finish(&p, up, &refused).is_err());
+        assert_eq!(control_body(&mut fixture.raw), before);
+    }
+    let ready = finish(&p, up, &activation).unwrap();
     let Response::RecoveryReady(ready) = ready.as_ref() else {
         panic!()
     };
+    // The host's phase digest is published byte for byte in the Activation slot.
+    assert_eq!(ready.activation_receipt_digest, activation.phase_digest);
+    let published = control_body(&mut fixture.raw);
+    assert_ne!(published, before);
+    // An equal-digest replay succeeds and writes nothing; another digest is refused.
+    let again = finish(&p, up, &activation).unwrap();
+    assert!(matches!(again.as_ref(), Response::RecoveryReady(r) if r == ready));
+    assert_eq!(control_body(&mut fixture.raw), published);
+    assert!(finish(
+        &p,
+        up,
+        &FinishDecision {
+            phase_digest: [0xA2; 32],
+            ..activation.clone()
+        }
+    )
+    .is_err());
+    assert_eq!(control_body(&mut fixture.raw), published);
     let opened = run(p.open(OpenBinding::Recovery(ready.clone()))).unwrap();
     assert!(p.serving().is_err());
     assert_eq!(opened.info(), target.info());
-    let mut forged = activation.clone();
-    forged.phase = CompletionPhase::Complete;
-    assert!(run(p.bootstrap(Arc::new(Request::Finish {
-        upgrade: up.reference.clone(),
-        activation_receipt: forged,
-    })))
-    .is_err());
-    // Failed native proof must release its transaction before the real commit.
-    let complete = checkpoint(target.as_ref(), up, CompletionPhase::Complete);
+    let ready = ready.clone();
+    // A Complete marker whose bytes do not decode, but whose digest the host supplies,
+    // still publishes: the store never judges the marker.
+    checkpoint(
+        target.as_ref(),
+        up,
+        CompletionPhase::Complete,
+        Some(b"opaque bytes the store must not decode"),
+    );
+    let complete = decision(&mut fixture.raw, up, CompletionPhase::Complete, 0xC1);
     // Process loss after Complete Applied but before native FinishComplete.
     let snapshot = up.snapshot;
     let upgrade_id = up.reference.id;
@@ -420,22 +498,31 @@ fn released_source_guards_pages_and_completion_restart() {
     assert_eq!(replay.coverage_digest, second.coverage_digest);
     assert_eq!(replay.rows[0].native_key, second.rows[0].native_key);
     assert_eq!(replay.rows[0].value, second.rows[0].value);
-    let ready = run(resumed.bootstrap(Arc::new(Request::Finish {
-        upgrade: up.reference.clone(),
-        activation_receipt: activation,
-    })))
-    .unwrap();
-    let Response::RecoveryReady(ready) = ready.as_ref() else {
+    // Restart after the Complete checkpoint committed: the Activation replay succeeds
+    // without a precondition (its checkpoint bytes have since changed).
+    let replayed = finish(&resumed, up, &activation).unwrap();
+    let Response::RecoveryReady(replayed) = replayed.as_ref() else {
         panic!()
     };
-    let opened = run(resumed.open(OpenBinding::Recovery(ready.clone()))).unwrap();
+    assert_eq!(*replayed, ready);
+    let opened = run(resumed.open(OpenBinding::Recovery(replayed.clone()))).unwrap();
     assert!(resumed.serving().is_err());
-    let done = run(resumed.bootstrap(Arc::new(Request::Finish {
-        upgrade: up.reference.clone(),
-        activation_receipt: complete,
-    })))
-    .unwrap();
-    assert!(matches!(done.as_ref(), Response::ServingReady(_)));
+    let done = finish(&resumed, up, &complete).unwrap();
+    // Complete leaves the Activation slot, and so RecoveryReady, unchanged.
+    let Response::ServingReady(serving) = done.as_ref() else {
+        panic!("{done:?}")
+    };
+    assert_eq!(serving.recovery, ready);
+    assert_eq!(
+        serving.completed_checkpoint_digest,
+        complete.checkpoint_value_digest
+    );
+    let published = control_body(&mut fixture.raw);
+    assert!(matches!(
+        finish(&resumed, up, &complete).unwrap().as_ref(),
+        Response::ServingReady(_)
+    ));
+    assert_eq!(control_body(&mut fixture.raw), published);
     let serving = resumed.serving().unwrap();
     assert!(Arc::ptr_eq(&opened, &serving));
 }

@@ -5,6 +5,8 @@ mod common;
 mod door_refusals;
 #[path = "support/host_boundaries.rs"]
 mod host_boundaries;
+#[path = "support/slot_rows.rs"]
+mod slot_rows;
 #[path = "support/store_contract.rs"]
 mod store_contract;
 use busbar_contract::persistence::*;
@@ -14,6 +16,7 @@ use busbar_plugin_loader::dispatch::{
     LinkedRow, NoSink, Plugin,
 };
 use busbar_plugin_loader::store_v4::LoadedPersistence;
+use common::CommitTest;
 use std::sync::Arc;
 type Loaded = (Plugin<Store>, Arc<Dispatcher>);
 fn linked() -> Loaded {

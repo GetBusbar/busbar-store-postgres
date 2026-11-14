@@ -266,6 +266,7 @@ fn refuses_non_plugin() {
 }
 
 use busbar_contract::persistence::*;
+use common::CommitTest;
 use std::sync::Arc;
 fn body(value: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap()
@@ -310,7 +311,7 @@ fn mcp_call_log_survives_an_unload_and_reload_over_the_real_plugin_abi() {
             vec![common::put(at, &bytes)],
         );
         assert!(matches!(
-            common::run(store.commit(candidate.clone())).unwrap(),
+            common::run(store.commit_test(candidate.clone())).unwrap(),
             Decision::Applied(_)
         ));
         last = Some(candidate);
@@ -351,7 +352,7 @@ fn mcp_call_log_survives_an_unload_and_reload_over_the_real_plugin_abi() {
     assert_eq!(calls[1]["content"]["pin_generation"], 3);
     assert_eq!(page(&store, 31).rows.len(), 1);
     assert!(matches!(
-        common::run(store.commit(last.unwrap())).unwrap(),
+        common::run(store.commit_test(last.unwrap())).unwrap(),
         Decision::Applied(_)
     ));
     assert!(matches!(

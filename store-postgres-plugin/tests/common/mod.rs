@@ -204,6 +204,33 @@ pub fn run<F: std::future::Future>(future: F) -> F::Output {
         }
     }
 }
+/// Test-only commit keys (STORE-TRANSACTIONS §2.5): a candidate that proves itself single-shot
+/// travels self-fenced; any other keys its own slot, derived from its operation id, at sequence 1,
+/// so an identical resend replays and another body at that operation is OPID_CONFLICT.
+pub fn key(candidate: &PreparedCandidate) -> CommitKey {
+    match SelfFenced::check(candidate) {
+        Ok(proof) => CommitKey::self_fenced(&proof),
+        Err(_) => {
+            let op = candidate.candidate().id.operation;
+            CommitKey::slotted(
+                u32::from(u16::from_le_bytes([op[0], op[1]])),
+                1,
+                &busbar_contract::caps::SlotSeal::acquire_for_tests(),
+            )
+            .expect("a test slot below MAX_SLOTS")
+        }
+    }
+}
+/// `commit` with the candidate's own test [`key`].
+pub trait CommitTest {
+    fn commit_test(&self, candidate: PreparedCandidate) -> Call<'_, Decision>;
+}
+impl<T: PersistenceBackend + ?Sized> CommitTest for T {
+    fn commit_test(&self, candidate: PreparedCandidate) -> Call<'_, Decision> {
+        let key = key(&candidate);
+        self.commit(candidate, key)
+    }
+}
 pub const WRITER: [u8; 16] = [2; 16];
 pub fn address(namespace: u8, key: &[u8]) -> Address {
     Address {
@@ -306,7 +333,7 @@ pub fn initialize(store: &LoadedPersistence) {
         store.info().dataset
     ));
     assert!(matches!(
-        run(store.commit(candidate)).unwrap(),
+        run(store.commit_test(candidate)).unwrap(),
         Decision::Applied(_)
     ));
 }
@@ -316,7 +343,7 @@ pub fn commit(
     predicates: Vec<Predicate>,
     mutations: Vec<Mutation>,
 ) -> Decision {
-    run(store.commit(prepare(store, operation, predicates, mutations))).unwrap()
+    run(store.commit_test(prepare(store, operation, predicates, mutations))).unwrap()
 }
 pub fn present(store: &LoadedPersistence, at: Address) -> bool {
     match run(store.read(Arc::new(Read {
