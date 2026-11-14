@@ -1376,6 +1376,42 @@ impl Client {
         Ok(())
     }
 
+    /// [`Client::simple`], keeping the text boolean in the first column of the last data row.
+    async fn simple_bool(&mut self, sql: &str) -> Result<bool, Error> {
+        let mut out = BytesMut::new();
+        frontend::query(sql, &mut out).map_err(parse_err)?;
+        self.send(&out).await?;
+        let mut failed = None;
+        let mut answer = None;
+        loop {
+            match self.read().await {
+                Ok(Message::ReadyForQuery(_)) => break,
+                Ok(Message::ErrorResponse(e)) if failed.is_none() => {
+                    failed = Some(self.response(&e));
+                }
+                Ok(Message::DataRow(body)) if failed.is_none() => {
+                    let first = body.ranges().next().map_err(parse_err)?.flatten();
+                    answer = match first.and_then(|r| body.buffer().get(r)) {
+                        Some(b"t") => Some(true),
+                        Some(b"f") => Some(false),
+                        _ => None,
+                    };
+                    if answer.is_none() {
+                        failed = Some(Error::new(Kind_::Parse(
+                            "begin check: the last row is not a boolean".into(),
+                        )));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return Err(failed.unwrap_or(e)),
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        answer.ok_or_else(|| Error::new(Kind_::RowCount))
+    }
+
     async fn simple(&mut self, sql: &str) -> Result<(), Error> {
         let mut out = BytesMut::new();
         frontend::query(sql, &mut out).map_err(parse_err)?;
@@ -1614,6 +1650,19 @@ impl Client {
             1 => Ok(Some(rows.remove(0))),
             _ => Err(Error::new(Kind_::RowCount)),
         }
+    }
+
+    /// Begin a transaction with one simple query (`BEGIN ...; ...; SELECT <bool>`): one round
+    /// trip. Returns the guard with the boolean in the first column of the last row. The guard
+    /// exists before the query is sent, so a failed or refused begin is rolled back.
+    pub async fn begin_checked(&mut self, sql: &str) -> Result<(Transaction<'_>, bool), Error> {
+        self.settle().await?;
+        let mut tx = Transaction {
+            client: self,
+            done: false,
+        };
+        let answer = tx.client.simple_bool(sql).await?;
+        Ok((tx, answer))
     }
 
     /// Begin a READ COMMITTED transaction.
