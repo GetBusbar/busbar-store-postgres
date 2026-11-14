@@ -38,7 +38,9 @@ repository = "https://github.com/GetBusbar/busbar-store-postgres"
 [workspace.lints.clippy]
 needless_update = "allow"
 # Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
-# carry the request-path marker; everywhere else these three stay off.
+# carry the request-path marker; everywhere else these three stay off. The crate-wide rows
+# (clippy-crate-wide/clippy.toml) are run by a second clippy pass that raises these three on the
+# command line, which outranks this table.
 disallowed_macros = "allow"
 disallowed_methods = "allow"
 disallowed_types = "allow"
