@@ -108,7 +108,7 @@ impl Fixture {
     }
     pub(super) fn fresh() -> Self {
         let f = Self::empty();
-        assert_applied(run(f.store.commit(initial(&f.store))));
+        assert_applied(run(f.store.commit_for_test(initial(&f.store))));
         f
     }
     fn client(&self) -> postgres::Client {
@@ -485,7 +485,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         ],
         None,
     );
-    assert_applied(run(f.store.commit(seed.clone())));
+    assert_applied(run(f.store.commit_for_test(seed.clone())));
     let original: Vec<u8> = f
         .raw
         .query_one(
@@ -497,7 +497,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
     let before = page(&f.store, 10, None, None, 1).unwrap();
     assert_eq!(before.rows[0].0, a);
     assert!(before.next.is_some());
-    assert_applied(run(f.store.commit(seed)));
+    assert_applied(run(f.store.commit_for_test(seed)));
     let unchanged = page(&f.store, 10, None, None, 100).unwrap();
     assert_eq!(unchanged.generation, before.generation);
     assert_eq!(unchanged.rows.len(), 4);
@@ -520,10 +520,10 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         None,
     );
     assert!(matches!(
-        run(f.store.commit(conflict)),
+        run(f.store.commit_for_test(conflict)),
         Ok(Decision::OpIdConflict)
     ));
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_for_test(candidate(
         &f.store,
         3,
         1,
@@ -560,7 +560,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
     }
     .encode()
     .unwrap();
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_for_test(candidate(
         &f.store,
         4,
         1,
@@ -568,7 +568,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
         vec![put(writer_address(), &new)],
         None,
     ))));
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_for_test(candidate(
         &f.store,
         5,
         u64::MAX,
@@ -606,7 +606,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
     );
     // The public commit boundary preserves uncertainty after a native fault.
     // Independent SQL below proves this particular execution rolled back.
-    let collision_result = run(f.store.commit(failed));
+    let collision_result = run(f.store.commit_for_test(failed));
     assert!(
         matches!(collision_result, Err(Failure::Unknown)),
         "{collision_result:?}"
@@ -641,7 +641,7 @@ fn native_identity_atomic_receipt_range_scan_and_unsigned_epochs() {
 fn native_blocked_read_and_commit_cross_expiry() {
     let mut f = Fixture::fresh();
     let a = address(12, b"guarded");
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_for_test(candidate(
         &f.store,
         2,
         1,
@@ -723,7 +723,8 @@ fn native_blocked_read_and_commit_cross_expiry() {
     );
     let store = f.store.clone();
     let (send, recv) = mpsc::channel();
-    let writer = std::thread::spawn(move || send.send(run(store.commit(request))).unwrap());
+    let writer =
+        std::thread::spawn(move || send.send(run(store.commit_for_test(request))).unwrap());
     wait_blocked(&mut f.raw, pid);
     f.raw
         .execute(
@@ -753,7 +754,7 @@ fn native_blocked_read_and_commit_cross_expiry() {
         }),
     );
     let store = f.store.clone();
-    let writer = std::thread::spawn(move || run(store.commit(request)));
+    let writer = std::thread::spawn(move || run(store.commit_for_test(request)));
     wait_blocked(&mut f.raw, pid);
     f.raw
         .execute(
@@ -804,7 +805,7 @@ fn native_absence_predicates_are_atomic_between_connections() {
         let barrier = barrier.clone();
         workers.push(std::thread::spawn(move || {
             barrier.wait();
-            run(store.commit(request))
+            run(store.commit_for_test(request))
         }));
     }
     barrier.wait();
@@ -830,7 +831,7 @@ fn native_absence_predicates_are_atomic_between_connections() {
 fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     let mut f = Fixture::fresh();
     let a = address(14, b"inflight");
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_for_test(candidate(
         &f.store,
         2,
         1,
@@ -856,7 +857,7 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     }
     .encode()
     .unwrap();
-    assert_applied(run(f.store.commit(candidate(
+    assert_applied(run(f.store.commit_for_test(candidate(
         &f.store,
         3,
         1,
@@ -881,7 +882,7 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     );
     let replay = request.clone();
     let store = f.store.clone();
-    let first = std::thread::spawn(move || run(store.commit(request)));
+    let first = std::thread::spawn(move || run(store.commit_for_test(request)));
     wait_blocked(&mut f.raw, pid);
     let retirement = candidate(
         &f.store,
@@ -893,7 +894,8 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     );
     let store = f.store.clone();
     let (send, recv) = mpsc::channel();
-    let closing = std::thread::spawn(move || send.send(run(store.commit(retirement))).unwrap());
+    let closing =
+        std::thread::spawn(move || send.send(run(store.commit_for_test(retirement))).unwrap());
     wait(&mut f.raw, |c| {
         c.query_one("SELECT count(*)>=2 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'",&[]).unwrap().get(0)
     });
@@ -902,9 +904,9 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
     assert_applied(first.join().unwrap());
     assert_applied(recv.recv_timeout(Duration::from_secs(10)).unwrap());
     closing.join().unwrap();
-    assert_applied(run(f.store.commit(replay)));
+    assert_applied(run(f.store.commit_for_test(replay)));
     assert!(matches!(
-        run(f.store.commit(candidate(
+        run(f.store.commit_for_test(candidate(
             &f.store,
             6,
             1,
@@ -914,4 +916,25 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
         ))),
         Ok(Decision::ExpiredUnknown)
     ));
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }
