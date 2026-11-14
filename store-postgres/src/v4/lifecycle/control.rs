@@ -118,7 +118,7 @@ impl Record {
             return Err(Error::Corrupt);
         }
         let target = self.target()?;
-        if target.physical_version != 1
+        if target.physical_version != super::native::PHYSICAL_VERSION
             || target.durability != Durability::Local
             || self.target_format.format().physical != 1
         {
