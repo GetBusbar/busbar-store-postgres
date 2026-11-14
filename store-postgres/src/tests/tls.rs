@@ -8,7 +8,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::native_tests::{address, assert_applied, candidate, open_over, put, read, run, Fixture};
+use super::native_tests::{
+    address, assert_applied, candidate, open_over, put, read, run, CommitTest, Fixture,
+};
 use crate::tests::postgres_io;
 use busbar_contract::abi::mechanism::rendering::ReadNeed;
 use busbar_contract::conn::*;
@@ -328,7 +330,7 @@ fn verify_full_secures_primitive_commits_and_reads_through_the_host() {
         vec![put(at.clone(), b"over tls")],
         None,
     );
-    assert_applied(run(store.commit(original)));
+    assert_applied(run(store.commit_test(original)));
     let ReadResult::Values { values, .. } = read(&store, vec![at], None).unwrap() else {
         panic!("native read values")
     };
