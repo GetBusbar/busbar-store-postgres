@@ -23,28 +23,47 @@ pub const PG_SCRAM_REFUSED: Refused = Refused(
     "the server asked for SCRAM-SHA-256, which the operator's `require_auth` does not name",
 );
 
+/// A PostgreSQL SCRAM nonce: 24 printable ASCII bytes (comma excluded), held inline.
+#[derive(Clone, Copy)]
+pub struct ScramNonce([u8; 24]);
+
+impl std::ops::Deref for ScramNonce {
+    type Target = str;
+    fn deref(&self) -> &str {
+        // Every byte is printable ASCII (see `pg_scram_nonce`), so the text is always UTF-8.
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
 /// A fresh 24-character PostgreSQL SCRAM nonce (printable ASCII excluding comma).
-pub fn pg_scram_nonce() -> Result<String, Refused> {
-    let mut nonce = String::with_capacity(24);
-    while nonce.len() < 24 {
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(|_| Refused("no randomness for the SCRAM nonce"))?;
+pub fn pg_scram_nonce() -> Result<ScramNonce, Refused> {
+    let mut nonce = [0u8; 24];
+    let mut len = 0;
+    while len < 24 {
+        // 48 draws almost always yield the 24 accepted bytes in one call.
+        let mut random = [0u8; 48];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: one kernel draw per SCRAM handshake, when a new server connection authenticates"
+        )]
+        let drawn = getrandom::fill(&mut random);
+        drawn.map_err(|_| Refused("no randomness for the SCRAM nonce"))?;
         for b in random {
             if b >= 186 {
                 continue;
             }
             let c = 0x21 + b % 93;
-            nonce.push(if c == b',' { '~' } else { c as char });
-            if nonce.len() == 24 {
+            nonce[len] = if c == b',' { b'~' } else { c };
+            len += 1;
+            if len == 24 {
                 break;
             }
         }
     }
-    Ok(nonce)
+    Ok(ScramNonce(nonce))
 }
 
 /// What a SCRAM exchange left to check: the server's signature, held until the server-final
-#[allow(missing_debug_implementations)]
 pub struct ScramLink(SealedValue);
 
 impl ScramLink {
@@ -148,14 +167,13 @@ impl Password {
     ) -> Result<(Seal, ScramLink), Refused> {
         self.allows(PgAuth::ScramSha256, PG_SCRAM_REFUSED)?;
         const BAD: Refused = Refused("the SCRAM server-first message is malformed");
-        let attr = |msg: &'_ str, k: &str| -> Option<String> {
-            msg.split(',')
-                .find_map(|a| a.strip_prefix(k).map(str::to_owned))
-        };
+        fn attr<'m>(msg: &'m str, k: &str) -> Option<&'m str> {
+            msg.split(',').find_map(|a| a.strip_prefix(k))
+        }
         let cnonce = attr(client_first_bare, "r=")
             .ok_or(Refused("the SCRAM client-first message has no nonce"))?;
         let nonce = attr(server_first, "r=").ok_or(BAD)?;
-        if !nonce.starts_with(&cnonce) || nonce.len() <= cnonce.len() {
+        if !nonce.starts_with(cnonce) || nonce.len() <= cnonce.len() {
             return Err(Refused(
                 "the SCRAM server nonce does not extend the client nonce",
             ));
@@ -187,17 +205,27 @@ impl Password {
         let client_key = salted.hmac_sha256(&SealedValue::compose(&[Part::Public(b"Client Key")]));
         let stored_key = client_key.digest(Digest::Sha256);
         let server_key = salted.hmac_sha256(&SealedValue::compose(&[Part::Public(b"Server Key")]));
-        let without_proof = format!(
-            "c={},r={nonce}",
-            base64::engine::general_purpose::STANDARD.encode(channel_binding)
-        );
-        let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
-        let auth_message = SealedValue::compose(&[Part::Public(auth_message.as_bytes())]);
+        let binding = base64::engine::general_purpose::STANDARD.encode(channel_binding);
+        // The message parts are composed in place (`c=<binding>,r=<nonce>` follows the two
+        // first messages): the sealed buffer is the only copy.
+        let auth_message = SealedValue::compose(&[
+            Part::Public(client_first_bare.as_bytes()),
+            Part::Public(b","),
+            Part::Public(server_first.as_bytes()),
+            Part::Public(b","),
+            Part::Public(b"c="),
+            Part::Public(binding.as_bytes()),
+            Part::Public(b",r="),
+            Part::Public(nonce.as_bytes()),
+        ]);
         let client_sig = stored_key.hmac_sha256(&auth_message);
         let proof = client_key.xor(&client_sig)?.base64();
         let server_sig = server_key.hmac_sha256(&auth_message);
         let body = SealedValue::compose(&[
-            Part::Public(without_proof.as_bytes()),
+            Part::Public(b"c="),
+            Part::Public(binding.as_bytes()),
+            Part::Public(b",r="),
+            Part::Public(nonce.as_bytes()),
             Part::Public(b",p="),
             Part::Value(&proof),
         ]);
