@@ -42,7 +42,7 @@ pub enum SslMode {
 }
 
 /// The refusal of an opportunistic or missing `sslmode` (BUSBAR-3142).
-fn opportunistic_refused(what: &str) -> Error {
+pub(crate) fn opportunistic_refused(what: &str) -> Error {
     config_err(format!(
         "BUSBAR-3142: {what}: busbar requires encryption to a database that is not loopback, and \
          has no opportunistic TLS (an on-path attacker can answer the SSLRequest with N and strip \
@@ -54,7 +54,7 @@ fn opportunistic_refused(what: &str) -> Error {
 }
 
 /// Whether `host` is loopback by its spelling (`localhost`, or a loopback literal).
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     h.eq_ignore_ascii_case("localhost")
         || h.parse::<std::net::IpAddr>()
@@ -802,12 +802,7 @@ impl Client {
             return Err(tls_err("server sent unencrypted data after accepting TLS"));
         }
         let name = Some(endpoint.name.as_str());
-        let secured = if cfg.ssl == SslMode::Prefer {
-            self.wire.upgrade_secure_unverified(name).await
-        } else {
-            self.wire.upgrade_secure(name).await
-        };
-        secured.map_err(tls_err)
+        self.wire.upgrade_secure(name).await.map_err(tls_err)
     }
 
     async fn check_session_attrs(&mut self, cfg: &Config) -> Result<(), Error> {

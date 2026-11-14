@@ -5,7 +5,9 @@
 //! form into [`Config`]. Nothing here runs on an op.
 
 use crate::credentials::{well_formed, CredUrl, RequireAuth};
-use crate::pgwire::{config_err, Config, Endpoint, Error, SessionAttrs, SslMode};
+use crate::pgwire::{
+    config_err, is_loopback, opportunistic_refused, Config, Endpoint, Error, SessionAttrs, SslMode,
+};
 use percent_encoding::percent_decode_str;
 
 /// How long the host's connector lets a dialled socket sit idle before the OS probes it
@@ -110,6 +112,7 @@ impl Config {
             target_session_attrs: SessionAttrs::Any,
         };
         let (mut hosts, mut hostaddrs, mut ports) = (None, None, String::new());
+        let mut sslmode_written = false;
         for (k, v) in pairs {
             if matches!(
                 k.as_str(),
@@ -132,9 +135,12 @@ impl Config {
                 "application_name" => c.application_name = Some(v),
                 "options" => c.options = Some(v),
                 "sslmode" => {
+                    sslmode_written = true;
                     c.ssl = match v.as_str() {
-                        "disable" | "allow" => SslMode::Plain,
-                        "prefer" => SslMode::Prefer,
+                        "disable" => SslMode::Plain,
+                        "prefer" | "allow" => {
+                            return Err(opportunistic_refused(&format!("sslmode={v} is refused")));
+                        }
                         "require" | "verify-ca" | "verify-full" => SslMode::Require,
                         _ => {
                             return Err(config_err("invalid value for option `sslmode`"));
@@ -265,6 +271,11 @@ impl Config {
         }
         if c.user.is_empty() {
             return Err(config_err("user missing"));
+        }
+        if !sslmode_written && c.endpoints.iter().any(|e| !is_loopback(&e.dial)) {
+            return Err(opportunistic_refused(
+                "the connection string names no sslmode for a host that is not loopback",
+            ));
         }
         Ok(c)
     }
