@@ -1837,6 +1837,7 @@ dependencies = [
 [[package]]
 name = "postgres-protocol"
 version = "0.6.12"
+source = "git+https://github.com/MattJackson/rust-postgres?rev=a0a2f6f8f7f3d23dd5204c06ff56768dc75bb3f2#a0a2f6f8f7f3d23dd5204c06ff56768dc75bb3f2"
 dependencies = [
  "base64 0.22.1",
  "byteorder",
