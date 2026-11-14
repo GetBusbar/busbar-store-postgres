@@ -44,14 +44,15 @@ pub enum SslMode {
 
 /// The refusal of an opportunistic or missing `sslmode` (BUSBAR-3142).
 pub(crate) fn opportunistic_refused(what: &str) -> Error {
-    config_err(format!(
+    // Rendered once, in the cold module: only a refused DSN reaches here.
+    config_err(crate::cold::rendered(&format_args!(
         "BUSBAR-3142: {what}: busbar requires encryption to a database that is not loopback, and \
          has no opportunistic TLS (an on-path attacker can answer the SSLRequest with N and strip \
          the session to plaintext). Set sslmode=require (or verify-ca/verify-full; all are \
          verified against busbar's trust store, advanced.tls); busbar --migrate-config rewrites \
          it. sslmode=disable is accepted for a loopback database or one an exact \
          advanced.tls.destinations entry with plaintext: true names"
-    ))
+    )))
 }
 
 /// Whether `host` is loopback by its spelling (`localhost`, or a loopback literal).
@@ -327,13 +328,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The words of a kept text (a failure's cause, a statement's name) as the one owned String that
-/// carries them: written once, straight into that String, the text `Display` renders.
-pub(crate) fn owned_text(text: &(impl fmt::Display + ?Sized)) -> String {
-    let mut owned = String::new();
-    // Writing into a String cannot fail.
-    let _ = fmt::Write::write_fmt(&mut owned, format_args!("{text}"));
-    owned
+/// One endpoint's failure added to the refusal that names every endpoint's cause.
+fn named(text: Option<String>, ep: &Endpoint, e: &Error) -> String {
+    crate::cold::named_failure(text, &ep.name, ep.port, &crate::render_pg_error(e))
 }
 
 fn parse_err(e: impl fmt::Display) -> Error {
@@ -461,6 +458,8 @@ const STATEMENTS_KEPT: usize = 256;
 struct Cache {
     backend_pid: Option<i32>,
     by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
+    /// Each cached SQL text by its last use: the least recently run is the first entry.
+    by_use: std::collections::BTreeMap<u64, String>,
     /// The use clock (least recently run goes first) and the next statement's number.
     tick: u64,
     next: u64,
@@ -475,41 +474,42 @@ impl Cache {
     fn get(&mut self, sql: &str) -> Option<Arc<Statement>> {
         self.tick += 1;
         let tick = self.tick;
-        self.by_sql.get_mut(sql).map(|(s, used)| {
-            *used = tick;
-            s.clone()
-        })
+        let (s, used) = self.by_sql.get_mut(sql)?;
+        // The text moves to its new use position; nothing is copied.
+        if let Some(text) = self.by_use.remove(&*used) {
+            self.by_use.insert(tick, text);
+        }
+        *used = tick;
+        Some(s.clone())
     }
 
     fn insert(&mut self, sql: &str, stmt: Arc<Statement>) {
-        if self.by_sql.len() >= STATEMENTS_KEPT {
-            // busbar:expect(bp::state_scan, reason = "boot: eviction runs only when a new SQL text is first prepared on this connection, beside its Parse round trip")
-            let oldest = self
-                .by_sql
-                .values()
-                .min_by_key(|(_, used)| *used)
-                .map(|(_, used)| *used);
-            if let Some(oldest) = oldest {
-                let evicted = self
-                    .by_sql
-                    .extract_if(|_, (_, used)| *used == oldest)
-                    .next();
-                if let Some((_, (s, _))) = evicted {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((_, used)) = self.by_sql.remove(sql) {
+            self.by_use.remove(&used);
+        } else if self.by_sql.len() >= STATEMENTS_KEPT {
+            // The least recently run is the first use entry: O(log n), no sweep.
+            if let Some((_, oldest)) = self.by_use.pop_first() {
+                if let Some((s, _)) = self.by_sql.remove(&oldest) {
                     self.closing.push(s);
                 }
             }
         }
-        // The cache keeps each SQL text once per connection, when it is first prepared.
-        self.by_sql.insert(String::from(sql), (stmt, self.tick));
+        // The cache keeps each SQL text once per connection, when it is first prepared (cold).
+        self.by_use.insert(tick, crate::cold::owned(sql));
+        self.by_sql.insert(crate::cold::owned(sql), (stmt, tick));
     }
 
     fn forget(&mut self, sql: &str) {
-        if let Some((s, _)) = self.by_sql.remove(sql) {
+        if let Some((s, used)) = self.by_sql.remove(sql) {
+            self.by_use.remove(&used);
             self.closing.push(s);
         }
     }
 
     fn forget_all(&mut self) {
+        self.by_use.clear();
         self.closing
             .extend(self.by_sql.drain().map(|(_, (s, _))| s));
     }
@@ -652,8 +652,10 @@ impl Client {
         let n = cfg.endpoints.len();
         let first = preferred.load(Ordering::Relaxed);
         let first = if first < n { first } else { 0 };
-        // busbar:expect(bp::fresh_buffer, reason = "error: only a failed endpoint is pushed (an empty Vec allocates nothing), kept to name each in the refusal")
-        let mut failures: Vec<(usize, Error)> = Vec::new();
+        // The one failure so far; once a second endpoint fails, the refusal text naming every
+        // endpoint's cause, `; ` between them, built in the cold module.
+        let mut failed: Option<(usize, Error)> = None;
+        let mut joined: Option<String> = None;
         for i in std::iter::once(first).chain((0..n).filter(|i| *i != first)) {
             match Self::attempt(&wire, cfg, &cfg.endpoints[i]).await {
                 Ok(c) => {
@@ -663,30 +665,22 @@ impl Client {
                 Err(e) => {
                     wire.unbound();
                     wire.close().await;
-                    failures.push((i, e));
+                    if joined.is_none() {
+                        let Some((first, cause)) = failed.take() else {
+                            failed = Some((i, e));
+                            continue;
+                        };
+                        joined = Some(named(None, &cfg.endpoints[first], &cause));
+                    }
+                    joined = Some(named(joined.take(), &cfg.endpoints[i], &e));
                 }
             }
         }
 
-        if failures.len() > 1 {
-            // Every endpoint failed: the refusal names each one's cause, `; ` between them, written
-            // straight into the one String the refusal carries.
-            let mut joined = String::new();
-            for (n, (i, e)) in failures.iter().enumerate() {
-                let ep = &cfg.endpoints[*i];
-                if n > 0 {
-                    joined.push_str("; ");
-                }
-                let _ = fmt::Write::write_fmt(
-                    &mut joined,
-                    format_args!("{}:{}: {}", ep.name, ep.port, crate::render_pg_error(e)),
-                );
-            }
+        if let Some(joined) = joined {
             return Err(Error::new(Kind_::Connect(joined)));
         }
-        Err(failures
-            .pop()
-            .map_or_else(|| config_err("no server to connect to"), |(_, e)| e))
+        Err(failed.map_or_else(|| config_err("no server to connect to"), |(_, e)| e))
     }
 
     /// One endpoint's connect: dial, secure, authenticate, check the session's kind.
@@ -934,7 +928,7 @@ impl Client {
         let buf = &mut self.buf;
         self.wire.input(|i| {
             buf.append(i);
-            zeroize::Zeroize::zeroize(i);
+            i.clear();
         });
         Ok(())
     }
@@ -1071,7 +1065,7 @@ impl Client {
             c.next
         };
         // A statement is named once, when its SQL text is first prepared on this connection.
-        let name = owned_text(&format_args!("s{next}"));
+        let name = crate::cold::rendered(&format_args!("s{next}"));
         let mut tail = BytesMut::new();
         frontend::parse(&name, sql, std::iter::empty(), &mut tail).map_err(parse_err)?;
         frontend::describe(b'S', &name, &mut tail).map_err(parse_err)?;
@@ -1082,28 +1076,32 @@ impl Client {
         }
         out.extend_from_slice(&tail);
         self.send(&out).await?;
-        // busbar:expect(bp::fresh_buffer, reason = "boot: a statement's parameter types are kept once, when its SQL text is first prepared on this connection")
+        // A statement's parameter types and columns are kept once, when its SQL text is first
+        // prepared on this connection: each is the exact collection the statement keeps.
         let mut types: Vec<Type> = Vec::new();
-        // busbar:expect(bp::fresh_buffer, reason = "boot: a statement's columns are kept once, when its SQL text is first prepared on this connection")
-        let mut columns: Vec<Column> = Vec::new();
+        let mut columns: Arc<[Column]> = Arc::new([]);
         loop {
             match self.read().await? {
                 Message::CloseComplete | Message::ParseComplete | Message::NoData => {}
                 Message::ParameterDescription(p) => {
-                    let mut it = p.parameters();
-                    while let Some(oid) = it.next().map_err(parse_err)? {
-                        types.push(type_of(oid));
-                    }
+                    types = p
+                        .parameters()
+                        .map(|oid| Ok(type_of(oid)))
+                        .collect()
+                        .map_err(parse_err)?;
                 }
                 Message::RowDescription(r) => {
-                    let mut it = r.fields();
-                    while let Some(f) = it.next().map_err(parse_err)? {
-                        // A column's name is kept once, when its statement is first prepared.
-                        columns.push(Column {
-                            name: String::from(f.name()),
-                            type_: type_of(f.type_oid()),
-                        });
-                    }
+                    // A column's name is kept once, when its statement is first prepared.
+                    columns = r
+                        .fields()
+                        .map(|f| {
+                            Ok(Column {
+                                name: crate::cold::owned(f.name()),
+                                type_: type_of(f.type_oid()),
+                            })
+                        })
+                        .collect()
+                        .map_err(parse_err)?;
                 }
                 Message::ErrorResponse(e) => {
                     let err = self.response(&e);
@@ -1118,7 +1116,7 @@ impl Client {
         let stmt = Arc::new(Statement {
             name,
             types,
-            columns: columns.into(),
+            columns,
         });
         self.cache().insert(sql, stmt.clone());
         Ok(stmt)

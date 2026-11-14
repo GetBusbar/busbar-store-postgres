@@ -428,7 +428,7 @@ fn a_data_row_short_of_its_columns_is_an_error_not_a_panic() {
         name: name.to_string(),
         type_: Type::TEXT,
     };
-    let columns: Arc<[super::Column]> = vec![column("a"), column("b")].into();
+    let columns: Arc<[super::Column]> = Arc::new([column("a"), column("b")]);
     let fields = body.ranges().count().unwrap();
     let row = super::Row {
         columns,
@@ -456,7 +456,7 @@ fn prepared_statements_drop_the_least_recently_run_past_the_bound() {
         Arc::new(super::Statement {
             name: format!("s{n}"),
             types: Vec::new(),
-            columns: Vec::new().into(),
+            columns: Arc::new([]),
         })
     };
     let mut c = super::Cache::default();
@@ -783,8 +783,8 @@ fn native_row_debug_does_not_expose_cell_bytes() {
     };
     let fields = body.ranges().count().unwrap();
     let row = Row {
-        columns: Arc::from([Column {
-            name: "secret".into(),
+        columns: Arc::new([Column {
+            name: "secret".to_owned(),
             type_: Type::TEXT,
         }]),
         body,

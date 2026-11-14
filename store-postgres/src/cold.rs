@@ -27,3 +27,16 @@ pub(crate) fn owned(name: &str) -> String {
 pub(crate) fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
+
+/// The refusal naming every failed endpoint: `text` so far, then `; ` and this endpoint's
+/// `name:port: cause`. Built only when every endpoint of a connect failed.
+#[cold]
+#[inline(never)]
+pub(crate) fn named_failure(text: Option<String>, name: &str, port: u16, cause: &str) -> String {
+    let mut out = text.map_or_else(String::new, |mut so_far| {
+        so_far.push_str("; ");
+        so_far
+    });
+    let _ = fmt::Write::write_fmt(&mut out, format_args!("{name}:{port}: {cause}"));
+    out
+}

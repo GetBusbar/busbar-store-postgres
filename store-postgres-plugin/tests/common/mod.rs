@@ -116,7 +116,7 @@ pub fn plugin_path() -> PathBuf {
 
 /// The busbar checkout the real binaries are built from: `BUSBAR_CHECKOUT` when set, else a sibling
 /// `busbar/` beside this repo.
-pub fn busbar_root() -> PathBuf {
+fn busbar_root() -> PathBuf {
     let root = std::env::var_os("BUSBAR_CHECKOUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../busbar"));
@@ -156,9 +156,7 @@ pub fn build_real_binaries() -> (PathBuf, PathBuf) {
     )
 }
 
-/// THE TEST-ONLY FIRST-PARTY KEYPAIR (ed25519, `busbar-plugin-pack keygen`), never the release key.
-pub const E2E_RELEASE_PUBKEY: &str =
-    "9209607c315f66473c8cca8bf9a7b8031115d01bb47341613cebf57f0e4f271c";
+/// THE TEST-ONLY FIRST-PARTY SIGNING KEY (ed25519, `busbar-plugin-pack keygen`), never the release key.
 pub const E2E_RELEASE_PRIVKEY: &str =
     "290f2453f236650ab21b85a95d49b9dab088518e829e4d524b01e441636ab327";
 
