@@ -94,7 +94,7 @@ pub struct Config {
     pub user: String,
     /// Public connection text and SDK-sealed passwords, including redaction aliases: one copy,
     /// shared with every connection's client.
-    credentials: Arc<CredUrl>,
+    pub(crate) credentials: Arc<CredUrl>,
     pub dbname: Option<String>,
     pub application_name: Option<String>,
     pub options: Option<String>,
@@ -1646,16 +1646,22 @@ impl Client {
         &mut self,
         stmt: &Statement,
         params: &[Param<'_>],
-    ) -> Result<(Vec<Row>, u64), Error> {
+        rows: &mut R,
+    ) -> Result<u64, Error> {
         let mut out = BytesMut::new();
         encode_bind(stmt, params, &mut out)?;
         self.send(&out).await?;
-        self.read_bound(&stmt.columns).await
+        self.read_bound(&stmt.columns, rows).await
     }
 
-    /// A bound statement's answer: everything to its `ReadyForQuery`, the first failure kept.
-    async fn read_bound(&mut self, columns: &Arc<[Column]>) -> Result<(Vec<Row>, u64), Error> {
-        let mut rows = Vec::new();
+    /// A bound statement's answer, everything to its `ReadyForQuery`, the first failure kept: its
+    /// rows go to `rows`, and the rows it affected are returned. A failed answer leaves `rows`
+    /// empty.
+    async fn read_bound<R: Rows>(
+        &mut self,
+        columns: &Arc<[Column]>,
+        rows: &mut R,
+    ) -> Result<u64, Error> {
         let mut affected = 0;
         let mut failed = None;
         loop {
@@ -1749,7 +1755,8 @@ impl Client {
                         let Stmt::Query(sql, params) = stmt else {
                             unreachable!()
                         };
-                        let answer = self.run(sql, params).await;
+                        let mut rows = Vec::new();
+                        let answer = self.run(sql, params, &mut rows).await.map(|n| (rows, n));
                         let failed = answer.is_err();
                         answers.push(answer);
                         i += 1;
@@ -1816,7 +1823,11 @@ impl Client {
             let answer = match &prepared {
                 None => self.read_simple().await.map(|()| (Vec::new(), 0)),
                 Some(stmt) => {
-                    let answer = self.read_bound(&stmt.columns).await;
+                    let mut rows = Vec::new();
+                    let answer = self
+                        .read_bound(&stmt.columns, &mut rows)
+                        .await
+                        .map(|n| (rows, n));
                     if let Err(e) = &answer {
                         if is_stale_statement(e) {
                             if e.code().map(SqlState::code) == Some("26000") {
@@ -1923,7 +1934,8 @@ fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Re
     if types.len() != params.len() {
         return Err(Error::new(Kind_::Parameters(types.len(), params.len())));
     }
-    let mut failed: Option<(usize, String)> = None;
+    // The parameter whose conversion failed; its error comes back as the bind's own.
+    let mut failed: Option<usize> = None;
     let mut index = 0;
     let bound = frontend::bind(
         "",
@@ -1937,7 +1949,7 @@ fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Re
                 Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
                 Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
                 Err(e) => {
-                    failed = Some((i, e.to_string()));
+                    failed = Some(i);
                     Err(e)
                 }
             }
@@ -1946,12 +1958,9 @@ fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Re
         out,
     );
     if let Err(e) = bound {
-        return Err(match failed {
-            Some((i, t)) => Error::new(Kind_::ToSql(i, t)),
-            None => match e {
-                frontend::BindError::Conversion(e) => Error::new(Kind_::ToSql(0, e.to_string())),
-                frontend::BindError::Serialization(e) => parse_err(e),
-            },
+        return Err(match e {
+            frontend::BindError::Conversion(e) => to_sql_err(failed.unwrap_or(0), e),
+            frontend::BindError::Serialization(e) => parse_err(e),
         });
     }
     frontend::execute("", 0, out).map_err(parse_err)?;

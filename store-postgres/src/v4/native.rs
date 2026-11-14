@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use crate::pgwire::Transaction;
-use busbar_contract::abi::sdk::store::v4::backend::CommitSlot;
+use crate::pgwire::{Answer, Param, Row, Stmt, Transaction};
 use busbar_contract::abi::sdk::store::v4::metadata;
 /// Physical format: records plus one row per (writer, slot) (STORE-TRANSACTIONS §2.6).
 /// A receipt-era dataset is refused at open (§2.9).
 pub(super) use busbar_contract::abi::sdk::store::v4::slot::PHYSICAL_VERSION;
 use busbar_contract::abi::sdk::store::v4::slot::{self as sdk_slot, Verdict};
 use busbar_contract::persistence::control;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 pub(super) const SCHEMA: &str = "CREATE SCHEMA busbar_persistence_v4;
 CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL);
 CREATE TABLE busbar_persistence_v4.records (locator bytea PRIMARY KEY, namespace bytea NOT NULL, key bytea NOT NULL, value bytea NOT NULL);
@@ -164,6 +163,138 @@ fn observed(row: Row, info: BackendInfo) -> Result<ClockObservation, Failure> {
         unix_seconds: u64::try_from(now).map_err(|_| Failure::Corrupt)?,
     })
 }
+// The statements every op runs; one text each, so each is prepared once per connection.
+const LOCK_EXCLUSIVE: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1)";
+const LOCK_SHARED: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)";
+const SET_DURABLE: &str =
+    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on";
+const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
+const BIND: &str = "SELECT singleton,facts FROM busbar_persistence_v4.metadata";
+const NOW: &str = "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint";
+const GET: &str = "SELECT namespace,key,value FROM busbar_persistence_v4.records WHERE locator=$1";
+const GET_SHARE: &str =
+    "SELECT namespace,key,value FROM busbar_persistence_v4.records WHERE locator=$1 FOR SHARE";
+const RECEIPT: &str = "SELECT fingerprint,epoch,observed,result FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2";
+const PUT: &str = "INSERT INTO busbar_persistence_v4.records(locator,namespace,key,value) VALUES($1,$2,$3,$4) ON CONFLICT(locator) DO UPDATE SET value=EXCLUDED.value WHERE records.namespace=EXCLUDED.namespace AND records.key=EXCLUDED.key";
+const DELETE: &str =
+    "DELETE FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3";
+const DELETE_RANGE: &str = "DELETE FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND octet_length(key)::numeric=$3::text::numeric";
+const WRITE_RECEIPT: &str = "INSERT INTO busbar_persistence_v4.receipts(writer,operation,fingerprint,epoch,observed,result) VALUES($1,$2,$3,$4,$5,$6)";
+const SCAN: &str = "SELECT key,value FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND ($3::bool=false OR key>$4) ORDER BY key LIMIT $5";
+const CONTROL_KEYS: &str = "SELECT key FROM busbar_persistence_v4.records WHERE namespace=$1";
+
+/// A pipeline's answers ([`crate::pgwire::Client::pipeline`]), read in statement order.
+type Answers = std::vec::IntoIter<Answer>;
+/// The next answer, as `Transaction::query`/`execute` would have returned it.
+fn next(answers: &mut Answers) -> Result<(Vec<Row>, u64), Failure> {
+    answers.next().ok_or(Failure::Unavailable)?.map_err(db)
+}
+/// The next answer's one row, as `Transaction::query_one` would have returned it.
+fn one(answers: &mut Answers) -> Result<Row, Failure> {
+    let (mut rows, _) = next(answers)?;
+    match (rows.pop(), rows.is_empty()) {
+        (Some(row), true) => Ok(row),
+        _ => Err(Failure::Unavailable),
+    }
+}
+/// The next answer's row, if one, as `Transaction::query_opt` would have returned it.
+fn opt(answers: &mut Answers) -> Result<Option<Row>, Failure> {
+    let (mut rows, _) = next(answers)?;
+    match (rows.pop(), rows.is_empty()) {
+        (row, true) => Ok(row),
+        _ => Err(Failure::Unavailable),
+    }
+}
+/// The advisory locks a plan takes, gate first, in key order.
+fn lock_keys(exclusive_gate: bool, plan: &LockPlan) -> Vec<(i64, bool)> {
+    let mut keys = Vec::with_capacity(plan.0.len() + 1);
+    keys.push((GLOBAL_GATE, exclusive_gate));
+    keys.extend(plan.0.iter().map(|(&k, &e)| (k, e)));
+    keys
+}
+/// Each lock key as its statement's one parameter ([`lock_stmt`]).
+fn lock_params(keys: &[(i64, bool)]) -> Vec<[Param<'_>; 1]> {
+    let mut params = Vec::with_capacity(keys.len());
+    params.extend(keys.iter().map(|(k, _)| [k as Param]));
+    params
+}
+/// Each record digest's bytes, borrowed (a `bytea` parameter is a byte slice).
+fn digest_slices(digests: &[[u8; 32]]) -> Vec<&[u8]> {
+    let mut slices = Vec::with_capacity(digests.len());
+    slices.extend(digests.iter().map(|d| &d[..]));
+    slices
+}
+/// Each borrowed digest as its read's one parameter.
+fn digest_params<'a>(digests: &'a [&'a [u8]]) -> Vec<[Param<'a>; 1]> {
+    let mut params = Vec::with_capacity(digests.len());
+    params.extend(digests.iter().map(|d| [d as Param]));
+    params
+}
+fn lock_stmt<'a>(exclusive: bool, key: &'a [Param<'a>; 1]) -> Stmt<'a> {
+    Stmt::Query(
+        if exclusive {
+            LOCK_EXCLUSIVE
+        } else {
+            LOCK_SHARED
+        },
+        key,
+    )
+}
+/// Every lock's answer, in order ([`locks`]).
+fn locked(answers: &mut Answers, keys: &[(i64, bool)]) -> Result<(), Failure> {
+    for _ in keys {
+        one(answers)?;
+    }
+    Ok(())
+}
+/// Whether [`get`] asks the server for `a` (a generation key is exactly a namespace).
+fn queried(a: At<'_>) -> bool {
+    !(a.namespace == control::GENERATION_NAMESPACE.0 && a.key.len() != 16)
+}
+/// [`get`]'s judgement of the row the server answered for `a`.
+fn fetched(row: Option<Row>, a: At<'_>) -> Result<Option<Secret<Vec<u8>, Own>>, Failure> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    same_address(&row, a)?;
+    Ok(Some(held(row.try_get(2).map_err(db)?)))
+}
+/// [`fetched`] without keeping the value: only its full address is verified.
+fn verified(row: Option<Row>, a: At<'_>) -> Result<(), Failure> {
+    let Some(row) = row else {
+        return Ok(());
+    };
+    same_address(&row, a)?;
+    row.try_get::<_, &[u8]>(2).map_err(db)?;
+    Ok(())
+}
+fn same_address(row: &Row, a: At<'_>) -> Result<(), Failure> {
+    let ns: &[u8] = row.try_get(0).map_err(db)?;
+    let key: &[u8] = row.try_get(1).map_err(db)?;
+    if ns != a.namespace || key != a.key {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+/// The judgement of the metadata the server answered: this very dataset.
+fn bound(rows: &[Row], info: BackendInfo) -> Result<(), Failure> {
+    if rows.len() != 1 || !rows[0].try_get::<_, bool>(0).map_err(db)? {
+        return Err(Failure::Corrupt);
+    }
+    let facts: &[u8] = rows[0].try_get(1).map_err(db)?;
+    if metadata::decode(facts).map_err(|_| Failure::Corrupt)? != info {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+/// [`observation`]'s judgement of the clock the server answered.
+fn observed(row: &Row, info: BackendInfo) -> Result<ClockObservation, Failure> {
+    let now: i64 = row.try_get(0).map_err(db)?;
+    Ok(ClockObservation {
+        authority: info.clock_authority,
+        unix_seconds: u64::try_from(now).map_err(|_| Failure::Corrupt)?,
+    })
+}
 /// A namespace generation from its record (none is generation 0).
 fn generation_of(value: Option<Secret<Vec<u8>, Own>>) -> Result<u64, Failure> {
     match value {
@@ -193,13 +324,16 @@ enum Expected<'a> {
     Generation([u8; 16]),
 }
 impl Expected<'_> {
-    fn is(&self, a: &Address) -> bool {
+    /// The address the get reads.
+    fn at(&self) -> At<'_> {
         match self {
-            Self::At(x) => *x == a,
-            Self::Generation(ns) => {
-                a.namespace == control::GENERATION_NAMESPACE.0 && a.key.as_slice() == ns
-            }
+            Self::At(a) => At::from(*a),
+            Self::Generation(ns) => At::generation(ns),
         }
+    }
+    fn is(&self, a: At<'_>) -> bool {
+        let at = self.at();
+        at.namespace == a.namespace && at.key == a.key
     }
 }
 impl Prefetched<'_> {
@@ -207,7 +341,7 @@ impl Prefetched<'_> {
     async fn get(
         &mut self,
         tx: &mut Transaction<'_>,
-        a: &Address,
+        a: At<'_>,
     ) -> Result<Option<Secret<Vec<u8>, Own>>, Failure> {
         if !queried(a) {
             return Ok(None);
@@ -447,14 +581,14 @@ async fn observation(
     tx: &mut Transaction<'_>,
     info: BackendInfo,
 ) -> Result<ClockObservation, Failure> {
-    observed(tx.query_one(NOW, &[]).await.map_err(db)?, info)
+    observed(&tx.query_one(NOW, &[]).await.map_err(db)?, info)
 }
 async fn get(
     tx: &mut Transaction<'_>,
     a: At<'_>,
     share: bool,
 ) -> Result<Option<Secret<Vec<u8>, Own>>, Failure> {
-    if a.namespace == control::GENERATION_NAMESPACE.0 && a.key.len() != 16 {
+    if !queried(a) {
         return Ok(None);
     }
     let digest = locator(a);
@@ -486,7 +620,7 @@ pub(super) async fn clock(
     let mut tx = begin(s).await?;
     // The gate, the binding and the clock: one round trip.
     let keys = lock_keys(false, &LockPlan::default());
-    let key_params: Vec<[Param; 1]> = keys.iter().map(|(k, _)| [k as Param]).collect();
+    let key_params = lock_params(&keys);
     let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 2);
     stmts.extend(
         keys.iter()
@@ -497,8 +631,8 @@ pub(super) async fn clock(
     stmts.push(Stmt::Query(NOW, &[]));
     let mut answers = tx.pipeline(&stmts).await.into_iter();
     locked(&mut answers, &keys)?;
-    bound(next(&mut answers)?.0, info)?;
-    let answer = observed(one(&mut answers)?, info)?;
+    bound(&next(&mut answers)?.0, info)?;
+    let answer = observed(&one(&mut answers)?, info)?;
     tx.commit().await.map_err(db)?;
     Ok(answer)
 }
@@ -518,16 +652,17 @@ pub(super) async fn read(
     let keys = lock_keys(false, &plan);
     // The locks, the binding, the clock and (with no time guard to judge first) every value:
     // one round trip. The reads take no lock, so one sent ahead of a refusal changes nothing.
-    let digests: Vec<[u8; 32]> = r
-        .addresses
-        .iter()
-        .filter(|a| queried(a))
-        .map(locator)
-        .collect();
-    let digest_values: Vec<&[u8]> = digests.iter().map(|d| &d[..]).collect();
-    let get_params: Vec<[Param; 1]> = digest_values.iter().map(|d| [d as Param]).collect();
+    let mut digests: Vec<[u8; 32]> = Vec::with_capacity(r.addresses.len());
+    digests.extend(
+        r.addresses
+            .iter()
+            .filter(|a| queried(At::from(*a)))
+            .map(locator),
+    );
+    let digest_values = digest_slices(&digests);
+    let get_params = digest_params(&digest_values);
     let gets = || get_params.iter().map(|p| Stmt::Query(GET, p));
-    let key_params: Vec<[Param; 1]> = keys.iter().map(|(k, _)| [k as Param]).collect();
+    let key_params = lock_params(&keys);
     let guarded = r.time.is_some();
     let mut stmts: Vec<Stmt> =
         Vec::with_capacity(keys.len() + 2 + if guarded { 0 } else { get_params.len() });
@@ -543,19 +678,20 @@ pub(super) async fn read(
     }
     let mut answers = tx.pipeline(&stmts).await.into_iter();
     locked(&mut answers, &keys)?;
-    bound(next(&mut answers)?.0, info)?;
-    let now = observed(one(&mut answers)?, info)?;
+    bound(&next(&mut answers)?.0, info)?;
+    let now = observed(&one(&mut answers)?, info)?;
     let result = if r.time.is_some_and(|t| !t.permits(now.unix_seconds)) {
         ReadResult::TimeGuardFailed { observed_at: now }
     } else {
         if guarded {
-            let stmts: Vec<Stmt> = gets().collect();
+            let mut stmts: Vec<Stmt> = Vec::with_capacity(get_params.len());
+            stmts.extend(gets());
             answers = tx.pipeline(&stmts).await.into_iter();
         }
         let mut values = Vec::with_capacity(r.addresses.len());
         for a in &r.addresses {
-            values.push(if queried(a) {
-                fetched(opt(&mut answers)?, a)?
+            values.push(if queried(a.into()) {
+                fetched(opt(&mut answers)?, a.into())?
             } else {
                 None
             })
@@ -582,8 +718,8 @@ pub(super) async fn scan(
     let keys = lock_keys(r.namespace == control::GENERATION_NAMESPACE, &plan);
     // The locks, the binding, the generation and the page: one round trip. The page is a read
     // that takes no lock, so one sent ahead of a stale refusal changes nothing.
-    let generation_at = generation_address(r.namespace.0);
-    let generation_digest = locator(&generation_at);
+    let generation_at = At::generation(&r.namespace.0);
+    let generation_digest = locator(generation_at);
     let generation_digest: &[u8] = &generation_digest;
     // Raw bytea ordering, independent of the fixed-width indexed point locator.
     let row_limit = i64::try_from(r.max_items.saturating_add(1)).unwrap_or(i64::MAX);
@@ -592,7 +728,7 @@ pub(super) async fn scan(
     let resume = r.after.is_some();
     let after: &[u8] = r.after.as_deref().unwrap_or_default();
     let page_params: [Param; 5] = [&namespace, &prefix, &resume, &after, &row_limit];
-    let key_params: Vec<[Param; 1]> = keys.iter().map(|(k, _)| [k as Param]).collect();
+    let key_params = lock_params(&keys);
     let generation_params: [Param; 1] = [&generation_digest];
     let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 3);
     stmts.extend(
@@ -605,8 +741,8 @@ pub(super) async fn scan(
     stmts.push(Stmt::Query(SCAN, &page_params));
     let mut answers = tx.pipeline(&stmts).await.into_iter();
     locked(&mut answers, &keys)?;
-    bound(next(&mut answers)?.0, info)?;
-    let generation = generation_of(fetched(opt(&mut answers)?, &generation_at)?)?;
+    bound(&next(&mut answers)?.0, info)?;
+    let generation = generation_of(fetched(opt(&mut answers)?, generation_at)?)?;
     if !r.allow_change && r.generation.is_some_and(|g| g != generation) {
         return Err(Failure::StaleScan);
     }
@@ -754,77 +890,68 @@ pub(super) async fn commit(
     let writer_id = c.id.writer;
     let mut tx = begin(s).await?;
     let plan = LockPlan::candidate(c);
-    locks(&mut tx, control::initialization(c, info.dataset), &plan).await?;
-    bind(&mut tx, info).await?;
-    // Steps 1-3: the slot row precedes fences. A missing row counts as seq 0.
-    if let Some((index, _)) = row {
-        let current = match slot_row(&mut tx, writer_id, index).await? {
-            Some(current) => current,
-            None => {
-                // A concurrent first use blocks here on the in-progress tuple; the
-                // re-select (a new statement snapshot) then sees its committed row.
-                tx.execute(
-                    "INSERT INTO busbar_persistence_v4.slots VALUES($1,$2,0,'\\x',0,0) ON CONFLICT DO NOTHING",
-                    &[&&writer_id[..], &index],
-                )
-                .await
-                .map_err(db)?;
-                slot_row(&mut tx, writer_id, index)
-                    .await?
-                    .ok_or(Failure::Corrupt)?
-            }
-        };
-        let seq = slot.seq();
-        if seq < current.seq {
-            let observed_at = observation(&mut tx, info).await?;
-            return Ok(Committed {
-                observed_at,
-                decision: Decision::Stale,
-            });
-        }
-        if seq == current.seq {
-            let recorded = current.row.ok_or(Failure::Corrupt)?;
-            if recorded.fp != fp {
-                let observed_at = observation(&mut tx, info).await?;
-                return Ok(Committed {
-                    observed_at,
-                    decision: Decision::OpIdConflict,
-                });
-            }
-            // The in-doubt op's own retry replays its recorded verdict and observation.
-            let (decision, observed_at) = recorded.replay(info.clock_authority);
+    let initialization = control::initialization(c, info.dataset);
+    let keys = lock_keys(initialization, &plan);
+    let writer_id: &[u8] = &c.id.writer[..];
+    let operation_id: &[u8] = &c.id.operation[..];
+    // The locks, the binding and the receipt: one round trip.
+    {
+        let key_params = lock_params(&keys);
+        let receipt_params: [Param; 2] = [&writer_id, &operation_id];
+        let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 2);
+        stmts.extend(
+            keys.iter()
+                .zip(&key_params)
+                .map(|((_, e), k)| lock_stmt(*e, k)),
+        );
+        stmts.push(Stmt::Query(BIND, &[]));
+        stmts.push(Stmt::Query(RECEIPT, &receipt_params));
+        let mut answers = tx.pipeline(&stmts).await.into_iter();
+        locked(&mut answers, &keys)?;
+        bound(&next(&mut answers)?.0, info)?;
+        if let Some(row) = opt(&mut answers)? {
+            let fp = exact::<32>(row.try_get(0).map_err(db)?)?;
+            let epoch = number(row.try_get(1).map_err(db)?)?;
+            let observed_at = ClockObservation {
+                authority: info.clock_authority,
+                unix_seconds: number(row.try_get(2).map_err(db)?)?,
+            };
+            let result = held(row.try_get(3).map_err(db)?);
+            let decision = if fp == prepared.fingerprint() && epoch == c.id.execution_epoch {
+                Decision::Applied(result)
+            } else {
+                Decision::OpIdConflict
+            };
+            drop(answers);
+            tx.commit().await.map_err(db)?;
             return Ok(Committed {
                 observed_at,
                 decision,
             });
         }
     }
-    // Step 4: fence. A missing root or writer row is not admitted.
-    let root = get(&mut tx, At::control(control::DATASET_KEY), true).await?;
-    let initializing = if root.is_none() && control::initialization(c, info.dataset) {
-        tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.slots IN EXCLUSIVE MODE").await.map_err(db)?;
-        let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.slots)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
-        if !empty {
-            // An evaluated answer, as every store gives it: this send applied nothing.
-            let observed_at = observation(&mut tx, info).await?;
-            return Ok(Committed {
-                observed_at,
-                decision: Decision::Fenced,
-            });
-        }
-    }
-    let root_at = control_address(control::DATASET_KEY);
-    let writer_at = control_address(&control::writer_key(c.id.writer));
+    let writer_key = control::writer_key(c.id.writer);
+    let root_at = At::control(control::DATASET_KEY);
+    let writer_at = At::control(&writer_key);
     // The clock and every read the checks below make (predicates, replaced control records,
     // affected generations), in the order they make them. They take no lock, so one sent ahead
     // of a refusal changes nothing.
-    let mut expected: Vec<Expected> = Vec::new();
-    expected.extend(c.predicates.iter().map(|p| Expected::At(&p.address)));
+    // Only the gets [`get`] sends to the server are expected (a malformed generation key is
+    // answered without one).
+    let mut expected: Vec<Expected> = Vec::with_capacity(c.predicates.len() + c.mutations.len());
+    expected.extend(
+        c.predicates
+            .iter()
+            .filter(|p| queried(At::from(&p.address)))
+            .map(|p| Expected::At(&p.address)),
+    );
     let mut affected = BTreeSet::new();
     for m in &c.mutations {
         match m {
             Mutation::Put { address, .. } if address.namespace == control::NAMESPACE.0 => {
-                expected.push(Expected::At(address));
+                if queried(At::from(address)) {
+                    expected.push(Expected::At(address));
+                }
                 affected.insert(address.namespace);
             }
             Mutation::Put { address, .. } | Mutation::Delete(address) => {
@@ -836,24 +963,15 @@ pub(super) async fn commit(
         }
     }
     expected.extend(affected.iter().map(|ns| Expected::Generation(*ns)));
-    expected.retain(|e| match e {
-        Expected::At(a) => queried(a),
-        Expected::Generation(_) => true,
-    });
-    let expected_digests: Vec<[u8; 32]> = expected
-        .iter()
-        .map(|e| match e {
-            Expected::At(a) => locator(a),
-            Expected::Generation(ns) => locator(&generation_address(*ns)),
-        })
-        .collect();
-    let digest_values: Vec<&[u8]> = expected_digests.iter().map(|d| &d[..]).collect();
-    let get_params: Vec<[Param; 1]> = digest_values.iter().map(|d| [d as Param]).collect();
+    let mut expected_digests: Vec<[u8; 32]> = Vec::with_capacity(expected.len());
+    expected_digests.extend(expected.iter().map(|e| locator(e.at())));
+    let digest_values = digest_slices(&expected_digests);
+    let get_params = digest_params(&digest_values);
     let reads = || {
         std::iter::once(Stmt::Query(NOW, &[])).chain(get_params.iter().map(|p| Stmt::Query(GET, p)))
     };
     let (root, writer, initializing, ahead) = if initialization {
-        let root = get(&mut tx, &root_at, true).await?;
+        let root = get(&mut tx, root_at, true).await?;
         let initializing = if root.is_none() {
             tx.batch_execute("LOCK TABLE busbar_persistence_v4.records, busbar_persistence_v4.receipts IN EXCLUSIVE MODE").await.map_err(db)?;
             let empty:bool=tx.query_one("SELECT NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.records) AND NOT EXISTS(SELECT 1 FROM busbar_persistence_v4.receipts)",&[]).await.map_err(db)?.try_get(0).map_err(db)?;
@@ -864,24 +982,22 @@ pub(super) async fn commit(
         } else {
             false
         };
-        let writer = get(&mut tx, &writer_at, true).await?;
+        let writer = get(&mut tx, writer_at, true).await?;
         (root, writer, initializing, None)
     } else {
         // Both control rows, share-locked in the same order, then the reads: one round trip.
-        let root_digest = locator(&root_at);
-        let writer_digest = locator(&writer_at);
+        let root_digest = locator(root_at);
+        let writer_digest = locator(writer_at);
         let (root_digest, writer_digest): (&[u8], &[u8]) = (&root_digest, &writer_digest);
         let (root_params, writer_params): ([Param; 1], [Param; 1]) =
             ([&root_digest], [&writer_digest]);
         let mut stmts: Vec<Stmt> = Vec::with_capacity(get_params.len() + 3);
         stmts.push(Stmt::Query(GET_SHARE, &root_params));
         stmts.push(Stmt::Query(GET_SHARE, &writer_params));
-        for read in reads() {
-            stmts.push(read);
-        }
+        stmts.extend(reads());
         let mut answers = tx.pipeline(&stmts).await.into_iter();
-        let root = fetched(opt(&mut answers)?, &root_at)?;
-        let writer = fetched(opt(&mut answers)?, &writer_at)?;
+        let root = fetched(opt(&mut answers)?, root_at)?;
+        let writer = fetched(opt(&mut answers)?, writer_at)?;
         (root, writer, false, Some(answers))
     };
     if !initializing {
@@ -912,7 +1028,7 @@ pub(super) async fn commit(
         };
         if !admitted {
             let observed_at = match ahead {
-                Some(mut answers) => observed(one(&mut answers)?, info)?,
+                Some(mut answers) => observed(&one(&mut answers)?, info)?,
                 None => observation(&mut tx, info).await?,
             };
             return Ok(Committed {
@@ -921,10 +1037,21 @@ pub(super) async fn commit(
             });
         }
     }
-    // Share locks survive until COMMIT. A closing writer transition must wait for these
-    // admitted transactions before it deletes the writer's slot rows.
-    // Step 5: time guard, then predicates; every evaluated verdict is recorded (step 6).
-    let observed_at = observation(&mut tx, info).await?;
+    let mut answers = match ahead {
+        Some(answers) => answers,
+        None => {
+            let mut stmts: Vec<Stmt> = Vec::with_capacity(get_params.len() + 1);
+            stmts.extend(reads());
+            tx.pipeline(&stmts).await.into_iter()
+        }
+    };
+    // Share locks survive until COMMIT. Retirement's UPDATE must wait for these
+    // admitted transactions before its durable floor can establish an age proof.
+    let observed_at = observed(&one(&mut answers)?, info)?;
+    let mut ahead = Prefetched {
+        expected: expected.into_iter(),
+        answers,
+    };
     if c.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
         return evaluated(
             tx,
@@ -938,7 +1065,7 @@ pub(super) async fn commit(
         .await;
     }
     for p in &c.predicates {
-        let value = ahead.get(&mut tx, &p.address).await?;
+        let value = ahead.get(&mut tx, (&p.address).into()).await?;
         let matches = match (&p.expected, value.as_ref()) {
             (ExpectedValue::Absent, None) => true,
             (ExpectedValue::Exact(expected), Some(actual)) => {
@@ -981,7 +1108,7 @@ pub(super) async fn commit(
                 .iter()
                 .find(|p| p.address == *address)
                 .ok_or(Failure::Refused)?;
-            let previous = ahead.get(&mut tx, address).await?;
+            let previous = ahead.get(&mut tx, address.into()).await?;
             match (&p.expected, previous.as_ref()) {
                 (ExpectedValue::Absent, None) => {}
                 (ExpectedValue::Exact(e), Some(a))
@@ -1010,64 +1137,264 @@ pub(super) async fn commit(
     }
     // Namespace-exclusive transaction locks stabilize predicates and ranges,
     // including absence, and protect every affected generation through COMMIT.
-    let mut advances = Vec::with_capacity(namespaces.len());
-    for ns in namespaces {
-        let at = generation_address(ns);
-        advances.push((
-            ns,
-            generation_of(ahead.get(&mut tx, &at).await?)?
-                .checked_add(1)
-                .ok_or(Failure::Refused)?,
-        ))
+    for (ns, advance) in &mut namespaces {
+        *advance = generation_of(ahead.get(&mut tx, At::generation(ns)).await?)?
+            .checked_add(1)
+            .ok_or(Failure::Refused)?;
     }
-    for m in &c.mutations {
-        match m {
-            Mutation::Put { address, value } => {
-                put(&mut tx, address.into(), value.expose_own(&Own::here())).await?
-            }
-            Mutation::Delete(address) => {
-                get(&mut tx, address.into(), false).await?;
-                let digest = locator(address);
-                tx.execute("DELETE FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3",&[&&digest[..],&&address.namespace[..],&&address.key[..]]).await.map_err(db)?;
-            }
-            Mutation::DeleteRange {
-                namespace,
-                prefix,
-                exact_key_length,
-            } => {
-                // The length goes as text (`$3::text`), written into a stack buffer.
-                let mut text = [0u8; 20];
-                let free = {
-                    let mut out = &mut text[..];
-                    std::io::Write::write_fmt(&mut out, format_args!("{exact_key_length}"))
-                        .map_err(|_| Failure::Refused)?;
-                    out.len()
-                };
-                let length = std::str::from_utf8(&text[..text.len() - free])
-                    .map_err(|_| Failure::Refused)?;
-                tx.execute("DELETE FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND octet_length(key)::numeric=$3::text::numeric",&[&&namespace.0[..],&&prefix[..],&length]).await.map_err(db)?;
-            }
-        }
-    }
-    for (ns, generation) in &namespaces {
-        put(&mut tx, At::generation(ns), &generation.to_le_bytes()).await?;
-    }
-    record(&mut tx, writer_id, row, &fp, Verdict::Applied, observed_at).await?;
-    // Closure deletes the closed writer's rows, serialized by the exclusive control-namespace
-    // lock and the writer row share locks of its admitted transactions.
-    for id in closed {
-        tx.execute(
-            "DELETE FROM busbar_persistence_v4.slots WHERE writer=$1",
-            &[&&id[..]],
-        )
-        .await
-        .map_err(db)?;
-    }
+    drop(ahead);
+    write_effects(&mut tx, &prepared, observed_at, &namespaces).await?;
     tx.commit().await.map_err(|_| Failure::Unknown)?;
     Ok(Committed {
         observed_at,
         decision: Decision::Applied(held(Vec::new())),
     })
+}
+/// One mutation statement's parameter.
+enum Value<'a> {
+    Bytes(&'a [u8]),
+    Text(&'a str),
+}
+/// A key length as the text `$3::text` takes, written into a stack buffer: the buffer and how
+/// much of it the text fills.
+fn length_text(n: &impl std::fmt::Display) -> Result<([u8; 20], usize), Failure> {
+    let mut text = [0u8; 20];
+    let free = {
+        let mut out = &mut text[..];
+        std::io::Write::write_fmt(&mut out, format_args!("{n}")).map_err(|_| Failure::Refused)?;
+        out.len()
+    };
+    Ok((text, 20 - free))
+}
+/// Every effect of an admitted candidate, in the order the candidate lists them, then the
+/// generation advances and the receipt: one round trip (per [`crate::pgwire::Client::pipeline`]
+/// bound). Each put and delete still verifies the full address the server holds first, and is
+/// judged in order; the transaction commits only when every one passed, so a statement sent ahead
+/// of a refusal is rolled back with it, and an upsert never overwrites a collision.
+async fn write_effects(
+    tx: &mut Transaction<'_>,
+    prepared: &PreparedCandidate<Own>,
+    observed_at: ClockObservation,
+    advances: &BTreeMap<[u8; 16], u64>,
+) -> Result<(), Failure> {
+    let c = prepared.candidate();
+    let mut generations: Vec<(At, [u8; 8])> = Vec::with_capacity(advances.len());
+    generations.extend(
+        advances
+            .iter()
+            .map(|(ns, g)| (At::generation(ns), g.to_le_bytes())),
+    );
+    let mut digests: Vec<[u8; 32]> = Vec::with_capacity(c.mutations.len() + generations.len());
+    digests.extend(
+        c.mutations
+            .iter()
+            .filter_map(|m| match m {
+                Mutation::Put { address, .. } | Mutation::Delete(address) => Some(locator(address)),
+                Mutation::DeleteRange { .. } => None,
+            })
+            .chain(generations.iter().map(|(a, _)| locator(*a))),
+    );
+    let mut lengths: Vec<([u8; 20], usize)> = Vec::with_capacity(c.mutations.len());
+    for m in &c.mutations {
+        if let Mutation::DeleteRange {
+            exact_key_length, ..
+        } = m
+        {
+            lengths.push(length_text(exact_key_length)?);
+        }
+    }
+    let fp = prepared.fingerprint();
+    let epoch = c.id.execution_epoch.to_le_bytes();
+    let now = observed_at.unix_seconds.to_le_bytes();
+    // Every statement's parameters, flat, and each statement's text and parameter count.
+    let mut values: Vec<Value> = Vec::new();
+    let mut shapes: Vec<(&str, usize)> = Vec::new();
+    let mut digest = digests.iter();
+    let mut length = lengths.iter();
+    for m in &c.mutations {
+        match m {
+            Mutation::Put { address, value } => {
+                let d = &digest.next().ok_or(Failure::Corrupt)?[..];
+                if queried(address.into()) {
+                    values.push(Value::Bytes(d));
+                    shapes.push((GET, 1));
+                }
+                values.extend([
+                    Value::Bytes(d),
+                    Value::Bytes(&address.namespace[..]),
+                    Value::Bytes(&address.key[..]),
+                    Value::Bytes(value.expose_own(&Own::here())),
+                ]);
+                shapes.push((PUT, 4));
+            }
+            Mutation::Delete(address) => {
+                let d = &digest.next().ok_or(Failure::Corrupt)?[..];
+                if queried(address.into()) {
+                    values.push(Value::Bytes(d));
+                    shapes.push((GET, 1));
+                }
+                values.extend([
+                    Value::Bytes(d),
+                    Value::Bytes(&address.namespace[..]),
+                    Value::Bytes(&address.key[..]),
+                ]);
+                shapes.push((DELETE, 3));
+            }
+            Mutation::DeleteRange {
+                namespace, prefix, ..
+            } => {
+                values.extend([
+                    Value::Bytes(&namespace.0[..]),
+                    Value::Bytes(&prefix[..]),
+                    Value::Text({
+                        let (text, n) = length.next().ok_or(Failure::Corrupt)?;
+                        std::str::from_utf8(&text[..*n]).map_err(|_| Failure::Refused)?
+                    }),
+                ]);
+                shapes.push((DELETE_RANGE, 3));
+            }
+        }
+    }
+    for (address, generation) in &generations {
+        let d = &digest.next().ok_or(Failure::Corrupt)?[..];
+        if queried(*address) {
+            values.push(Value::Bytes(d));
+            shapes.push((GET, 1));
+        }
+        values.extend([
+            Value::Bytes(d),
+            Value::Bytes(&address.namespace[..]),
+            Value::Bytes(address.key),
+            Value::Bytes(&generation[..]),
+        ]);
+        shapes.push((PUT, 4));
+    }
+    values.extend([
+        Value::Bytes(&c.id.writer[..]),
+        Value::Bytes(&c.id.operation[..]),
+        Value::Bytes(&fp[..]),
+        Value::Bytes(&epoch[..]),
+        Value::Bytes(&now[..]),
+        Value::Bytes(c.result.expose_own(&Own::here()).as_slice()),
+    ]);
+    shapes.push((WRITE_RECEIPT, 6));
+    let mut params: Vec<Param> = Vec::with_capacity(values.len());
+    params.extend(values.iter().map(|v| match v {
+        Value::Bytes(b) => b as Param,
+        Value::Text(t) => t as Param,
+    }));
+    let mut stmts: Vec<Stmt> = Vec::with_capacity(shapes.len());
+    let mut at = 0;
+    for (sql, n) in &shapes {
+        stmts.push(Stmt::Query(sql, &params[at..at + n]));
+        at += n;
+    }
+    let mut answers = tx.pipeline(&stmts).await.into_iter();
+    // Judge every answer in the order running each statement in turn would have.
+    let put = |answers: &mut Answers, a: At<'_>| -> Result<(), Failure> {
+        // Verify full address even for a digest conflict: never overwrite a collision.
+        if queried(a) {
+            verified(opt(answers)?, a)?;
+        }
+        if next(answers)?.1 != 1 {
+            return Err(Failure::Corrupt);
+        }
+        Ok(())
+    };
+    for m in &c.mutations {
+        match m {
+            Mutation::Put { address, .. } => put(&mut answers, address.into())?,
+            Mutation::Delete(address) => {
+                if queried(address.into()) {
+                    verified(opt(&mut answers)?, address.into())?;
+                }
+                next(&mut answers)?;
+            }
+            Mutation::DeleteRange { .. } => {
+                next(&mut answers)?;
+            }
+        }
+    }
+    for (address, _) in &generations {
+        put(&mut answers, *address)?;
+    }
+    next(&mut answers)?;
+    Ok(())
+}
+/// Separate best-effort maintenance; its failure never changes an Applied reply.
+/// Observe only floors from a fresh transaction after the effects' durable commit.
+pub(super) async fn maintain(
+    s: &mut Session,
+    info: BackendInfo,
+    horizons: &Horizons,
+    now: std::time::Instant,
+) -> Result<(), Failure> {
+    if super::lifecycle::pin_receipts(s).await? {
+        return Ok(());
+    }
+    let mut tx = begin(s).await?;
+    let mut plan = LockPlan::default();
+    plan.namespace(control::NAMESPACE.0, false);
+    // The locks, the binding and the control keys: one round trip.
+    let keys = lock_keys(false, &plan);
+    let key_params = lock_params(&keys);
+    let control_namespace: &[u8] = &control::NAMESPACE.0[..];
+    let control_params: [Param; 1] = [&control_namespace];
+    let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 2);
+    stmts.extend(
+        keys.iter()
+            .zip(&key_params)
+            .map(|((_, e), k)| lock_stmt(*e, k)),
+    );
+    stmts.push(Stmt::Query(BIND, &[]));
+    stmts.push(Stmt::Query(CONTROL_KEYS, &control_params));
+    let mut answers = tx.pipeline(&stmts).await.into_iter();
+    locked(&mut answers, &keys)?;
+    bound(&next(&mut answers)?.0, info)?;
+    let rows = next(&mut answers)?.0;
+    drop(answers);
+    for row in rows {
+        let key: Vec<u8> = row.try_get(0).map_err(db)?;
+        let Some(control::Key::Writer(writer)) = control::Key::decode(&key) else {
+            continue;
+        };
+        let value = get(&mut tx, At::control(&key), true)
+            .await?
+            .ok_or(Failure::Corrupt)?;
+        let floor = control::Writer::decode(value.expose_own(&Own::here()))
+            .ok_or(Failure::Corrupt)?
+            .retired_through;
+        let collectible = {
+            let mut cache = horizons.lock().map_err(|_| Failure::Corrupt)?;
+            cache
+                .entry(writer)
+                .or_insert_with(|| Horizon::new(floor, now))
+                .observe(floor, now)?
+        };
+        if collectible == 0 {
+            continue;
+        }
+        let floor_bytes = collectible.to_le_bytes();
+        // Compare unsigned little-endian epochs by bytes from most significant
+        // to least significant, before LIMIT. Active epochs never hide old rows.
+        let receipts=tx.query("SELECT operation,epoch FROM busbar_persistence_v4.receipts WHERE writer=$1 AND ROW(get_byte(epoch,7),get_byte(epoch,6),get_byte(epoch,5),get_byte(epoch,4),get_byte(epoch,3),get_byte(epoch,2),get_byte(epoch,1),get_byte(epoch,0)) <= ROW(get_byte($2::bytea,7),get_byte($2::bytea,6),get_byte($2::bytea,5),get_byte($2::bytea,4),get_byte($2::bytea,3),get_byte($2::bytea,2),get_byte($2::bytea,1),get_byte($2::bytea,0)) LIMIT 1000", &[&&writer[..], &&floor_bytes[..]]).await.map_err(db)?;
+        for receipt in receipts {
+            let operation = exact::<16>(receipt.try_get(0).map_err(db)?)?;
+            let epoch = number(receipt.try_get(1).map_err(db)?)?;
+            if epoch == 0 {
+                return Err(Failure::Corrupt);
+            }
+            if epoch <= collectible {
+                tx.execute(
+                    "DELETE FROM busbar_persistence_v4.receipts WHERE writer=$1 AND operation=$2",
+                    &[&&writer[..], &&operation[..]],
+                )
+                .await
+                .map_err(db)?;
+            }
+        }
+    }
+    tx.commit().await.map_err(db)
 }
 
 #[cfg(test)]
