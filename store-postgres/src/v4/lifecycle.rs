@@ -1124,8 +1124,8 @@ async fn read_value(
     session: &mut Session,
     address: &Address,
 ) -> Result<Option<Secret<Vec<u8>, Own>>, Error> {
-    let mut key = Zeroizing::new(address.namespace.to_vec());
-    key.extend_from_slice(&address.key);
+    // One exact allocation (LINT-RULES LR-117).
+    let key = Zeroizing::new([&address.namespace[..], &address.key[..]].concat());
     let locator = sha256(&key);
     let rows=session.client().query("SELECT CASE WHEN octet_length(value)<=67108864 THEN value ELSE NULL END FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3",&[&&locator[..],&&address.namespace[..],&address.key.as_slice()]).await.map_err(db)?;
     if rows.len() > 1 {
