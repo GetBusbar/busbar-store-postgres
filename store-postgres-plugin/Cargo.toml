@@ -47,4 +47,7 @@ base64 = { workspace = true }
 # The live tests bind the production connector to the actual TCP carrier. Dev-only.
 busbar-core-connector = { workspace = true }
 busbar-transport-tcp = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
+busbar-kernel = { workspace = true, features = ["test-support"] }
+async-trait = { workspace = true }
