@@ -228,3 +228,5 @@ impl<'de> serde::Deserialize<'de> for PostgresUrl {
 
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod decode_tests;
