@@ -931,7 +931,7 @@ impl Client {
 
     /// Whether the session is idle and whole: fit to be kept for the next op.
     #[must_use]
-    pub fn is_idle(&self) -> bool {
+    pub(crate) fn is_idle(&self) -> bool {
         self.at_ready && self.status == b'I' && !self.rollback_pending && self.buf.is_empty()
     }
 

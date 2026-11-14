@@ -4,7 +4,7 @@ use base64::Engine as _;
 use busbar_contract::abi::sdk::chip::{CredentialPart as Part, Digest, Refused, SealedValue};
 use busbar_contract::abi::sdk::cred::Seal;
 /// RULING S4: a Postgres server asked for the password in clear.
-pub const PG_CLEARTEXT_REFUSED: Refused = Refused(
+pub(crate) const PG_CLEARTEXT_REFUSED: Refused = Refused(
     "the server asked for the password in clear (AuthenticationCleartextPassword), which the \
      operator's connection string does not allow: busbar sends only SCRAM-SHA-256 unless \
      `require_auth` allows the weaker method (add `require_auth=password`, or use SCRAM on the \
@@ -12,14 +12,14 @@ pub const PG_CLEARTEXT_REFUSED: Refused = Refused(
 );
 
 /// RULING S4: a Postgres server asked for MD5.
-pub const PG_MD5_REFUSED: Refused = Refused(
+pub(crate) const PG_MD5_REFUSED: Refused = Refused(
     "the server asked for MD5 password authentication, which the operator's connection string \
      does not allow: busbar sends only SCRAM-SHA-256 unless `require_auth` allows the weaker \
      method (add `require_auth=md5`, or set the role's password with SCRAM on the server)",
 );
 
 /// The operator's `require_auth` leaves SCRAM-SHA-256 out (libpq's rule).
-pub const PG_SCRAM_REFUSED: Refused = Refused(
+pub(crate) const PG_SCRAM_REFUSED: Refused = Refused(
     "the server asked for SCRAM-SHA-256, which the operator's `require_auth` does not name",
 );
 
