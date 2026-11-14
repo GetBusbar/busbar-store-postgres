@@ -8,7 +8,14 @@ use std::ops::Deref;
 
 use bytes::Bytes;
 use postgres_protocol::message::backend::Message;
-use zeroize::Zeroize;
+
+/// Wipe bytes this buffer still owns: one fill (a memset, not a byte-by-byte volatile loop), kept
+/// observable so the optimiser cannot drop it as a dead store, as `busbar_contract::secure`'s own
+/// hot wipe does.
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
+}
 
 #[derive(Default)]
 struct Allocation {
@@ -44,7 +51,7 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         // Retain the initialized length through erasure. No operation drains or
         // truncates live plaintext, so spare capacity never contains older secrets.
-        self.bytes.as_mut_slice().zeroize();
+        wipe(self.bytes.as_mut_slice());
         #[cfg(test)]
         self.log_erasure();
     }
@@ -95,7 +102,7 @@ impl ReceiveBuffer {
                 // a copy of moved bytes) before shortening, so spare capacity holds no plaintext.
                 let (start, len) = (self.start, self.allocation.bytes.len());
                 self.allocation.bytes.copy_within(start..len, 0);
-                self.allocation.bytes[live..len].zeroize();
+                wipe(&mut self.allocation.bytes[live..len]);
                 self.allocation.bytes.truncate(live);
                 self.start = 0;
             } else {
@@ -115,7 +122,7 @@ impl ReceiveBuffer {
     pub(super) fn consume(&mut self, count: usize) {
         assert!(count <= self.len());
         let end = self.start + count;
-        self.allocation.bytes[self.start..end].zeroize();
+        wipe(&mut self.allocation.bytes[self.start..end]);
         self.start = end;
         if self.start == self.allocation.bytes.len() {
             // Every initialized byte was erased before its length is reset.

@@ -231,7 +231,6 @@ impl<'a, 'b> Columns<'a, 'b> {
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        // busbar:expect(bp::state_scan, reason = "boot: the one-time 1.5.5 upgrade finds a column by name among a historical table's few validated columns")
         let at = self
             .names
             .iter()
