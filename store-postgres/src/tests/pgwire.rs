@@ -380,15 +380,15 @@ fn a_data_row_short_of_its_columns_is_an_error_not_a_panic() {
         type_: Type::TEXT,
     };
     let columns: Arc<[super::Column]> = vec![column("a"), column("b")].into();
-    let mut ranges = Vec::new();
+    let mut fields = 0;
     let mut it = body.ranges();
-    while let Some(r) = it.next().unwrap() {
-        ranges.push(r);
+    while it.next().unwrap().is_some() {
+        fields += 1;
     }
     let row = super::Row {
         columns,
         body,
-        ranges,
+        fields,
     };
     assert_eq!(row.try_get::<_, &str>(0).unwrap(), "ab");
     let e = row.try_get::<_, &str>(1).unwrap_err();
@@ -715,14 +715,14 @@ fn native_row_debug_does_not_expose_cell_bytes() {
     let Message::DataRow(body) = buffer.message().unwrap().unwrap() else {
         panic!("row");
     };
-    let ranges = body.ranges().collect().unwrap();
+    let fields = body.ranges().count().unwrap();
     let row = Row {
         columns: Arc::from([Column {
             name: "secret".into(),
             type_: Type::TEXT,
         }]),
         body,
-        ranges,
+        fields,
     };
     assert_eq!(row.try_get::<_, &str>(0).unwrap(), "private-native-row");
     assert!(!format!("{row:?}").contains("private-native-row"));

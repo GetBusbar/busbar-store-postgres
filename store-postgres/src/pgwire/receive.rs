@@ -158,8 +158,46 @@ impl ReceiveBuffer {
         if self.len() < length {
             return Ok(None);
         }
+        if let Some(fixed) = fixed(&self[..length]) {
+            // The same bytes, parsed from a static copy: no allocation is handed out, and the
+            // received bytes are erased here as a frame's owner would erase them.
+            self.consume(length);
+            return parse_frame(Bytes::from_static(fixed)).map(Some);
+        }
         parse_frame(self.frame(length)).map(Some)
     }
+}
+
+/// Whole frames that carry nothing secret and recur on every statement (completions, the
+/// common command tags, `ReadyForQuery`): parsed from these static copies instead of an owned
+/// allocation each.
+const FIXED: [&[u8]; 18] = [
+    b"1\0\0\0\x04",
+    b"2\0\0\0\x04",
+    b"3\0\0\0\x04",
+    b"n\0\0\0\x04",
+    b"I\0\0\0\x04",
+    b"Z\0\0\0\x05I",
+    b"Z\0\0\0\x05T",
+    b"Z\0\0\0\x05E",
+    b"C\0\0\0\x0dSELECT 0\0",
+    b"C\0\0\0\x0dSELECT 1\0",
+    b"C\0\0\0\x0fINSERT 0 1\0",
+    b"C\0\0\0\x0dDELETE 0\0",
+    b"C\0\0\0\x0dDELETE 1\0",
+    b"C\0\0\0\x0dUPDATE 1\0",
+    b"C\0\0\0\x0aBEGIN\0",
+    b"C\0\0\0\x08SET\0",
+    b"C\0\0\0\x0bCOMMIT\0",
+    b"C\0\0\0\x0dROLLBACK\0",
+];
+
+/// The static copy of `frame`, when it is one of [`FIXED`].
+fn fixed(frame: &[u8]) -> Option<&'static [u8]> {
+    if frame.len() > 16 || !matches!(frame[0], b'1' | b'2' | b'3' | b'n' | b'I' | b'Z' | b'C') {
+        return None;
+    }
+    FIXED.iter().copied().find(|f| *f == frame)
 }
 
 fn parse_frame(bytes: Bytes) -> io::Result<Message> {

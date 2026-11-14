@@ -205,3 +205,57 @@ fn a_mostly_consumed_buffer_compacts_in_place_without_reallocating() {
     assert_eq!(&buffer[10..], &input[..]);
     assert_eq!(buffer.allocation.bytes.len(), 10 + input.len());
 }
+
+/// What a parsed message says, for comparing two parses.
+fn said(m: &Message) -> String {
+    match m {
+        Message::ParseComplete => "ParseComplete".into(),
+        Message::BindComplete => "BindComplete".into(),
+        Message::CloseComplete => "CloseComplete".into(),
+        Message::NoData => "NoData".into(),
+        Message::EmptyQueryResponse => "EmptyQueryResponse".into(),
+        Message::CommandComplete(c) => format!("CommandComplete {}", c.tag().unwrap()),
+        Message::ReadyForQuery(r) => format!("ReadyForQuery {}", r.status()),
+        other => format!("other {:?}", std::mem::discriminant(other)),
+    }
+}
+
+/// Every static frame is a whole, well-formed message, and one received is answered exactly as
+/// its owned parse would answer it, with its bytes erased and the receive allocation kept.
+#[test]
+fn fixed_frames_parse_as_their_owned_copies_and_erase_what_was_received() {
+    for frame in FIXED {
+        let declared = u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize;
+        assert_eq!(declared + 1, frame.len(), "{frame:?}");
+        let owned = Message::parse_owned(Bytes::copy_from_slice(frame)).unwrap();
+        let (mut buffer, log) = observed();
+        buffer.append(frame);
+        buffer.append(b"Z");
+        let capacity = buffer.allocation.bytes.capacity();
+        let fixed = buffer.message().unwrap().unwrap();
+        assert_eq!(said(&owned), said(&fixed), "{frame:?}");
+        assert!(!said(&fixed).starts_with("other"), "{frame:?}");
+        assert_eq!(&buffer[..], b"Z");
+        assert!(buffer.allocation.bytes[..frame.len()]
+            .iter()
+            .all(|b| *b == 0));
+        assert_eq!(buffer.allocation.bytes.capacity(), capacity);
+        drop(buffer);
+        assert!(log.lock().unwrap().iter().all(|e| e.zero));
+    }
+    // Near misses take the owned path and parse (or refuse) exactly as before.
+    for frame in [
+        &b"C\0\0\0\x0dSELECT 2\0"[..],
+        &b"Z\0\0\0\x05X"[..],
+        &b"2\0\0\0\x05\0"[..],
+    ] {
+        let (mut buffer, _) = observed();
+        buffer.append(frame);
+        let owned = Message::parse_owned(Bytes::copy_from_slice(frame)).map(|m| said(&m));
+        let got = buffer.message().map(|m| said(&m.unwrap()));
+        assert_eq!(
+            owned.map_err(|e| e.to_string()),
+            got.map_err(|e| e.to_string())
+        );
+    }
+}
