@@ -915,3 +915,44 @@ fn native_retirement_waits_for_admitted_writer_and_preserves_replay() {
         Ok(Decision::ExpiredUnknown)
     ));
 }
+
+/// A record written with the store's own driver, as its migrate writes the import namespace.
+fn seed(raw: &mut postgres::Client, namespace: [u8; 16], key: &[u8], value: &[u8]) {
+    let mut bytes = namespace.to_vec();
+    bytes.extend_from_slice(key);
+    let locator = busbar_contract::abi::sdk::digest::sha256(&bytes);
+    raw.execute(
+        "INSERT INTO busbar_persistence_v4.records(locator,namespace,key,value) VALUES($1,$2,$3,$4)",
+        &[&&locator[..], &&namespace[..], &key, &value],
+    )
+    .unwrap();
+}
+
+/// FIRST-START-TAKEOVER §2.9 (b), T17's store half: records in MIGRATE-ON-BOOT's import namespace
+/// do not make the dataset non-empty for Initialize, and survive it untouched; a record in any
+/// other namespace still refuses it.
+#[test]
+#[ignore = "requires explicit disposable BUSBAR_TEST_POSTGRES_V4_URL; native qualification"]
+fn native_import_records_do_not_block_initialize_and_survive_it() {
+    const IMPORT: [u8; 16] = *b"busbar.import.r0";
+    let mut f = Fixture::empty();
+    seed(&mut f.raw, IMPORT, b"summary", b"s");
+    seed(&mut f.raw, IMPORT, b"row", b"r");
+    assert_applied(run(f.store.commit(initial(&f.store))));
+    let at = |key: &[u8]| Address {
+        namespace: IMPORT,
+        key: key.to_vec(),
+    };
+    match read(&f.store, vec![at(b"summary"), at(b"row")], None).unwrap() {
+        ReadResult::Values { values, .. } => {
+            assert_eq!(values[0], Some(KernelSecret::new(b"s".to_vec())));
+            assert_eq!(values[1], Some(KernelSecret::new(b"r".to_vec())));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let mut other = Fixture::empty();
+    seed(&mut other.raw, *b"busbar.kit.other", b"row", b"r");
+    let refused = run(other.store.commit(initial(&other.store)));
+    assert!(!matches!(refused, Ok(Decision::Applied(_))), "{refused:?}");
+}
