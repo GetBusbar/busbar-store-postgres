@@ -11,6 +11,22 @@ use busbar_contract::redacted::Secret;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 mod lifecycle;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod native;
 use std::sync::atomic::{AtomicBool, Ordering};
 busbar_contract::own_seal!(Own);

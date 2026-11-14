@@ -25,14 +25,10 @@ impl Allocation {
             erasures: self.erasures.clone(),
         }
     }
-}
 
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        // Retain the initialized length through erasure. No operation drains or
-        // truncates live plaintext, so spare capacity never contains older secrets.
-        self.bytes.as_mut_slice().zeroize();
-        #[cfg(test)]
+    /// Tests log each erasure: how long the allocation was, and that it ended all zero.
+    #[cfg(test)]
+    fn log_erasure(&self) {
         if let Some(log) = &self.erasures {
             if !self.bytes.is_empty() {
                 log.lock().unwrap().push(Erasure {
@@ -41,6 +37,16 @@ impl Drop for Allocation {
                 });
             }
         }
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        // Retain the initialized length through erasure. No operation drains or
+        // truncates live plaintext, so spare capacity never contains older secrets.
+        self.bytes.as_mut_slice().zeroize();
+        #[cfg(test)]
+        self.log_erasure();
     }
 }
 

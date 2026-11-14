@@ -463,7 +463,7 @@ impl State {
                 }
                 None
             };
-            self.inspected = source.clone();
+            self.inspected.clone_from(&source);
             self.live = Some(live);
             return Ok(Inspection {
                 state: if source.is_some() {
