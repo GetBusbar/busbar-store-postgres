@@ -166,8 +166,8 @@ fn observed(row: Row, info: BackendInfo) -> Result<ClockObservation, Failure> {
 // The statements every op runs; one text each, so each is prepared once per connection.
 const LOCK_EXCLUSIVE: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1)";
 const LOCK_SHARED: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)";
-const SET_DURABLE: &str =
-    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on";
+// `begin_sql` already sets READ COMMITTED; setting it again here was a second, idle statement.
+const SET_DURABLE: &str = "SET LOCAL synchronous_commit = on";
 const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
 const BIND: &str = "SELECT singleton,facts FROM busbar_persistence_v4.metadata";
 const NOW: &str = "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint";
@@ -420,9 +420,14 @@ async fn locks(
     }
     Ok(())
 }
+/// Test-only: the round trips the last `begin` took, durability check included.
+#[cfg(test)]
+pub(super) static BEGIN_TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Begin, pin the transaction's durability, and refuse a server that would not keep a commit:
 /// the three statements in one round trip.
 async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
+    #[cfg(test)]
+    let start = crate::pgwire::SENDS.load(std::sync::atomic::Ordering::Relaxed);
     let (tx, mut answers) = s
         .client()
         .transaction_then(&[Stmt::Simple(SET_DURABLE), Stmt::Query(DURABLE, &[])])
@@ -432,6 +437,11 @@ async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
     if !one(&mut answers)?.try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Refused);
     }
+    #[cfg(test)]
+    BEGIN_TURNS.store(
+        crate::pgwire::SENDS.load(std::sync::atomic::Ordering::Relaxed) - start,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(tx)
 }
 /// Whether the database holds a receipt-era (physical_version 1) dataset. Read before any

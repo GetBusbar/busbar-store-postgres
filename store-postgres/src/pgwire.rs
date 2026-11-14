@@ -1425,12 +1425,16 @@ impl Client {
     }
 
     async fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        #[cfg(test)]
+        SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
         self.wire.write_all(bytes).await.map_err(io_err)
     }
 
     /// A whole credential-bearing frame stays inside the SDK through partial writes and Pending.
     async fn send_sealed(&mut self, message: Seal) -> Result<(), Error> {
+        #[cfg(test)]
+        SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
         self.wire.write_sealed(message).await.map_err(io_err)
     }
@@ -2023,6 +2027,10 @@ impl Rows for First {
         *self = Self::default();
     }
 }
+
+/// Test-only: frontend writes, one per round trip's request half (a pipelined batch is one write).
+#[cfg(test)]
+pub(crate) static SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Begin with an explicit isolation level and operation timeouts, independent of DSN defaults.
 #[must_use]
