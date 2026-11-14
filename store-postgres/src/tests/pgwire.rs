@@ -429,7 +429,11 @@ fn a_data_row_short_of_its_columns_is_an_error_not_a_panic() {
         type_: Type::TEXT,
     };
     let columns: Arc<[super::Column]> = vec![column("a"), column("b")].into();
-    let fields = body.ranges().count().unwrap();
+    let mut fields = 0;
+    let mut it = body.ranges();
+    while it.next().unwrap().is_some() {
+        fields += 1;
+    }
     let row = super::Row {
         columns,
         body,
