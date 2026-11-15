@@ -54,9 +54,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "287afb3417d3576390e932759f76aba0b73c3e0c" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
+"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "b37d81c133056fe60a129c5cb165b00024139e8d" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -135,7 +135,7 @@ url = "2"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 zeroize = "1"
-"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "287afb3417d3576390e932759f76aba0b73c3e0c" }
+"busbar-kernel" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "b37d81c133056fe60a129c5cb165b00024139e8d" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
 "tikv-jemalloc-ctl" = "0.6"
@@ -176,3 +176,7 @@ stringprep = { git = "https://github.com/MattJackson/rust-stringprep", rev = "e8
 # same forks busbar's root patches in at the pin (patches apply only at the consuming workspace root).
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
+# JSON: busbar-contract's facade takes sonic-rs with `arbitrary_precision` through busbar's fork
+# (SERDE-NUMBERS r17), and the canonical-JSON fork; the same rows busbar's root patches in at the pin.
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb07c0edc6535df28f7b248dc4f5223" }
+olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
