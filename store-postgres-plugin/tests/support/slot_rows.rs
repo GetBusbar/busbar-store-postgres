@@ -190,6 +190,28 @@ fn settled(admin: &mut postgres::Client, name: &str) -> (i64, i64) {
         last = now;
     }
 }
+/// Sessions opened to the store's database so far: each new connection is a transaction of its own
+/// (diagnostic for the per-commit budget).
+fn sessions(admin: &mut postgres::Client, name: &str) -> i64 {
+    admin
+        .query_one(
+            "SELECT sessions FROM pg_catalog.pg_stat_database WHERE datname=$1",
+            &[&name],
+        )
+        .unwrap()
+        .get(0)
+}
+/// Vacuums and analyzes autovacuum has run in the store's database so far, catalogs included
+/// (one transaction of `store`; diagnostic for the per-commit budget).
+fn autovacuums(store: &mut postgres::Client) -> i64 {
+    store
+        .query_one(
+            "SELECT COALESCE(sum(autovacuum_count + autoanalyze_count), 0)::bigint FROM pg_catalog.pg_stat_all_tables",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+}
 /// Inserted, updated and deleted tuples of the slot table (one transaction of `store`).
 fn slot_tuples(store: &mut postgres::Client) -> (i64, i64, i64) {
     let row = store
@@ -239,18 +261,22 @@ fn hit_path_commit_is_one_transaction_with_one_slot_update_and_no_post_commit_wo
     };
     // First use of the slot creates its row; every later commit is the hit path.
     commit(1);
+    let vacuums_before = autovacuums(&mut store);
     let before = settled(&mut admin, &name);
+    let sessions_before = sessions(&mut admin, &name);
     // This read is the one store-database transaction inside the window besides the commits.
     let tuples_before = slot_tuples(&mut store);
     for seq in 2..=(COMMITS as u64 + 1) {
         commit(seq);
     }
     let after = settled(&mut admin, &name);
+    let sessions_after = sessions(&mut admin, &name);
     let tuples_after = slot_tuples(&mut store);
+    let vacuums_after = autovacuums(&mut store);
     assert_eq!(
         after.0 - before.0,
         COMMITS + 1,
-        "one transaction per hit-path commit and none after it: {before:?} -> {after:?}"
+        "one transaction per hit-path commit and none after it: {before:?} -> {after:?} (sessions {sessions_before} -> {sessions_after}, autovacuum runs {vacuums_before} -> {vacuums_after})"
     );
     assert_eq!(after.1, before.1, "no hit-path commit rolls back");
     assert_eq!(tuples_after.0, tuples_before.0, "a hit inserts no slot row");

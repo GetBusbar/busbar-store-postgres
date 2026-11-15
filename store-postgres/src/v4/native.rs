@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use crate::pgwire::{Answer, Param, Row, Stmt, Transaction};
+use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Stmt, Transaction};
 use busbar_contract::abi::sdk::store::v4::backend::CommitSlot;
 use busbar_contract::abi::sdk::store::v4::metadata;
 /// Physical format: records plus one row per (writer, slot) (STORE-TRANSACTIONS §2.6).
@@ -95,67 +95,162 @@ const RECORD: &str = "UPDATE busbar_persistence_v4.slots SET seq=$3,fp=$4,verdic
 const CLOSE_SLOTS: &str = "DELETE FROM busbar_persistence_v4.slots WHERE writer=$1";
 const SCAN: &str = "SELECT key,value FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND ($3::bool=false OR key>$4) ORDER BY key LIMIT $5";
 
-/// A pipeline's answers ([`crate::pgwire::Client::pipeline`]), read in statement order.
-type Answers = std::vec::IntoIter<Answer>;
-/// The next answer, as `Transaction::query`/`execute` would have returned it.
-fn next(answers: &mut Answers) -> Result<(Vec<Row>, u64), Failure> {
-    answers.next().ok_or(Failure::Unavailable)?.map_err(db)
+/// The next answer of the op's last pipeline ([`crate::pgwire::Client::pipeline`]), as
+/// `Transaction::query`/`execute` would have returned it: how many rows it carries (taken with
+/// `Transaction::row`) and how many rows it affected.
+fn next(tx: &mut Transaction<'_>) -> Result<(usize, u64), Failure> {
+    tx.answer().ok_or(Failure::Unavailable)?.map_err(db)
 }
 /// The next answer's one row, as `Transaction::query_one` would have returned it.
-fn one(answers: &mut Answers) -> Result<Row, Failure> {
-    let (mut rows, _) = next(answers)?;
-    match (rows.pop(), rows.is_empty()) {
-        (Some(row), true) => Ok(row),
+fn one(tx: &mut Transaction<'_>) -> Result<Row, Failure> {
+    match next(tx)?.0 {
+        1 => tx.row().ok_or(Failure::Unavailable),
         _ => Err(Failure::Unavailable),
     }
 }
 /// The next answer's row, if one, as `Transaction::query_opt` would have returned it.
-fn opt(answers: &mut Answers) -> Result<Option<Row>, Failure> {
-    let (mut rows, _) = next(answers)?;
-    match (rows.pop(), rows.is_empty()) {
-        (row, true) => Ok(row),
+fn opt(tx: &mut Transaction<'_>) -> Result<Option<Row>, Failure> {
+    match next(tx)?.0 {
+        0 => Ok(None),
+        1 => tx.row().ok_or(Failure::Unavailable).map(Some),
         _ => Err(Failure::Unavailable),
     }
 }
+/// A read's answer list, allocated once at its exact size (an allocation failure is overload).
+fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
+    Ok(v)
+}
+/// One statement an op pipelines. Its parameters are the op's own data, borrowed, or made when
+/// the statement is encoded (a record's locator digest, a generation's bytes), so a pipeline is
+/// built lazily from the op's request and never collected.
+#[derive(Clone, Copy)]
+enum Q<'a> {
+    /// An advisory transaction lock: exclusive or shared, and its key.
+    Lock(bool, i64),
+    /// The dataset binding ([`BIND`]).
+    Bind,
+    /// The server clock ([`NOW`]).
+    Now,
+    /// The record at an address, share-locked or not ([`GET`], [`GET_SHARE`]).
+    Get(At<'a>, bool),
+    /// A writer's slot row, locked ([`SLOT_ROW`]).
+    SlotRow([u8; 16], i32),
+    /// One page of a namespace ([`SCAN`]).
+    Scan {
+        namespace: &'a [u8],
+        prefix: &'a [u8],
+        resume: bool,
+        after: &'a [u8],
+        limit: i64,
+    },
+    /// An upsert of a record's value ([`PUT`]).
+    Put(At<'a>, &'a [u8]),
+    /// A namespace's generation record set to its advance ([`PUT`]).
+    Advance(&'a [u8; 16], [u8; 8]),
+    /// The removal of a record ([`DELETE`]).
+    Delete(At<'a>),
+    /// The removal of a key range ([`DELETE_RANGE`]): namespace, prefix, exact key length.
+    DeleteRange(&'a [u8; 16], &'a [u8], u64),
+    /// The Applied verdict in the locked slot row ([`RECORD`]).
+    Record {
+        writer: &'a [u8; 16],
+        slot: i32,
+        seq: i64,
+        fp: &'a [u8; 32],
+        verdict: i16,
+        observed: i64,
+    },
+    /// The removal of a closed writer's slot rows ([`CLOSE_SLOTS`]).
+    CloseSlots([u8; 16]),
+}
+impl Params for Q<'_> {
+    fn count(&self) -> usize {
+        match self {
+            Self::Bind | Self::Now => 0,
+            Self::Lock(..) | Self::Get(..) | Self::CloseSlots(_) => 1,
+            Self::SlotRow(..) => 2,
+            Self::Delete(_) | Self::DeleteRange(..) => 3,
+            Self::Put(..) | Self::Advance(..) => 4,
+            Self::Scan { .. } => 5,
+            Self::Record { .. } => 6,
+        }
+    }
+    fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
+        match (*self, k) {
+            (Self::Bind | Self::Now, _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Lock(_, key), _) => to(&key),
+            (Self::Get(at, _) | Self::Put(at, _) | Self::Delete(at), 0) => {
+                let digest = locator(at);
+                to(&&digest[..])
+            }
+            (Self::Get(..), _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Put(at, _) | Self::Delete(at), 1) => to(&&at.namespace[..]),
+            (Self::Put(at, _) | Self::Delete(at), 2) => to(&at.key),
+            (Self::Put(_, value), _) => to(&value),
+            (Self::Delete(_), _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Advance(ns, _), 0) => {
+                let digest = locator(At::generation(ns));
+                to(&&digest[..])
+            }
+            (Self::Advance(..), 1) => to(&&control::GENERATION_NAMESPACE.0[..]),
+            (Self::Advance(ns, _), 2) => to(&&ns[..]),
+            (Self::Advance(_, generation), _) => to(&&generation[..]),
+            (Self::SlotRow(writer, _), 0) => to(&&writer[..]),
+            (Self::SlotRow(_, slot), _) => to(&slot),
+            (Self::Scan { namespace, .. }, 0) => to(&namespace),
+            (Self::Scan { prefix, .. }, 1) => to(&prefix),
+            (Self::Scan { resume, .. }, 2) => to(&resume),
+            (Self::Scan { after, .. }, 3) => to(&after),
+            (Self::Scan { limit, .. }, _) => to(&limit),
+            (Self::DeleteRange(namespace, _, _), 0) => to(&&namespace[..]),
+            (Self::DeleteRange(_, prefix, _), 1) => to(&prefix),
+            (Self::DeleteRange(_, _, length), _) => {
+                let (text, n) = length_text(&length)?;
+                to(&std::str::from_utf8(&text[..n])?)
+            }
+            (Self::Record { writer, .. }, 0) => to(&&writer[..]),
+            (Self::Record { slot, .. }, 1) => to(&slot),
+            (Self::Record { seq, .. }, 2) => to(&seq),
+            (Self::Record { fp, .. }, 3) => to(&&fp[..]),
+            (Self::Record { verdict, .. }, 4) => to(&verdict),
+            (Self::Record { observed, .. }, _) => to(&observed),
+            (Self::CloseSlots(writer), _) => to(&&writer[..]),
+        }
+    }
+}
+impl Query for Q<'_> {
+    fn sql(&self) -> Sql {
+        Sql::Bound(match self {
+            Self::Lock(true, _) => LOCK_EXCLUSIVE,
+            Self::Lock(false, _) => LOCK_SHARED,
+            Self::Bind => BIND,
+            Self::Now => NOW,
+            Self::Get(_, false) => GET,
+            Self::Get(_, true) => GET_SHARE,
+            Self::SlotRow(..) => SLOT_ROW,
+            Self::Scan { .. } => SCAN,
+            Self::Put(..) | Self::Advance(..) => PUT,
+            Self::Delete(_) => DELETE,
+            Self::DeleteRange(..) => DELETE_RANGE,
+            Self::Record { .. } => RECORD,
+            Self::CloseSlots(_) => CLOSE_SLOTS,
+        })
+    }
+}
 /// The advisory locks a plan takes, gate first, in key order.
-fn lock_keys(exclusive_gate: bool, plan: &LockPlan) -> Vec<(i64, bool)> {
-    let mut keys = Vec::with_capacity(plan.0.len() + 1);
-    keys.push((GLOBAL_GATE, exclusive_gate));
-    keys.extend(plan.0.iter().map(|(&k, &e)| (k, e)));
-    keys
-}
-/// Each lock key as its statement's one parameter ([`lock_stmt`]).
-fn lock_params(keys: &[(i64, bool)]) -> Vec<[Param<'_>; 1]> {
-    let mut params = Vec::with_capacity(keys.len());
-    params.extend(keys.iter().map(|(k, _)| [k as Param]));
-    params
-}
-/// Each record digest's bytes, borrowed (a `bytea` parameter is a byte slice).
-fn digest_slices(digests: &[[u8; 32]]) -> Vec<&[u8]> {
-    let mut slices = Vec::with_capacity(digests.len());
-    slices.extend(digests.iter().map(|d| &d[..]));
-    slices
-}
-/// Each borrowed digest as its read's one parameter.
-fn digest_params<'a>(digests: &'a [&'a [u8]]) -> Vec<[Param<'a>; 1]> {
-    let mut params = Vec::with_capacity(digests.len());
-    params.extend(digests.iter().map(|d| [d as Param]));
-    params
-}
-fn lock_stmt<'a>(exclusive: bool, key: &'a [Param<'a>; 1]) -> Stmt<'a> {
-    Stmt::Query(
-        if exclusive {
-            LOCK_EXCLUSIVE
-        } else {
-            LOCK_SHARED
-        },
-        key,
+fn lock_stmts<'a>(exclusive_gate: bool, plan: &'a LockPlan) -> impl Iterator<Item = Q<'a>> + 'a {
+    std::iter::once(Q::Lock(exclusive_gate, GLOBAL_GATE)).chain(
+        plan.0
+            .iter()
+            .map(|(&key, &exclusive)| Q::Lock(exclusive, key)),
     )
 }
-/// Every lock's answer, in order ([`locks`]).
-fn locked(answers: &mut Answers, keys: &[(i64, bool)]) -> Result<(), Failure> {
-    for _ in keys {
-        one(answers)?;
+/// Every lock's answer, in order ([`lock_stmts`]).
+fn locked(tx: &mut Transaction<'_>, plan: &LockPlan) -> Result<(), Failure> {
+    for _ in 0..=plan.0.len() {
+        one(tx)?;
     }
     Ok(())
 }
@@ -188,12 +283,16 @@ fn same_address(row: &Row, a: At<'_>) -> Result<(), Failure> {
     }
     Ok(())
 }
-/// The judgement of the metadata the server answered: this very dataset.
-fn bound(rows: &[Row], info: BackendInfo) -> Result<(), Failure> {
-    if rows.len() != 1 || !rows[0].try_get::<_, bool>(0).map_err(db)? {
+/// The judgement of the metadata the server answered (the next answer): this very dataset.
+fn bound(tx: &mut Transaction<'_>, info: BackendInfo) -> Result<(), Failure> {
+    if next(tx)?.0 != 1 {
         return Err(Failure::Corrupt);
     }
-    let facts: &[u8] = rows[0].try_get(1).map_err(db)?;
+    let row = tx.row().ok_or(Failure::Unavailable)?;
+    if !row.try_get::<_, bool>(0).map_err(db)? {
+        return Err(Failure::Corrupt);
+    }
+    let facts: &[u8] = row.try_get(1).map_err(db)?;
     if metadata::decode(facts).map_err(|_| Failure::Corrupt)? != info {
         return Err(Failure::Corrupt);
     }
@@ -225,30 +324,18 @@ fn generation_of(value: Option<Secret<Vec<u8>, Own>>) -> Result<u64, Failure> {
 /// Reads sent ahead ([`crate::pgwire::Client::pipeline`]) for the [`get`]s an op is expected to
 /// make, in the order it makes them. A get that is not the next one expected runs on its own
 /// (and every later get does too), so a mistaken expectation costs only time.
-struct Prefetched<'a> {
-    expected: std::vec::IntoIter<Expected<'a>>,
-    answers: Answers,
+struct Prefetched<I: Iterator> {
+    expected: std::iter::Peekable<I>,
+    /// A get missed the expectation: the answers sent ahead were dropped.
+    missed: bool,
 }
-/// A get a [`Prefetched`] pipeline sent ahead: an address the op holds, or a generation record.
-#[derive(Clone, Copy)]
-enum Expected<'a> {
-    At(&'a Address),
-    Generation([u8; 16]),
-}
-impl Expected<'_> {
-    /// The address the get reads.
-    fn at(&self) -> At<'_> {
-        match self {
-            Self::At(a) => At::from(*a),
-            Self::Generation(ns) => At::generation(ns),
+impl<'e, I: Iterator<Item = At<'e>>> Prefetched<I> {
+    fn new(expected: I) -> Self {
+        Self {
+            expected: expected.peekable(),
+            missed: false,
         }
     }
-    fn is(&self, a: At<'_>) -> bool {
-        let at = self.at();
-        at.namespace == a.namespace && at.key == a.key
-    }
-}
-impl Prefetched<'_> {
     /// [`get`] of `a` without share, from the pipeline when it is the next one sent ahead.
     async fn get(
         &mut self,
@@ -258,14 +345,19 @@ impl Prefetched<'_> {
         if !queried(a) {
             return Ok(None);
         }
-        if self.expected.as_slice().first().is_some_and(|e| e.is(a)) {
-            self.expected.next();
-            return fetched(opt(&mut self.answers)?, a);
+        if !self.missed && self.expected.next_if(|e| same(*e, a)).is_some() {
+            return fetched(opt(tx)?, a);
         }
-        self.expected = Vec::new().into_iter();
-        self.answers = Vec::new().into_iter();
+        if !self.missed {
+            self.missed = true;
+            tx.forget_answers();
+        }
         get(tx, a, false).await
     }
+}
+/// Whether two addresses are the same.
+fn same(x: At<'_>, y: At<'_>) -> bool {
+    x.namespace == y.namespace && x.key == y.key
 }
 // This database-local key space is reserved for the canonical v4 adapter.
 // Gate sorts before every nonnegative namespace hash. Hash collisions only add
@@ -340,13 +432,13 @@ pub(super) static BEGIN_TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
     #[cfg(test)]
     let start = crate::pgwire::SENDS.load(std::sync::atomic::Ordering::Relaxed);
-    let (tx, mut answers) = s
+    let mut tx = s
         .client()
-        .transaction_then(&[Stmt::Simple(SET_DURABLE), Stmt::Query(DURABLE, &[])])
+        .transaction_then([Stmt::Simple(SET_DURABLE), Stmt::Query(DURABLE, &[])])
         .await
         .map_err(db)?;
-    next(&mut answers)?;
-    if !one(&mut answers)?.try_get::<_, bool>(0).map_err(db)? {
+    next(&mut tx)?;
+    if !one(&mut tx)?.try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Refused);
     }
     #[cfg(test)]
@@ -541,20 +633,12 @@ pub(super) async fn clock(
     }
     let mut tx = begin(s).await?;
     // The gate, the binding and the clock: one round trip.
-    let keys = lock_keys(false, &LockPlan::default());
-    let key_params = lock_params(&keys);
-    let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 2);
-    stmts.extend(
-        keys.iter()
-            .zip(&key_params)
-            .map(|((_, e), k)| lock_stmt(*e, k)),
-    );
-    stmts.push(Stmt::Query(BIND, &[]));
-    stmts.push(Stmt::Query(NOW, &[]));
-    let mut answers = tx.pipeline(&stmts).await.into_iter();
-    locked(&mut answers, &keys)?;
-    bound(&next(&mut answers)?.0, info)?;
-    let answer = observed(&one(&mut answers)?, info)?;
+    let plan = LockPlan::default();
+    tx.pipeline(lock_stmts(false, &plan).chain([Q::Bind, Q::Now]))
+        .await;
+    locked(&mut tx, &plan)?;
+    bound(&mut tx, info)?;
+    let answer = observed(&one(&mut tx)?, info)?;
     tx.commit().await.map_err(db)?;
     Ok(answer)
 }
@@ -571,49 +655,35 @@ pub(super) async fn read(
     for address in &r.addresses {
         plan.address(address);
     }
-    let keys = lock_keys(false, &plan);
     // The locks, the binding, the clock and (with no time guard to judge first) every value:
     // one round trip. The reads take no lock, so one sent ahead of a refusal changes nothing.
-    let mut digests: Vec<[u8; 32]> = Vec::with_capacity(r.addresses.len());
-    digests.extend(
+    let guarded = r.time.is_some();
+    let gets = || {
         r.addresses
             .iter()
-            .filter(|a| queried(At::from(*a)))
-            .map(locator),
-    );
-    let digest_values = digest_slices(&digests);
-    let get_params = digest_params(&digest_values);
-    let gets = || get_params.iter().map(|p| Stmt::Query(GET, p));
-    let key_params = lock_params(&keys);
-    let guarded = r.time.is_some();
-    let mut stmts: Vec<Stmt> =
-        Vec::with_capacity(keys.len() + 2 + if guarded { 0 } else { get_params.len() });
-    stmts.extend(
-        keys.iter()
-            .zip(&key_params)
-            .map(|((_, e), k)| lock_stmt(*e, k)),
-    );
-    stmts.push(Stmt::Query(BIND, &[]));
-    stmts.push(Stmt::Query(NOW, &[]));
-    if !guarded {
-        stmts.extend(gets());
-    }
-    let mut answers = tx.pipeline(&stmts).await.into_iter();
-    locked(&mut answers, &keys)?;
-    bound(&next(&mut answers)?.0, info)?;
-    let now = observed(&one(&mut answers)?, info)?;
+            .map(At::from)
+            .filter(|a| queried(*a))
+            .map(|a| Q::Get(a, false))
+    };
+    tx.pipeline(
+        lock_stmts(false, &plan)
+            .chain([Q::Bind, Q::Now])
+            .chain(gets().filter(|_| !guarded)),
+    )
+    .await;
+    locked(&mut tx, &plan)?;
+    bound(&mut tx, info)?;
+    let now = observed(&one(&mut tx)?, info)?;
     let result = if r.time.is_some_and(|t| !t.permits(now.unix_seconds)) {
         ReadResult::TimeGuardFailed { observed_at: now }
     } else {
         if guarded {
-            let mut stmts: Vec<Stmt> = Vec::with_capacity(get_params.len());
-            stmts.extend(gets());
-            answers = tx.pipeline(&stmts).await.into_iter();
+            tx.pipeline(gets()).await;
         }
-        let mut values = Vec::with_capacity(r.addresses.len());
+        let mut values = reserve(r.addresses.len())?;
         for a in &r.addresses {
             values.push(if queried(a.into()) {
-                fetched(opt(&mut answers)?, a.into())?
+                fetched(opt(&mut tx)?, a.into())?
             } else {
                 None
             })
@@ -637,45 +707,40 @@ pub(super) async fn scan(
     let mut tx = begin(s).await?;
     let mut plan = LockPlan::default();
     plan.namespace(r.namespace.0, false);
-    let keys = lock_keys(r.namespace == control::GENERATION_NAMESPACE, &plan);
     // The locks, the binding, the generation and the page: one round trip. The page is a read
     // that takes no lock, so one sent ahead of a stale refusal changes nothing.
     let generation_at = At::generation(&r.namespace.0);
-    let generation_digest = locator(generation_at);
-    let generation_digest: &[u8] = &generation_digest;
     // Raw bytea ordering, independent of the fixed-width indexed point locator.
-    let row_limit = i64::try_from(r.max_items.saturating_add(1)).unwrap_or(i64::MAX);
-    let namespace: &[u8] = &r.namespace.0[..];
-    let prefix: &[u8] = &r.prefix[..];
-    let resume = r.after.is_some();
-    let after: &[u8] = r.after.as_deref().unwrap_or_default();
-    let page_params: [Param; 5] = [&namespace, &prefix, &resume, &after, &row_limit];
-    let key_params = lock_params(&keys);
-    let generation_params: [Param; 1] = [&generation_digest];
-    let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 3);
-    stmts.extend(
-        keys.iter()
-            .zip(&key_params)
-            .map(|((_, e), k)| lock_stmt(*e, k)),
-    );
-    stmts.push(Stmt::Query(BIND, &[]));
-    stmts.push(Stmt::Query(GET, &generation_params));
-    stmts.push(Stmt::Query(SCAN, &page_params));
-    let mut answers = tx.pipeline(&stmts).await.into_iter();
-    locked(&mut answers, &keys)?;
-    bound(&next(&mut answers)?.0, info)?;
-    let generation = generation_of(fetched(opt(&mut answers)?, generation_at)?)?;
+    let page_query = Q::Scan {
+        namespace: &r.namespace.0[..],
+        prefix: &r.prefix[..],
+        resume: r.after.is_some(),
+        after: r.after.as_deref().unwrap_or_default(),
+        limit: i64::try_from(r.max_items.saturating_add(1)).unwrap_or(i64::MAX),
+    };
+    tx.pipeline(
+        lock_stmts(r.namespace == control::GENERATION_NAMESPACE, &plan).chain([
+            Q::Bind,
+            Q::Get(generation_at, false),
+            page_query,
+        ]),
+    )
+    .await;
+    locked(&mut tx, &plan)?;
+    bound(&mut tx, info)?;
+    let generation = generation_of(fetched(opt(&mut tx)?, generation_at)?)?;
     if !r.allow_change && r.generation.is_some_and(|g| g != generation) {
         return Err(Failure::StaleScan);
     }
-    let rows = next(&mut answers)?.0;
+    let (rows, _) = next(&mut tx)?;
     let mut page = Page {
         generation,
         rows: Vec::new(),
         next: None,
     };
     let mut used = 0usize;
-    for row in rows {
+    for _ in 0..rows {
+        let row = tx.row().ok_or(Failure::Unavailable)?;
         let key: Vec<u8> = row.try_get(0).map_err(db)?;
         let value = held(row.try_get(1).map_err(db)?);
         let size = key
@@ -818,31 +883,19 @@ pub(super) async fn commit(
     let mut tx = begin(s).await?;
     let plan = LockPlan::candidate(c);
     let initialization = control::initialization(&prepared, info.dataset);
-    let keys = lock_keys(initialization, &plan);
     // The locks, the binding and (for a slotted send) the locked slot row: one round trip.
-    let current = {
-        let key_params = lock_params(&keys);
-        let writer_bytes: &[u8] = &writer_id[..];
-        let index = row.map_or(0, |(index, _)| index);
-        let slot_params: [Param; 2] = [&writer_bytes, &index];
-        let mut stmts: Vec<Stmt> = Vec::with_capacity(keys.len() + 2);
-        stmts.extend(
-            keys.iter()
-                .zip(&key_params)
-                .map(|((_, e), k)| lock_stmt(*e, k)),
-        );
-        stmts.push(Stmt::Query(BIND, &[]));
-        if row.is_some() {
-            stmts.push(Stmt::Query(SLOT_ROW, &slot_params));
-        }
-        let mut answers = tx.pipeline(&stmts).await.into_iter();
-        locked(&mut answers, &keys)?;
-        bound(&next(&mut answers)?.0, info)?;
-        if row.is_some() {
-            locked_slot(opt(&mut answers)?)?
-        } else {
-            None
-        }
+    tx.pipeline(
+        lock_stmts(initialization, &plan)
+            .chain([Q::Bind])
+            .chain(row.map(|(index, _)| Q::SlotRow(writer_id, index))),
+    )
+    .await;
+    locked(&mut tx, &plan)?;
+    bound(&mut tx, info)?;
+    let current = if row.is_some() {
+        locked_slot(opt(&mut tx)?)?
+    } else {
+        None
     };
     // Steps 1-3: the slot row precedes fences. A missing row counts as seq 0.
     if let Some((index, _)) = row {
@@ -893,43 +946,15 @@ pub(super) async fn commit(
     // of a refusal changes nothing.
     // Only the gets [`get`] sends to the server are expected (a malformed generation key is
     // answered without one).
-    let mut expected: Vec<Expected> = Vec::with_capacity(c.predicates.len() + c.mutations.len());
-    expected.extend(
-        c.predicates
-            .iter()
-            .filter(|p| queried(At::from(&p.address)))
-            .map(|p| Expected::At(&p.address)),
-    );
     let mut affected = BTreeSet::new();
     for m in &c.mutations {
-        match m {
-            Mutation::Put { address, .. } if address.namespace == control::NAMESPACE.0 => {
-                if queried(At::from(address)) {
-                    expected.push(Expected::At(address));
-                }
-                affected.insert(address.namespace);
-            }
-            Mutation::Put { address, .. } | Mutation::Delete(address) => {
-                affected.insert(address.namespace);
-            }
-            Mutation::DeleteRange { namespace, .. } => {
-                affected.insert(namespace.0);
-            }
-        }
+        affected.insert(match m {
+            Mutation::Put { address, .. } | Mutation::Delete(address) => address.namespace,
+            Mutation::DeleteRange { namespace, .. } => namespace.0,
+        });
     }
-    expected.extend(affected.iter().map(|ns| Expected::Generation(*ns)));
-    let mut expected_digests: Vec<[u8; 32]> = Vec::with_capacity(expected.len());
-    expected_digests.extend(expected.iter().map(|e| locator(e.at())));
-    let digest_values = digest_slices(&expected_digests);
-    let get_params = digest_params(&digest_values);
-    // The control rows' locators live as long as the reads they are pipelined with.
-    let root_digest = locator(root_at);
-    let writer_digest = locator(writer_at);
-    let (root_digest, writer_digest): (&[u8], &[u8]) = (&root_digest, &writer_digest);
-    let (root_params, writer_params): ([Param; 1], [Param; 1]) = ([&root_digest], [&writer_digest]);
-    let reads = || {
-        std::iter::once(Stmt::Query(NOW, &[])).chain(get_params.iter().map(|p| Stmt::Query(GET, p)))
-    };
+    let reads =
+        || std::iter::once(Q::Now).chain(expected_gets(c, &affected).map(|a| Q::Get(a, false)));
     let (root, writer, initializing, ahead) = if initialization {
         let root = get(&mut tx, root_at, true).await?;
         let initializing = if root.is_none() {
@@ -951,17 +976,18 @@ pub(super) async fn commit(
             false
         };
         let writer = get(&mut tx, writer_at, true).await?;
-        (root, writer, initializing, None)
+        (root, writer, initializing, false)
     } else {
         // Both control rows, share-locked in the same order, then the reads: one round trip.
-        let mut stmts: Vec<Stmt> = Vec::with_capacity(get_params.len() + 3);
-        stmts.push(Stmt::Query(GET_SHARE, &root_params));
-        stmts.push(Stmt::Query(GET_SHARE, &writer_params));
-        stmts.extend(reads());
-        let mut answers = tx.pipeline(&stmts).await.into_iter();
-        let root = fetched(opt(&mut answers)?, root_at)?;
-        let writer = fetched(opt(&mut answers)?, writer_at)?;
-        (root, writer, false, Some(answers))
+        tx.pipeline(
+            [Q::Get(root_at, true), Q::Get(writer_at, true)]
+                .into_iter()
+                .chain(reads()),
+        )
+        .await;
+        let root = fetched(opt(&mut tx)?, root_at)?;
+        let writer = fetched(opt(&mut tx)?, writer_at)?;
+        (root, writer, false, true)
     };
     if !initializing {
         let admitted = match (root.as_ref(), writer.as_ref()) {
@@ -990,9 +1016,10 @@ pub(super) async fn commit(
             }
         };
         if !admitted {
-            let observed_at = match ahead {
-                Some(mut answers) => observed(&one(&mut answers)?, info)?,
-                None => observation(&mut tx, info).await?,
+            let observed_at = if ahead {
+                observed(&one(&mut tx)?, info)?
+            } else {
+                observation(&mut tx, info).await?
             };
             return Ok(Committed {
                 observed_at,
@@ -1000,22 +1027,14 @@ pub(super) async fn commit(
             });
         }
     }
-    let mut answers = match ahead {
-        Some(answers) => answers,
-        None => {
-            let mut stmts: Vec<Stmt> = Vec::with_capacity(get_params.len() + 1);
-            stmts.extend(reads());
-            tx.pipeline(&stmts).await.into_iter()
-        }
-    };
+    if !ahead {
+        tx.pipeline(reads()).await;
+    }
     // Share locks survive until COMMIT. A closing writer transition must wait for these
     // admitted transactions before it deletes the writer's slot rows.
     // Step 5: time guard, then predicates; every evaluated verdict is recorded (step 6).
-    let observed_at = observed(&one(&mut answers)?, info)?;
-    let mut ahead = Prefetched {
-        expected: expected.into_iter(),
-        answers,
-    };
+    let observed_at = observed(&one(&mut tx)?, info)?;
+    let mut prefetched = Prefetched::new(expected_gets(c, &affected));
     if c.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
         return evaluated(
             tx,
@@ -1029,7 +1048,7 @@ pub(super) async fn commit(
         .await;
     }
     for p in &c.predicates {
-        let value = ahead.get(&mut tx, (&p.address).into()).await?;
+        let value = prefetched.get(&mut tx, (&p.address).into()).await?;
         let matches = match (&p.expected, value.as_ref()) {
             (ExpectedValue::Absent, None) => true,
             (ExpectedValue::Exact(expected), Some(actual)) => {
@@ -1052,8 +1071,6 @@ pub(super) async fn commit(
     }
     // Each touched namespace, and (filled below) the generation its commit advances to.
     let mut namespaces = BTreeMap::new();
-    // Step 7: writers this transaction closes (retired_through == admitted_through).
-    let mut closed = Vec::new();
     for m in &c.mutations {
         let namespace = match m {
             Mutation::Put { address, .. } | Mutation::Delete(address) => address.namespace,
@@ -1072,7 +1089,7 @@ pub(super) async fn commit(
                 .iter()
                 .find(|p| p.address == *address)
                 .ok_or(Failure::Refused)?;
-            let previous = ahead.get(&mut tx, address.into()).await?;
+            let previous = prefetched.get(&mut tx, address.into()).await?;
             match (&p.expected, previous.as_ref()) {
                 (ExpectedValue::Absent, None) => {}
                 (ExpectedValue::Exact(e), Some(a))
@@ -1089,31 +1106,23 @@ pub(super) async fn commit(
                     value.expose_own(&Own::here()),
                 )?;
             }
-            if let control::Key::Writer(id) = key {
-                if control::Writer::decode(value.expose_own(&Own::here()))
-                    .is_some_and(|w| w.retired_through == w.admitted_through)
-                {
-                    closed.push(id);
-                }
-            }
         }
         namespaces.insert(namespace, 0);
     }
     // Namespace-exclusive transaction locks stabilize predicates and ranges,
     // including absence, and protect every affected generation through COMMIT.
     for (ns, advance) in &mut namespaces {
-        *advance = generation_of(ahead.get(&mut tx, At::generation(ns)).await?)?
+        *advance = generation_of(prefetched.get(&mut tx, At::generation(ns)).await?)?
             .checked_add(1)
             .ok_or(Failure::Refused)?;
     }
-    drop(ahead);
     let applied = Recorded {
         writer: writer_id,
         row,
         fp,
         observed_at,
     };
-    write_effects(&mut tx, &prepared, &namespaces, &applied, &closed).await?;
+    write_effects(&mut tx, &prepared, &namespaces, &applied).await?;
     tx.commit().await.map_err(|_| Failure::Unknown)?;
     Ok(Committed {
         observed_at,
@@ -1127,24 +1136,62 @@ struct Recorded {
     fp: [u8; 32],
     observed_at: ClockObservation,
 }
-/// One mutation statement's parameter.
-enum Value<'a> {
-    Bytes(&'a [u8]),
-    Text(&'a str),
-    Int2(i16),
-    Int4(i32),
-    Int8(i64),
-}
 /// A key length as the text `$3::text` takes, written into a stack buffer: the buffer and how
 /// much of it the text fills.
-fn length_text(n: &impl std::fmt::Display) -> Result<([u8; 20], usize), Failure> {
+fn length_text(n: &impl std::fmt::Display) -> Result<([u8; 20], usize), std::io::Error> {
     let mut text = [0u8; 20];
     let free = {
         let mut out = &mut text[..];
-        std::io::Write::write_fmt(&mut out, format_args!("{n}")).map_err(|_| Failure::Refused)?;
+        std::io::Write::write_fmt(&mut out, format_args!("{n}"))?;
         out.len()
     };
     Ok((text, 20 - free))
+}
+/// The writer a mutation closes (step 7): a control-namespace writer record whose
+/// retired_through reached its admitted_through.
+fn closed_writer(m: &Mutation<Own>) -> Option<[u8; 16]> {
+    let Mutation::Put { address, value } = m else {
+        return None;
+    };
+    if address.namespace != control::NAMESPACE.0 {
+        return None;
+    }
+    let control::Key::Writer(id) = control::Key::decode(&address.key)? else {
+        return None;
+    };
+    control::Writer::decode(value.expose_own(&Own::here()))
+        .is_some_and(|w| w.retired_through == w.admitted_through)
+        .then_some(id)
+}
+/// The gets [`commit`]'s checks make, in the order they make them: every predicate, then every
+/// replaced control record (each only when [`get`] asks the server for it), then each affected
+/// namespace's generation.
+fn expected_gets<'a>(
+    c: &'a Candidate<Own>,
+    affected: &'a BTreeSet<[u8; 16]>,
+) -> impl Iterator<Item = At<'a>> + 'a {
+    c.predicates
+        .iter()
+        .map(|p| At::from(&p.address))
+        .chain(c.mutations.iter().filter_map(|m| match m {
+            Mutation::Put { address, .. } if address.namespace == control::NAMESPACE.0 => {
+                Some(At::from(address))
+            }
+            _ => None,
+        }))
+        .filter(|a| queried(*a))
+        .chain(affected.iter().map(At::generation))
+}
+/// A put's answers: the full address the server holds, then the one row the upsert wrote.
+fn put_answered(tx: &mut Transaction<'_>, a: At<'_>) -> Result<(), Failure> {
+    // Verify full address even for a digest conflict: never overwrite a collision.
+    if queried(a) {
+        verified(opt(tx)?, a)?;
+    }
+    if next(tx)?.1 != 1 {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
 }
 /// Every effect of an admitted candidate, in the order the candidate lists them, then the
 /// generation advances, the slot row's Applied verdict and the closed writers' slot rows: one
@@ -1157,164 +1204,84 @@ async fn write_effects(
     prepared: &PreparedCandidate<Own>,
     advances: &BTreeMap<[u8; 16], u64>,
     slot: &Recorded,
-    closed: &[[u8; 16]],
 ) -> Result<(), Failure> {
     let c = prepared.candidate();
-    let mut generations: Vec<(At, [u8; 8])> = Vec::with_capacity(advances.len());
-    generations.extend(
-        advances
-            .iter()
-            .map(|(ns, g)| (At::generation(ns), g.to_le_bytes())),
-    );
-    let mut digests: Vec<[u8; 32]> = Vec::with_capacity(c.mutations.len() + generations.len());
-    digests.extend(
-        c.mutations
-            .iter()
-            .filter_map(|m| match m {
-                Mutation::Put { address, .. } | Mutation::Delete(address) => Some(locator(address)),
-                Mutation::DeleteRange { .. } => None,
-            })
-            .chain(generations.iter().map(|(a, _)| locator(*a))),
-    );
-    let mut lengths: Vec<([u8; 20], usize)> = Vec::with_capacity(c.mutations.len());
-    for m in &c.mutations {
-        if let Mutation::DeleteRange {
-            exact_key_length, ..
-        } = m
-        {
-            lengths.push(length_text(exact_key_length)?);
-        }
-    }
-    // Every statement's parameters, flat, and each statement's text and parameter count.
-    let mut values: Vec<Value> = Vec::new();
-    let mut shapes: Vec<(&str, usize)> = Vec::new();
-    let mut digest = digests.iter();
-    let mut length = lengths.iter();
-    for m in &c.mutations {
-        match m {
-            Mutation::Put { address, value } => {
-                let d = &digest.next().ok_or(Failure::Corrupt)?[..];
-                if queried(address.into()) {
-                    values.push(Value::Bytes(d));
-                    shapes.push((GET, 1));
-                }
-                values.extend([
-                    Value::Bytes(d),
-                    Value::Bytes(&address.namespace[..]),
-                    Value::Bytes(&address.key[..]),
-                    Value::Bytes(value.expose_own(&Own::here())),
-                ]);
-                shapes.push((PUT, 4));
-            }
-            Mutation::Delete(address) => {
-                let d = &digest.next().ok_or(Failure::Corrupt)?[..];
-                if queried(address.into()) {
-                    values.push(Value::Bytes(d));
-                    shapes.push((GET, 1));
-                }
-                values.extend([
-                    Value::Bytes(d),
-                    Value::Bytes(&address.namespace[..]),
-                    Value::Bytes(&address.key[..]),
-                ]);
-                shapes.push((DELETE, 3));
-            }
+    let effects = c.mutations.iter().flat_map(|m| {
+        let (check, effect) = match m {
+            Mutation::Put { address, value } => (
+                Some(At::from(address)),
+                Q::Put(At::from(address), value.expose_own(&Own::here())),
+            ),
+            Mutation::Delete(address) => (Some(At::from(address)), Q::Delete(At::from(address))),
             Mutation::DeleteRange {
-                namespace, prefix, ..
-            } => {
-                values.extend([
-                    Value::Bytes(&namespace.0[..]),
-                    Value::Bytes(&prefix[..]),
-                    Value::Text({
-                        let (text, n) = length.next().ok_or(Failure::Corrupt)?;
-                        std::str::from_utf8(&text[..*n]).map_err(|_| Failure::Refused)?
-                    }),
-                ]);
-                shapes.push((DELETE_RANGE, 3));
-            }
-        }
-    }
-    for (address, generation) in &generations {
-        let d = &digest.next().ok_or(Failure::Corrupt)?[..];
-        if queried(*address) {
-            values.push(Value::Bytes(d));
-            shapes.push((GET, 1));
-        }
-        values.extend([
-            Value::Bytes(d),
-            Value::Bytes(&address.namespace[..]),
-            Value::Bytes(address.key),
-            Value::Bytes(&generation[..]),
-        ]);
-        shapes.push((PUT, 4));
-    }
+                namespace,
+                prefix,
+                exact_key_length,
+            } => (
+                None,
+                Q::DeleteRange(&namespace.0, prefix, *exact_key_length),
+            ),
+        };
+        check
+            .filter(|a| queried(*a))
+            .map(|a| Q::Get(a, false))
+            .into_iter()
+            .chain(std::iter::once(effect))
+    });
+    let generations = advances.iter().flat_map(|(ns, generation)| {
+        let at = At::generation(ns);
+        queried(at)
+            .then_some(Q::Get(at, false))
+            .into_iter()
+            .chain(std::iter::once(Q::Advance(ns, generation.to_le_bytes())))
+    });
     // Step 6: the Applied verdict in the locked slot row (a self-fenced send has none).
-    if let Some((index, seq)) = slot.row {
-        let (verdict, observed) = record_columns(Verdict::Applied, slot.observed_at)?;
-        values.extend([
-            Value::Bytes(&slot.writer[..]),
-            Value::Int4(index),
-            Value::Int8(seq),
-            Value::Bytes(&slot.fp[..]),
-            Value::Int2(verdict),
-            Value::Int8(observed),
-        ]);
-        shapes.push((RECORD, 6));
-    }
+    let record = match slot.row {
+        Some((index, seq)) => {
+            let (verdict, observed) = record_columns(Verdict::Applied, slot.observed_at)?;
+            Some(Q::Record {
+                writer: &slot.writer,
+                slot: index,
+                seq,
+                fp: &slot.fp,
+                verdict,
+                observed,
+            })
+        }
+        None => None,
+    };
     // Closure deletes the closed writer's rows, serialized by the exclusive control-namespace
     // lock and the writer row share locks of its admitted transactions.
-    for id in closed {
-        values.push(Value::Bytes(&id[..]));
-        shapes.push((CLOSE_SLOTS, 1));
-    }
-    let mut params: Vec<Param> = Vec::with_capacity(values.len());
-    params.extend(values.iter().map(|v| match v {
-        Value::Bytes(b) => b as Param,
-        Value::Text(t) => t as Param,
-        Value::Int2(n) => n as Param,
-        Value::Int4(n) => n as Param,
-        Value::Int8(n) => n as Param,
-    }));
-    let mut stmts: Vec<Stmt> = Vec::with_capacity(shapes.len());
-    let mut at = 0;
-    for (sql, n) in &shapes {
-        stmts.push(Stmt::Query(sql, &params[at..at + n]));
-        at += n;
-    }
-    let mut answers = tx.pipeline(&stmts).await.into_iter();
+    let closes = c
+        .mutations
+        .iter()
+        .filter_map(closed_writer)
+        .map(Q::CloseSlots);
+    tx.pipeline(effects.chain(generations).chain(record).chain(closes))
+        .await;
     // Judge every answer in the order running each statement in turn would have.
-    let put = |answers: &mut Answers, a: At<'_>| -> Result<(), Failure> {
-        // Verify full address even for a digest conflict: never overwrite a collision.
-        if queried(a) {
-            verified(opt(answers)?, a)?;
-        }
-        if next(answers)?.1 != 1 {
-            return Err(Failure::Corrupt);
-        }
-        Ok(())
-    };
     for m in &c.mutations {
         match m {
-            Mutation::Put { address, .. } => put(&mut answers, address.into())?,
+            Mutation::Put { address, .. } => put_answered(tx, address.into())?,
             Mutation::Delete(address) => {
                 if queried(address.into()) {
-                    verified(opt(&mut answers)?, address.into())?;
+                    verified(opt(tx)?, address.into())?;
                 }
-                next(&mut answers)?;
+                next(tx)?;
             }
             Mutation::DeleteRange { .. } => {
-                next(&mut answers)?;
+                next(tx)?;
             }
         }
     }
-    for (address, _) in &generations {
-        put(&mut answers, *address)?;
+    for ns in advances.keys() {
+        put_answered(tx, At::generation(ns))?;
     }
-    if slot.row.is_some() && next(&mut answers)?.1 != 1 {
+    if slot.row.is_some() && next(tx)?.1 != 1 {
         return Err(Failure::Corrupt);
     }
-    for _ in closed {
-        next(&mut answers)?;
+    for _ in c.mutations.iter().filter_map(closed_writer) {
+        next(tx)?;
     }
     Ok(())
 }
