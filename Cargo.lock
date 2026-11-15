@@ -2749,7 +2749,7 @@ dependencies = [
 [[package]]
 name = "stringprep"
 version = "0.1.5"
-source = "git+https://github.com/MattJackson/rust-stringprep?rev=3a2dd2cc8e3d828f5fa55d0267d7a98e9ae5c786#3a2dd2cc8e3d828f5fa55d0267d7a98e9ae5c786"
+source = "git+https://github.com/MattJackson/rust-stringprep?rev=e81fc4b8a718e5a80bbdf87e5d183565dd5e66cf#e81fc4b8a718e5a80bbdf87e5d183565dd5e66cf"
 dependencies = [
  "unicode-bidi",
  "unicode-normalization",
