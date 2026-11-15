@@ -324,15 +324,18 @@ fn generation_of(value: Option<Secret<Vec<u8>, Own>>) -> Result<u64, Failure> {
 /// Reads sent ahead ([`crate::pgwire::Client::pipeline`]) for the [`get`]s an op is expected to
 /// make, in the order it makes them. A get that is not the next one expected runs on its own
 /// (and every later get does too), so a mistaken expectation costs only time.
-struct Prefetched<I: Iterator> {
-    expected: std::iter::Peekable<I>,
+struct Prefetched<'e, 'i> {
+    expected: &'i mut (dyn Iterator<Item = At<'e>> + Send),
+    /// The next get expected, taken from `expected` ahead of its turn.
+    head: Option<At<'e>>,
     /// A get missed the expectation: the answers sent ahead were dropped.
     missed: bool,
 }
-impl<'e, I: Iterator<Item = At<'e>>> Prefetched<I> {
-    fn new(expected: I) -> Self {
+impl<'e, 'i> Prefetched<'e, 'i> {
+    fn new(expected: &'i mut (dyn Iterator<Item = At<'e>> + Send)) -> Self {
         Self {
-            expected: expected.peekable(),
+            head: expected.next(),
+            expected,
             missed: false,
         }
     }
@@ -345,7 +348,8 @@ impl<'e, I: Iterator<Item = At<'e>>> Prefetched<I> {
         if !queried(a) {
             return Ok(None);
         }
-        if !self.missed && self.expected.next_if(|e| same(*e, a)).is_some() {
+        if !self.missed && self.head.is_some_and(|e| same(e, a)) {
+            self.head = self.expected.next();
             return fetched(opt(tx)?, a);
         }
         if !self.missed {
@@ -434,7 +438,7 @@ async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
     let start = crate::pgwire::SENDS.load(std::sync::atomic::Ordering::Relaxed);
     let mut tx = s
         .client()
-        .transaction_then([Stmt::Simple(SET_DURABLE), Stmt::Query(DURABLE, &[])])
+        .transaction_then(&mut [Stmt::Simple(SET_DURABLE), Stmt::Query(DURABLE, &[])].into_iter())
         .await
         .map_err(db)?;
     next(&mut tx)?;
@@ -634,7 +638,7 @@ pub(super) async fn clock(
     let mut tx = begin(s).await?;
     // The gate, the binding and the clock: one round trip.
     let plan = LockPlan::default();
-    tx.pipeline(lock_stmts(false, &plan).chain([Q::Bind, Q::Now]))
+    tx.pipeline(&mut lock_stmts(false, &plan).chain([Q::Bind, Q::Now]))
         .await;
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
@@ -666,7 +670,7 @@ pub(super) async fn read(
             .map(|a| Q::Get(a, false))
     };
     tx.pipeline(
-        lock_stmts(false, &plan)
+        &mut lock_stmts(false, &plan)
             .chain([Q::Bind, Q::Now])
             .chain(gets().filter(|_| !guarded)),
     )
@@ -678,7 +682,7 @@ pub(super) async fn read(
         ReadResult::TimeGuardFailed { observed_at: now }
     } else {
         if guarded {
-            tx.pipeline(gets()).await;
+            tx.pipeline(&mut gets()).await;
         }
         let mut values = reserve(r.addresses.len())?;
         for a in &r.addresses {
@@ -719,7 +723,7 @@ pub(super) async fn scan(
         limit: i64::try_from(r.max_items.saturating_add(1)).unwrap_or(i64::MAX),
     };
     tx.pipeline(
-        lock_stmts(r.namespace == control::GENERATION_NAMESPACE, &plan).chain([
+        &mut lock_stmts(r.namespace == control::GENERATION_NAMESPACE, &plan).chain([
             Q::Bind,
             Q::Get(generation_at, false),
             page_query,
@@ -885,7 +889,7 @@ pub(super) async fn commit(
     let initialization = control::initialization(&prepared, info.dataset);
     // The locks, the binding and (for a slotted send) the locked slot row: one round trip.
     tx.pipeline(
-        lock_stmts(initialization, &plan)
+        &mut lock_stmts(initialization, &plan)
             .chain([Q::Bind])
             .chain(row.map(|(index, _)| Q::SlotRow(writer_id, index))),
     )
@@ -980,7 +984,7 @@ pub(super) async fn commit(
     } else {
         // Both control rows, share-locked in the same order, then the reads: one round trip.
         tx.pipeline(
-            [Q::Get(root_at, true), Q::Get(writer_at, true)]
+            &mut [Q::Get(root_at, true), Q::Get(writer_at, true)]
                 .into_iter()
                 .chain(reads()),
         )
@@ -1028,13 +1032,14 @@ pub(super) async fn commit(
         }
     }
     if !ahead {
-        tx.pipeline(reads()).await;
+        tx.pipeline(&mut reads()).await;
     }
     // Share locks survive until COMMIT. A closing writer transition must wait for these
     // admitted transactions before it deletes the writer's slot rows.
     // Step 5: time guard, then predicates; every evaluated verdict is recorded (step 6).
     let observed_at = observed(&one(&mut tx)?, info)?;
-    let mut prefetched = Prefetched::new(expected_gets(c, &affected));
+    let mut expected = expected_gets(c, &affected);
+    let mut prefetched = Prefetched::new(&mut expected);
     if c.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
         return evaluated(
             tx,
@@ -1257,7 +1262,7 @@ async fn write_effects(
         .iter()
         .filter_map(closed_writer)
         .map(Q::CloseSlots);
-    tx.pipeline(effects.chain(generations).chain(record).chain(closes))
+    tx.pipeline(&mut effects.chain(generations).chain(record).chain(closes))
         .await;
     // Judge every answer in the order running each statement in turn would have.
     for m in &c.mutations {
