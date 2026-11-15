@@ -6,6 +6,7 @@ use busbar_contract::abi::mechanism::door::{Door, DoorParts, Statement};
 use busbar_contract::abi::mechanism::{rendering, KindCode};
 use busbar_plugin_loader::dispatch::load::rendering_of_raw;
 use busbar_plugin_loader::dispatch::{Kind, LoadError};
+use busbar_plugin_test::Mutant;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 static MUTATED: AtomicPtr<Door> = AtomicPtr::new(std::ptr::null_mut());
@@ -142,38 +143,34 @@ fn incompatible_metadata_is_refused_before_any_store_slot_runs() {
         Some(LoadError::StatementMismatch)
     );
 }
-fn wrong<K: Kind>() {
-    let lib = cdylib();
-    let stated = packed_rendering(&lib);
-    let row = LinkedRow::of_kind::<Store>(
-        busbar_store_postgres::door as busbar_contract::abi::mechanism::door::DoorFn,
-    )
-    .unwrap();
-    let d = Arc::new(Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
-    ));
-    let want = Some(LoadError::ManifestKind {
-        stated: KindCode::Store,
-        want: K::CODE,
-    });
-    assert_eq!(load_linked::<K>(&row, common::bind(&d)).err(), want);
-    assert_eq!(
-        load_dropped::<K>(&lib, &stated, common::bind(&d)).err(),
-        want
-    );
+/// The actual store asked for as kind `$k`: its linked door stating the store's own Statement (the
+/// door as a mutant with nothing changed, stated against its twin), then its cdylib.
+macro_rules! wrong {
+    ($k:ty) => {{
+        let host = Host::new(busbar_contract::services::test_caller_binding());
+        let want = Some(Refused::Load(LoadError::ManifestKind {
+            stated: KindCode::Store,
+            want: <$k as Kind>::CODE,
+        }));
+        let linked = Image::<$k>::mutant_as(
+            Mutant::of(busbar_store_postgres::door),
+            busbar_store_postgres::door,
+        );
+        assert_eq!(host.open(linked, "store-postgres-test", b"{}").err(), want);
+        let dropped =
+            Image::<$k>::cdylib("busbar_store_postgres_plugin", busbar_store_postgres::door);
+        assert_eq!(host.open(dropped, "store-postgres-test", b"{}").err(), want);
+    }};
 }
 #[test]
 fn every_other_kind_refuses_the_actual_store_in_both_deliveries() {
-    use busbar_plugin_loader::dispatch::kinds::{
-        auth::Auth, export::Export, hook::Hook, plane::Plane, secret::Secret, transport::Transport,
-    };
-    wrong::<Auth>();
-    wrong::<Export>();
-    wrong::<Hook>();
-    wrong::<Plane>();
-    wrong::<Secret>();
-    wrong::<Transport>();
+    use busbar_plugin_test::{Auth, Export, Hook, Plane, Secret, Transport};
+    wrong!(Auth);
+    wrong!(Export);
+    wrong!(Hook);
+    wrong!(Plane);
+    wrong!(Secret);
+    wrong!(Transport);
 }
 #[test]
 fn networked_store_requires_a_connection_table_and_can_be_probed() {

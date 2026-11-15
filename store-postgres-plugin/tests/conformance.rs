@@ -13,9 +13,10 @@ use busbar_contract::persistence::*;
 use busbar_plugin_loader::dispatch::kinds::{secret::Secret, store_v4::StoreV4 as Store};
 use busbar_plugin_loader::dispatch::{
     load_dropped, load_linked, rendering_of_library, Bind, ConnTable, DispatchConfig, Dispatcher,
-    LinkedRow, NoSink, Plugin,
+    LinkedRow, Plugin,
 };
 use busbar_plugin_loader::store_v4::LoadedPersistence;
+use busbar_plugin_test::{Host, Image, Refused};
 use common::CommitTest;
 use std::sync::Arc;
 type Loaded = (Plugin<Store>, Arc<Dispatcher>);
@@ -153,9 +154,15 @@ fn foreign_bytes_dropped_in_are_not_the_postgres_store() {
     std::fs::create_dir_all(&dir).unwrap();
     let broken = dir.join(lib.file_name().unwrap());
     std::fs::write(&broken, &foreign).unwrap();
-    let red = match common::dropped_at(&broken, "{}") {
+    let host = Host::new(busbar_contract::services::test_caller_binding());
+    let red = match common::run(host.store(
+        Image::<Store>::cdylib_stated(&broken, &common::stated()),
+        "store-postgres-test",
+        b"{}",
+    )) {
         Ok(_) => panic!("foreign bytes opened as the store"),
-        Err(e) => e,
+        Err(Refused::Load(e)) => e.to_string(),
+        Err(Refused::Open(e) | Refused::Ready(e)) => e,
     };
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
@@ -168,19 +175,16 @@ fn foreign_bytes_dropped_in_are_not_the_postgres_store() {
 #[test]
 fn the_postgres_store_library_loaded_as_another_kind_is_refused() {
     let lib = common::plugin_path();
-    let d = Arc::new(Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
-    ));
-    let bind = Bind {
-        instance: Arc::from("store-postgres-as-secret"),
-        max_inflight_cap: 64,
-        sink: Arc::new(NoSink),
-        dispatcher: d.adopter(),
-        conns: ConnTable::Probe,
-    };
+    let host = Host::new(busbar_contract::services::test_caller_binding());
     assert!(
-        load_dropped::<Secret>(&lib, &common::stated(), bind).is_err(),
+        matches!(
+            host.open(
+                Image::<Secret>::cdylib_stated(&lib, &common::stated()),
+                "store-postgres-as-secret",
+                b"{}",
+            ),
+            Err(Refused::Load(_))
+        ),
         "a store library loaded as kind secret"
     );
 }
