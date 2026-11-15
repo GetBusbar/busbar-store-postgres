@@ -105,3 +105,6 @@ fn server_diagnostics_escape_controls_and_bound_output() {
     assert!(rendered.ends_with("[truncated]"));
     assert!(rendered.len() < 4200);
 }
+
+// MIGRATE-ON-BOOT §A9 item 6 (P2): the store's own 1.5.5 data step, over a live server.
+mod self_migrate;
