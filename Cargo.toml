@@ -165,7 +165,7 @@ ulid = "1"
 postgres-protocol = { git = "https://github.com/MattJackson/rust-postgres", rev = "a0a2f6f8f7f3d23dd5204c06ff56768dc75bb3f2" }
 # SASLprep into a caller buffer that wipes every intermediate (DEPENDENCY-LADDER F13), on top of the
 # X.520 mapping fix busbar's root builds stringprep with; upstream PR pending.
-stringprep = { git = "https://github.com/MattJackson/rust-stringprep", rev = "3a2dd2cc8e3d828f5fa55d0267d7a98e9ae5c786" }
+stringprep = { git = "https://github.com/MattJackson/rust-stringprep", rev = "e81fc4b8a718e5a80bbdf87e5d183565dd5e66cf" }
 # YAML: busbar-contract needs serde-saphyr and granit-parser with busbar's opt-in serde_yaml-compatibility
 # options (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content); the
 # same forks busbar's root patches in at the pin (patches apply only at the consuming workspace root).
