@@ -7,7 +7,6 @@
 //! the signed manifest would carry).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use busbar_contract::persistence::*;
@@ -114,46 +113,20 @@ pub fn plugin_path() -> PathBuf {
     artifact
 }
 
-/// The busbar checkout the real binaries are built from: `BUSBAR_CHECKOUT` when set, else a sibling
-/// `busbar/` beside this repo.
-fn busbar_root() -> PathBuf {
-    let root = std::env::var_os("BUSBAR_CHECKOUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../busbar"));
-    root.canonicalize().unwrap_or_else(|e| {
-        panic!(
-            "no busbar checkout at {} ({e}): set BUSBAR_CHECKOUT to a checkout of GetBusbar/busbar \
-             at the admitted host revision, or check it out beside this repo",
-            root.display()
-        )
-    })
-}
-
-/// Build the admitted host and packer sources. Native CI prepares these before nextest;
-/// this invocation still asks Cargo to verify freshness before reusing either executable.
-pub fn build_real_binaries() -> (PathBuf, PathBuf) {
-    let root = busbar_root();
-    let target = PathBuf::from(
-        std::env::var_os("CARGO_TARGET_DIR")
-            .expect("CARGO_TARGET_DIR must name the assigned native target directory"),
-    );
-    let prepare = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("testing/native/prepare.sh");
-    let status = Command::new("bash")
-        .arg(prepare)
-        .env("BUSBAR_CHECKOUT", root)
-        .status()
-        .expect("run the owner preparation hook for the actual busbar binaries");
-    assert!(
-        status.success(),
-        "building the actual busbar binaries failed"
-    );
-    (
-        target.join("debug/busbar"),
-        target.join("debug/busbar-plugin-pack"),
-    )
+/// The real host and packer: core's published release binaries at `.busbar-ref`, which CI fetches
+/// once and names in `BUSBAR_BIN` and `BUSBAR_PLUGIN_PACK_BIN`. A test never builds core itself. An
+/// unset variable is a FAILURE, never a skip: this is the only proof that a real busbar installs and
+/// boots on this store.
+pub fn real_binaries() -> (PathBuf, PathBuf) {
+    let named = |var: &str| {
+        let path = std::env::var_os(var).unwrap_or_else(|| {
+            panic!("{var} is unset: it must name core's published binary at the .busbar-ref rev")
+        });
+        PathBuf::from(path)
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{var} does not name a binary ({e})"))
+    };
+    (named("BUSBAR_BIN"), named("BUSBAR_PLUGIN_PACK_BIN"))
 }
 
 /// THE TEST-ONLY FIRST-PARTY SIGNING KEY (ed25519, `busbar-plugin-pack keygen`), never the release key.

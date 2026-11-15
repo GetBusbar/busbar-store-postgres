@@ -7,7 +7,7 @@
 pub mod common;
 use common::temp_db::TempDb;
 
-use common::{build_real_binaries, plugin_path, postgres_url, E2E_RELEASE_PRIVKEY};
+use common::{plugin_path, postgres_url, real_binaries, E2E_RELEASE_PRIVKEY};
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -78,7 +78,7 @@ fn load_and_exercise_postgres_plugin_via_file_drop() {
     let tmp = TempDb::create(&admin_url, "spg_filedrop");
     let url = tmp.url();
 
-    let (busbar_bin, pack_bin) = build_real_binaries();
+    let (busbar_bin, pack_bin) = real_binaries();
 
     let work = std::env::temp_dir().join(format!(
         "busbar-pg-filedrop-{}-{}",
