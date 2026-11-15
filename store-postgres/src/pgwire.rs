@@ -1260,7 +1260,7 @@ impl Client {
     /// answers (reading past the last answer finds none). Requests in flight together stay under
     /// [`PIPELINE_BYTES`], so a write never waits on a server that is itself waiting for its
     /// answers to be read.
-    pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: impl IntoIterator<Item = Q>) {
+    pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: &mut (dyn Iterator<Item = Q> + Send)) {
         // The connection's buffers, out of `self` while the pipeline runs on it.
         let mut s = std::mem::take(&mut self.scratch);
         s.answers.clear();
@@ -1275,7 +1275,7 @@ impl Client {
     async fn pipeline_into<Q: Query>(
         &mut self,
         s: &mut Scratch,
-        stmts: impl IntoIterator<Item = Q>,
+        stmts: &mut (dyn Iterator<Item = Q> + Send),
     ) {
         if let Err(e) = self.settle().await {
             // Running in turn stops at the first statement's settle.
@@ -1475,9 +1475,9 @@ impl Client {
     /// `BEGIN` is the error, and no transaction is open.
     pub(crate) async fn transaction_then<'s>(
         &mut self,
-        then: impl IntoIterator<Item = Stmt<'s>>,
+        then: &mut (dyn Iterator<Item = Stmt<'s>> + Send),
     ) -> Result<Transaction<'_>, Error> {
-        self.pipeline(std::iter::once(Stmt::Simple(begin_sql())).chain(then))
+        self.pipeline(&mut std::iter::once(Stmt::Simple(begin_sql())).chain(then))
             .await;
         self.answer().unwrap_or(Err(Error::new(Kind_::Closed)))?;
         Ok(Transaction {
@@ -1714,7 +1714,7 @@ impl Transaction<'_> {
     }
 
     /// [`Client::pipeline`] inside the transaction.
-    pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: impl IntoIterator<Item = Q>) {
+    pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: &mut (dyn Iterator<Item = Q> + Send)) {
         self.client.pipeline(stmts).await;
     }
 
