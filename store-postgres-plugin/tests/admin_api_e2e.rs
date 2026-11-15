@@ -4,7 +4,7 @@
 //! Real admin HTTP install and key/credential issuance against the native PostgreSQL door.
 //! HTTP asserts core semantics; an independent native-record read witnesses persistence.
 
-mod common;
+pub mod common;
 use common::temp_db::TempDb;
 
 use base64::Engine as _;

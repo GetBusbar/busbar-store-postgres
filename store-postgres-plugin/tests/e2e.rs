@@ -4,7 +4,7 @@
 //! Actual file-drop boot plus native persistence across plugin unload/reload.
 //! Business policy is exercised through the core HTTP scenario in admin_api_e2e.
 
-mod common;
+pub mod common;
 use common::temp_db::TempDb;
 
 use common::{build_real_binaries, plugin_path, postgres_url, E2E_RELEASE_PRIVKEY};
