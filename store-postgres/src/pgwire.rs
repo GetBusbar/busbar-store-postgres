@@ -5,6 +5,7 @@
 //! goes through the op's one connection ([`Wire`], the store SDK's `wire`), so this store opens no
 //! socket of its own.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -465,6 +466,40 @@ struct Cache {
     next: u64,
     /// Statements dropped from the cache whose Close goes out ahead of the next Parse.
     closing: Vec<Arc<Statement>>,
+    /// The connection's answer buffers between ops: each op's client takes them, and gives them
+    /// back, emptied, when the connection is kept.
+    spare: Scratch,
+}
+
+/// The buffers a connection's pipelines and row-returning queries fill, kept WITH the connection
+/// ([`Cache::spare`]) and cleared per use, so an op's statements answer into storage the
+/// connection already holds.
+#[derive(Default)]
+struct Scratch {
+    /// The last pipeline's answers not yet read, in statement order: how many rows each carries
+    /// (in `rows`) and how many rows it affected.
+    answers: VecDeque<Result<(usize, u64), Error>>,
+    /// Those answers' rows, in order.
+    rows: VecDeque<Row>,
+    /// Rows of the answer last read that are still at the front of `rows`.
+    owed: usize,
+    /// What the batch in flight answers, in order: its text and its prepared statement (none: a
+    /// simple query).
+    sent: Vec<(&'static str, Option<Arc<Statement>>)>,
+    /// The rows of the last [`Client::query`].
+    queried: Vec<Row>,
+}
+
+impl Scratch {
+    /// Empty every buffer, keeping its room. A row is dropped here, so its receive allocation is
+    /// wiped.
+    fn clear(&mut self) {
+        self.answers.clear();
+        self.rows.clear();
+        self.owed = 0;
+        self.sent.clear();
+        self.queried.clear();
+    }
 }
 
 /// [`Cache`], shared with the wire's session.
@@ -542,13 +577,19 @@ pub struct Client {
     keep: bool,
     /// The statements prepared on this connection (the wire's session).
     statements: Statements,
+    /// The connection's answer buffers, taken from [`Cache::spare`] for this op.
+    scratch: Scratch,
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
         if !self.keep {
             self.wire.discard();
+            return;
         }
+        self.scratch.clear();
+        let scratch = std::mem::take(&mut self.scratch);
+        self.cache().spare = scratch;
     }
 }
 
@@ -699,6 +740,12 @@ impl Client {
                 s
             }
         };
+        let scratch = std::mem::take(
+            &mut statements
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .spare,
+        );
         let mut c = Client {
             wire: wire.clone(),
             authenticated: reused,
@@ -709,6 +756,7 @@ impl Client {
             at_ready: true,
             keep: false,
             statements,
+            scratch,
         };
         if reused {
             return Ok(c);
@@ -1027,10 +1075,10 @@ impl Client {
     /// Run one statement with `params`: its rows go to `rows`, and the rows it affected are
     /// returned. A statement the connection has prepared runs in one round trip; one it has not
     /// is prepared first.
-    async fn run<R: Rows>(
+    async fn run<R: Rows, P: Params + ?Sized>(
         &mut self,
         sql: &str,
-        params: &[Param<'_>],
+        params: &P,
         rows: &mut R,
     ) -> Result<u64, Error> {
         self.settle().await?;
@@ -1124,10 +1172,10 @@ impl Client {
 
     /// Run the prepared `stmt` with `params` (one round trip): its rows go to `rows`, and the
     /// rows it affected are returned. A failed run leaves `rows` empty.
-    async fn bind_execute<R: Rows>(
+    async fn bind_execute<R: Rows, P: Params + ?Sized>(
         &mut self,
         stmt: &Statement,
-        params: &[Param<'_>],
+        params: &P,
         rows: &mut R,
     ) -> Result<u64, Error> {
         let mut out = BytesMut::new();
@@ -1194,8 +1242,9 @@ impl Client {
         }
     }
 
-    /// Run `stmts` in order, as many as fit in one write ahead of reading their answers: the
-    /// answers, one per statement, in order.
+    /// Run `stmts` in order, as many as fit in one write ahead of reading their answers. The
+    /// answers, one per statement sent, in order, are read with [`Client::answer`] and
+    /// [`Client::row`] (they replace the previous pipeline's).
     ///
     /// The server sees exactly the messages, in exactly the order, that running each statement
     /// in turn would send (each statement keeps its own `Sync`); only the waiting differs. A caller
@@ -1207,113 +1256,123 @@ impl Client {
     ///
     /// A statement the connection has not prepared runs on its own (prepared first, as
     /// [`Client::query`] would). A statement that cannot be encoded answers its error and
-    /// stops the pipeline there, unsent, as running it would; every later statement answers
-    /// [`Kind_::Closed`] unsent. Requests in flight together stay under [`PIPELINE_BYTES`], so a
-    /// write never waits on a server that is itself waiting for its answers to be read.
-    pub(crate) async fn pipeline(&mut self, stmts: &[Stmt<'_>]) -> Vec<Answer> {
-        let mut answers = Vec::with_capacity(stmts.len());
+    /// stops the pipeline there, unsent, as running it would; no later statement is sent or
+    /// answers (reading past the last answer finds none). Requests in flight together stay under
+    /// [`PIPELINE_BYTES`], so a write never waits on a server that is itself waiting for its
+    /// answers to be read.
+    pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: impl IntoIterator<Item = Q>) {
+        // The connection's buffers, out of `self` while the pipeline runs on it.
+        let mut s = std::mem::take(&mut self.scratch);
+        s.answers.clear();
+        s.rows.clear();
+        s.owed = 0;
+        s.sent.clear();
+        self.pipeline_into(&mut s, stmts).await;
+        s.sent.clear();
+        self.scratch = s;
+    }
+
+    async fn pipeline_into<Q: Query>(
+        &mut self,
+        s: &mut Scratch,
+        stmts: impl IntoIterator<Item = Q>,
+    ) {
         if let Err(e) = self.settle().await {
             // Running in turn stops at the first statement's settle.
-            answers.push(Err(e));
-            answers.resize_with(stmts.len(), || Err(Error::new(Kind_::Closed)));
-            return answers;
+            s.answers.push_back(Err(e));
+            return;
         }
         let mut out = BytesMut::new();
-        // What the batch in `out` answers, in order: a simple query, or a bound statement.
-        let mut sent: Vec<(&str, Option<Arc<Statement>>)> = Vec::new();
-        let mut i = 0;
-        while answers.len() < stmts.len() && i < stmts.len() {
-            let stmt = &stmts[i];
-            let cached = match stmt {
-                Stmt::Simple(_) => None,
-                Stmt::Query(sql, _) => self.cache().get(sql),
-            };
-            let (sql, prepared) = match stmt {
-                Stmt::Simple(sql) => (*sql, None),
-                Stmt::Query(sql, _) => match cached {
-                    Some(s) => (*sql, Some(s)),
-                    None => {
-                        // Not prepared here yet: flush, then prepare and run it on its own.
-                        if !self.flush_pipeline(&mut out, &mut sent, &mut answers).await {
-                            break;
+        for stmt in stmts {
+            let (sql, prepared) = match stmt.sql() {
+                Sql::Simple(sql) => (sql, None),
+                Sql::Bound(sql) => {
+                    let cached = self.cache().get(sql);
+                    match cached {
+                        Some(p) => (sql, Some(p)),
+                        None => {
+                            // Not prepared here yet: flush, then prepare and run it on its own.
+                            if !self.flush_pipeline(&mut out, s).await {
+                                return;
+                            }
+                            let start = s.rows.len();
+                            let ran = self
+                                .run(
+                                    sql,
+                                    &stmt,
+                                    &mut Queued {
+                                        rows: &mut s.rows,
+                                        start,
+                                    },
+                                )
+                                .await;
+                            let failed = ran.is_err();
+                            let count = s.rows.len() - start;
+                            s.answers.push_back(ran.map(|n| (count, n)));
+                            if failed {
+                                // Running in turn stops here: nothing after it is sent.
+                                return;
+                            }
+                            continue;
                         }
-                        let Stmt::Query(sql, params) = stmt else {
-                            unreachable!()
-                        };
-                        let mut rows = Vec::new();
-                        let answer = self.run(sql, params, &mut rows).await.map(|n| (rows, n));
-                        let failed = answer.is_err();
-                        answers.push(answer);
-                        i += 1;
-                        if failed {
-                            // Running in turn stops here: nothing after it is sent.
-                            break;
-                        }
-                        continue;
                     }
-                },
+                }
             };
             let base = out.len();
-            let encoded = match (stmt, &prepared) {
-                (Stmt::Simple(sql), _) => frontend::query(sql, &mut out).map_err(parse_err),
-                (Stmt::Query(_, params), Some(p)) => encode_bind(p, params, &mut out),
-                (Stmt::Query(..), None) => unreachable!(),
+            let encoded = match &prepared {
+                None => frontend::query(sql, &mut out).map_err(parse_err),
+                Some(p) => encode_bind(p, &stmt, &mut out),
             };
             if let Err(e) = encoded {
                 out.truncate(base);
-                if self.flush_pipeline(&mut out, &mut sent, &mut answers).await {
-                    answers.push(Err(e));
+                if self.flush_pipeline(&mut out, s).await {
+                    s.answers.push_back(Err(e));
                 }
-                break;
+                return;
             }
             if base > 0 && out.len() > PIPELINE_BYTES {
                 // Over the bound with this statement: send the batch before it, then start the
                 // next batch with it.
                 let tail = out.split_off(base);
-                if !self.flush_pipeline(&mut out, &mut sent, &mut answers).await {
-                    break;
+                if !self.flush_pipeline(&mut out, s).await {
+                    return;
                 }
                 out = tail;
             }
-            sent.push((sql, prepared));
-            i += 1;
+            s.sent.push((sql, prepared));
         }
-        self.flush_pipeline(&mut out, &mut sent, &mut answers).await;
-        while answers.len() < stmts.len() {
-            answers.push(Err(Error::new(Kind_::Closed)));
-        }
-        answers
+        self.flush_pipeline(&mut out, s).await;
     }
 
-    /// Send the batch in `out` and read its answers onto `answers`. `false`: the connection
-    /// failed (its later answers are not read; the session is no longer whole).
-    async fn flush_pipeline(
-        &mut self,
-        out: &mut BytesMut,
-        sent: &mut Vec<(&str, Option<Arc<Statement>>)>,
-        answers: &mut Vec<Answer>,
-    ) -> bool {
-        if sent.is_empty() {
+    /// Send the batch in `out` and read its answers onto `s`. `false`: the connection failed (its
+    /// later answers are not read; the session is no longer whole).
+    async fn flush_pipeline(&mut self, out: &mut BytesMut, s: &mut Scratch) -> bool {
+        if s.sent.is_empty() {
             return true;
         }
-        let batch = std::mem::take(sent);
         if let Err(e) = self.send(&out[..]).await {
-            answers.push(Err(e));
+            s.sent.clear();
+            s.answers.push_back(Err(e));
             return false;
         }
         out.clear();
-        for (sql, prepared) in batch {
+        for (sql, prepared) in s.sent.drain(..) {
             // Until this answer's `ReadyForQuery`, the session is not at rest: more is owed.
             self.at_ready = false;
             let answer = match &prepared {
-                None => self.read_simple().await.map(|()| (Vec::new(), 0)),
+                None => self.read_simple().await.map(|()| (0, 0)),
                 Some(stmt) => {
-                    let mut rows = Vec::new();
-                    let answer = self
-                        .read_bound(&stmt.columns, &mut rows)
-                        .await
-                        .map(|n| (rows, n));
-                    if let Err(e) = &answer {
+                    let start = s.rows.len();
+                    let ran = self
+                        .read_bound(
+                            &stmt.columns,
+                            &mut Queued {
+                                rows: &mut s.rows,
+                                start,
+                            },
+                        )
+                        .await;
+                    if let Err(e) = &ran {
                         if is_stale_statement(e) {
                             if e.code().map(SqlState::code) == Some("26000") {
                                 self.cache().forget_all();
@@ -1322,12 +1381,13 @@ impl Client {
                             }
                         }
                     }
-                    answer
+                    let count = s.rows.len() - start;
+                    ran.map(|n| (count, n))
                 }
             };
             // An answer cut short (I/O, a malformed message) leaves the session unread.
             let whole = answer.is_ok() || self.at_ready;
-            answers.push(answer);
+            s.answers.push_back(answer);
             if !whole {
                 return false;
             }
@@ -1335,11 +1395,47 @@ impl Client {
         true
     }
 
-    /// The rows `sql` answers.
-    pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, Error> {
-        let mut rows = Vec::new();
-        self.run(sql, params, &mut rows).await?;
-        Ok(rows)
+    /// The last pipeline's next answer: how many rows it carries (taken with [`Client::row`]) and
+    /// how many rows it affected. The previous answer's rows not taken are dropped first. None:
+    /// every answer was read (or the pipeline stopped before this statement).
+    pub(crate) fn answer(&mut self) -> Option<Result<(usize, u64), Error>> {
+        let s = &mut self.scratch;
+        for _ in 0..std::mem::take(&mut s.owed) {
+            s.rows.pop_front();
+        }
+        let answer = s.answers.pop_front()?;
+        if let Ok((rows, _)) = &answer {
+            s.owed = *rows;
+        }
+        Some(answer)
+    }
+
+    /// The next row of the answer last read ([`Client::answer`]), if it has one left.
+    pub(crate) fn row(&mut self) -> Option<Row> {
+        let s = &mut self.scratch;
+        if s.owed == 0 {
+            return None;
+        }
+        s.owed -= 1;
+        s.rows.pop_front()
+    }
+
+    /// Forget the last pipeline's answers not yet read.
+    pub(crate) fn forget_answers(&mut self) {
+        let s = &mut self.scratch;
+        s.answers.clear();
+        s.rows.clear();
+        s.owed = 0;
+    }
+
+    /// The rows `sql` answers, held by the connection until its next query.
+    pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<&[Row], Error> {
+        let mut rows = std::mem::take(&mut self.scratch.queried);
+        rows.clear();
+        let ran = self.run(sql, params, &mut rows).await;
+        self.scratch.queried = rows;
+        ran?;
+        Ok(&self.scratch.queried)
     }
 
     /// How many rows `sql` affected.
@@ -1375,24 +1471,19 @@ impl Client {
     }
 
     /// Begin a READ COMMITTED transaction, with `then` pipelined behind the `BEGIN` inside it:
-    /// the transaction and the answers to `then` ([`Client::pipeline`]). A failed `BEGIN` is the
-    /// error, and no transaction is open.
-    pub(crate) async fn transaction_then(
+    /// the transaction, whose next answers ([`Transaction::answer`]) are those to `then`. A failed
+    /// `BEGIN` is the error, and no transaction is open.
+    pub(crate) async fn transaction_then<'s>(
         &mut self,
-        then: &[Stmt<'_>],
-    ) -> Result<(Transaction<'_>, std::vec::IntoIter<Answer>), Error> {
-        let mut stmts = Vec::with_capacity(then.len() + 1);
-        stmts.push(Stmt::Simple(begin_sql()));
-        stmts.extend_from_slice(then);
-        let mut answers = self.pipeline(&stmts).await.into_iter();
-        answers.next().unwrap_or(Err(Error::new(Kind_::Closed)))?;
-        Ok((
-            Transaction {
-                client: self,
-                done: false,
-            },
-            answers,
-        ))
+        then: impl IntoIterator<Item = Stmt<'s>>,
+    ) -> Result<Transaction<'_>, Error> {
+        self.pipeline(std::iter::once(Stmt::Simple(begin_sql())).chain(then))
+            .await;
+        self.answer().unwrap_or(Err(Error::new(Kind_::Closed)))?;
+        Ok(Transaction {
+            client: self,
+            done: false,
+        })
     }
 }
 
@@ -1401,42 +1492,100 @@ impl Client {
 /// server waits for its own answers to be read.
 const PIPELINE_BYTES: usize = 8 * 1024;
 
-/// One statement of a [`Client::pipeline`].
+/// What a parameter's conversion answers ([`ToSql::to_sql_checked`]).
+pub(crate) type Converted =
+    Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>>;
+
+/// A statement's parameters, handed to the encoder one at a time: a parameter can be made from
+/// the caller's own data at that moment (a digest, a number) instead of living in a list.
+pub(crate) trait Params {
+    /// How many parameters the statement takes.
+    fn count(&self) -> usize;
+    /// Hand parameter `k` (below [`Params::count`]) to `to`, answering what it answers.
+    fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted;
+}
+
+impl Params for [Param<'_>] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
+        to(self[k])
+    }
+}
+
+/// A statement's text, and how it runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Sql {
+    /// A simple query ([`Client::batch_execute`]); it takes no parameters.
+    Simple(&'static str),
+    /// A statement bound to its parameters ([`Client::query`]).
+    Bound(&'static str),
+}
+
+/// One statement of a [`Client::pipeline`]: its text and its parameters.
+pub(crate) trait Query: Params {
+    /// The statement's text, and how it runs.
+    fn sql(&self) -> Sql;
+}
+
+/// A statement given by its text and a parameter list.
 #[derive(Clone, Copy)]
 pub(crate) enum Stmt<'a> {
     /// A simple query ([`Client::batch_execute`]).
-    Simple(&'a str),
+    Simple(&'static str),
     /// A statement with parameters ([`Client::query`]).
-    Query(&'a str, &'a [Param<'a>]),
+    Query(&'static str, &'a [Param<'a>]),
 }
 
-/// One statement's answer in a [`Client::pipeline`]: its rows and the rows it affected.
-pub(crate) type Answer = Result<(Vec<Row>, u64), Error>;
+impl Params for Stmt<'_> {
+    fn count(&self) -> usize {
+        match self {
+            Self::Simple(_) => 0,
+            Self::Query(_, params) => params.len(),
+        }
+    }
+    fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
+        match self {
+            Self::Simple(_) => Ok(postgres_types::IsNull::Yes),
+            Self::Query(_, params) => params.put(k, to),
+        }
+    }
+}
+
+impl Query for Stmt<'_> {
+    fn sql(&self) -> Sql {
+        match self {
+            Self::Simple(sql) => Sql::Simple(*sql),
+            Self::Query(sql, _) => Sql::Bound(*sql),
+        }
+    }
+}
 
 /// Bind `params` to the prepared `stmt` and execute it, onto `out`: Bind, Execute, Sync.
-fn encode_bind(stmt: &Statement, params: &[Param<'_>], out: &mut BytesMut) -> Result<(), Error> {
+fn encode_bind<P: Params + ?Sized>(
+    stmt: &Statement,
+    params: &P,
+    out: &mut BytesMut,
+) -> Result<(), Error> {
     let types = &stmt.types;
-    if types.len() != params.len() {
-        return Err(Error::new(Kind_::Parameters(types.len(), params.len())));
+    let count = params.count();
+    if types.len() != count {
+        return Err(Error::new(Kind_::Parameters(types.len(), count)));
     }
     // The parameter whose conversion failed; its error comes back as the bind's own.
     let mut failed: Option<usize> = None;
-    let mut index = 0;
     let bound = frontend::bind(
         "",
         &stmt.name,
-        std::iter::repeat_n(1_i16, params.len()),
-        params.iter().zip(types.iter()),
-        |(p, ty), buf| {
-            let i = index;
-            index += 1;
-            match p.to_sql_checked(ty, buf) {
-                Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
-                Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
-                Err(e) => {
-                    failed = Some(i);
-                    Err(e)
-                }
+        std::iter::repeat_n(1_i16, count),
+        types.iter().enumerate(),
+        |(k, ty), buf| match params.put(k, &mut |p| p.to_sql_checked(ty, buf)) {
+            Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
+            Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
+            Err(e) => {
+                failed = Some(k);
+                Err(e)
             }
         },
         std::iter::once(1_i16),
@@ -1479,6 +1628,21 @@ impl Rows for Vec<Row> {
     }
     fn clear(&mut self) {
         Vec::clear(self);
+    }
+}
+
+/// One pipelined answer's rows, appended to the connection's row queue after `start`.
+struct Queued<'a> {
+    rows: &'a mut VecDeque<Row>,
+    start: usize,
+}
+
+impl Rows for Queued<'_> {
+    fn row(&mut self, row: Row) {
+        self.rows.push_back(row);
+    }
+    fn clear(&mut self) {
+        self.rows.truncate(self.start);
     }
 }
 
@@ -1550,12 +1714,27 @@ impl Transaction<'_> {
     }
 
     /// [`Client::pipeline`] inside the transaction.
-    pub(crate) async fn pipeline(&mut self, stmts: &[Stmt<'_>]) -> Vec<Answer> {
-        self.client.pipeline(stmts).await
+    pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: impl IntoIterator<Item = Q>) {
+        self.client.pipeline(stmts).await;
+    }
+
+    /// [`Client::answer`] inside the transaction.
+    pub(crate) fn answer(&mut self) -> Option<Result<(usize, u64), Error>> {
+        self.client.answer()
+    }
+
+    /// [`Client::row`] inside the transaction.
+    pub(crate) fn row(&mut self) -> Option<Row> {
+        self.client.row()
+    }
+
+    /// [`Client::forget_answers`] inside the transaction.
+    pub(crate) fn forget_answers(&mut self) {
+        self.client.forget_answers();
     }
 
     /// [`Client::query`] inside the transaction.
-    pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, Error> {
+    pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<&[Row], Error> {
         self.client.query(sql, params).await
     }
 
