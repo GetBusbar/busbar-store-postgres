@@ -2,8 +2,8 @@
 //! LR-118's store cases (`abi::sdk::store::v4::conformance`) over the linked PostgreSQL store, on
 //! a private database.
 //!
-//! The growth case makes `EXACT_COMMITS` (10 000) slotted commits over `PEAK` slots and asserts
-//! the writer holds at most `PEAK` slot rows: one row per commit would show as thousands more.
+//! The growth case is the shared one at the shared count (`NO_GROWTH_COMMITS` over `NO_GROWTH_PEAK`
+//! slots): the writer holds at most that many slot rows after every full cycle.
 pub mod common;
 use busbar_contract::abi::sdk::store::v4::conformance::{self, Subject};
 use busbar_contract::persistence::PersistenceBackend;
@@ -57,13 +57,14 @@ impl Subject for Postgres {
     }
 }
 
-const EXACT_COMMITS: usize = 10_000;
-const PEAK: u32 = 8;
-
 #[test]
 fn postgres_store_slot_rows_do_not_grow_over_commits() {
     let subject = Postgres::fresh("pg_lr118_growth");
-    common::run(conformance::no_growth(&subject, EXACT_COMMITS, PEAK));
+    common::run(conformance::no_growth(
+        &subject,
+        conformance::NO_GROWTH_COMMITS,
+        conformance::NO_GROWTH_PEAK,
+    ));
 }
 
 #[test]

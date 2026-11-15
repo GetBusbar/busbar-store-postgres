@@ -353,12 +353,6 @@ schema it finds afterwards can only have come from the boot under test.
 Against a shared database the same check would pass whether or not the
 plugin ever loaded.
 
-`store-postgres-plugin/tests/admin_api_e2e.rs` goes one step further:
-it installs the plugin over the real admin API, restarts onto it, mints
-a key with an AWS-shaped credential over that API, and reads both rows
-back with a raw client that never touches the plugin, its door or the
-loader.
-
 `store-postgres/src/tests.rs` holds the store's own coverage against a
 live database: tombstone semantics, slot-safe credential minting,
 revocation, snapshot isolation, and each migration boundary on its own
