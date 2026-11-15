@@ -261,7 +261,8 @@ busbar_contract::statement_extensions!(EXTENSIONS: [
 ]);
 busbar_contract::store_v4_door!(Backend, crate::NAME, env!("CARGO_PKG_VERSION"), 64, needs: crate::settings::NEEDS,
     extensions: EXTENSIONS,
-    settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("../settings.schema.json")));
+    settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("../settings.schema.json")),
+    former_names: &["busbar-store-postgres-plugin"]);
 /// The open refusal the loader's store refusal diagnostic carries.
 fn refusal(error: native::Open) -> String {
     match error {
