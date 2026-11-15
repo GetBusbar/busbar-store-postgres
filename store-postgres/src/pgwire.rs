@@ -1556,8 +1556,8 @@ impl Params for Stmt<'_> {
 impl Query for Stmt<'_> {
     fn sql(&self) -> Sql {
         match self {
-            Self::Simple(sql) => Sql::Simple(*sql),
-            Self::Query(sql, _) => Sql::Bound(*sql),
+            Self::Simple(sql) => Sql::Simple(sql),
+            Self::Query(sql, _) => Sql::Bound(sql),
         }
     }
 }
