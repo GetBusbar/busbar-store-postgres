@@ -8,7 +8,7 @@ pub mod common;
 use common::temp_db::TempDb;
 
 use base64::Engine as _;
-use common::{build_real_binaries, plugin_path, postgres_url, E2E_RELEASE_PRIVKEY};
+use common::{plugin_path, postgres_url, real_binaries, E2E_RELEASE_PRIVKEY};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -199,7 +199,7 @@ fn install_over_admin_api_then_mint_a_key_and_verify_postgres_directly() {
 
     let so_path = plugin_path();
 
-    let (busbar_bin, pack_bin) = build_real_binaries();
+    let (busbar_bin, pack_bin) = real_binaries();
 
     let work = std::env::temp_dir().join(format!(
         "busbar-pg-adminapi-{}-{}",
