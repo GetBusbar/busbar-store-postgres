@@ -196,6 +196,7 @@ impl Backend for Probe {
         &self,
         _: &mut Op<'_>,
         _: &p::PreparedCandidate<Own>,
+        _: busbar_contract::abi::sdk::store::v4::backend::CommitSlot,
     ) -> Step<Result<Committed<Own>, p::Failure>> {
         Step::Ready(Err(p::Failure::Refused))
     }
