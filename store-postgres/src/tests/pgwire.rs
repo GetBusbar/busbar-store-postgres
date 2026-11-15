@@ -709,9 +709,9 @@ impl Error {
     #[must_use]
     pub fn server(code: &str, message: &str) -> Self {
         Self::new(Kind_::Db(DbError {
-            severity: "ERROR".to_string(),
+            severity: SecureString::from("ERROR"),
             code: SqlState(code.to_string()),
-            message: message.to_string(),
+            message: SecureString::from(message),
             constraint: None,
         }))
     }
