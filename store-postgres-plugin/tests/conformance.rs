@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native persistence conformance through the actual linked and dropped PostgreSQL doors.
-mod common;
+pub mod common;
 #[path = "support/door_refusals.rs"]
 mod door_refusals;
 #[path = "support/host_boundaries.rs"]
