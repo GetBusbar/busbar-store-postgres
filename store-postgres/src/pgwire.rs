@@ -1079,7 +1079,7 @@ impl Client {
         // A statement's parameter types and columns are kept once, when its SQL text is first
         // prepared on this connection: each is the exact collection the statement keeps.
         let mut types: Vec<Type> = Vec::new();
-        let mut columns: Arc<[Column]> = Arc::new([]);
+        let mut columns: Vec<Column> = Vec::new();
         loop {
             match self.read().await? {
                 Message::CloseComplete | Message::ParseComplete | Message::NoData => {}
@@ -1116,7 +1116,7 @@ impl Client {
         let stmt = Arc::new(Statement {
             name,
             types,
-            columns,
+            columns: columns.into(),
         });
         self.cache().insert(sql, stmt.clone());
         Ok(stmt)
