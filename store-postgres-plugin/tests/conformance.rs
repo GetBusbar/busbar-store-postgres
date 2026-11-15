@@ -110,9 +110,19 @@ fn transcript(
     live: Option<&str>,
 ) -> serde_json::Value {
     let refusals:Vec<_>=["","{}","{ not json",r#"{"url":5}"#,r#"{"url":"host=127.0.0.1 port=1 user=conf password=s3cret-conf dbname=x connect_timeout=2"}"#].iter().map(|s|open(s).expect_err("invalid settings refused")).collect();
-    assert!(refusals[..4]
-        .iter()
-        .all(|s| s == "primitive store open failed: plugin answered unknown"));
+    // The plugin's own reason, as core reports every kind's open; no settings value is quoted.
+    const REFUSED: &str =
+        "plugin 'busbar-store-postgres' open failed: invalid postgres plugin config: ";
+    let required = format!("{REFUSED}`url` is required (a libpq connection string)");
+    assert_eq!(
+        refusals[..4],
+        [
+            required.clone(),
+            required,
+            format!("{REFUSED}settings: not a JSON document (line 1, column 3)"),
+            format!("{REFUSED}url: settings: invalid type: integer `***`, expected a string"),
+        ]
+    );
     assert!(!refusals[4].contains("s3cret-conf"));
     let durable = live.map(|url| {
         let database = common::temp_db::TempDb::create(url, "pg_transcript");

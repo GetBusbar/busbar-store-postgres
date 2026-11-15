@@ -178,7 +178,7 @@ fn loaded(settings: &str, fault: bool) -> (String, Arc<Counts>) {
     })
     .expect_err("the scripted peer ends the connect with a refusal");
     assert!(
-        error == "primitive store open failed: plugin answered unknown",
+        error == "plugin 'busbar-store-postgres' open failed: postgres v4 connection unavailable",
         "native errors remain content-free: {error}"
     );
     (error, counts)

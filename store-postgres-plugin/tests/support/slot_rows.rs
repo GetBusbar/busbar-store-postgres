@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The slot-row commit rule (STORE-TRANSACTIONS §2.5, §8) through the actual linked door: the
-//! shared SDK conformance cases, the receipt-era refusal and the per-commit statement budget.
+//! shared SDK conformance cases, and the receipt-era refusal. The per-commit transaction budget (pg_stat counters) is a QA case.
 use super::*;
 use busbar_contract::abi::sdk::store::v4::conformance as cases;
 use common::temp_db::TempDb;
-use std::time::{Duration, Instant};
 
 /// One real store over its own empty database. The store's clock is the server's
 /// `clock_timestamp()`, which a test cannot move.
@@ -92,7 +91,7 @@ fn slot_no_growth() {
     assert!(!common::run(cases::no_growth(
         &subject,
         cases::NO_GROWTH_COMMITS,
-        64
+        cases::NO_GROWTH_PEAK
     )));
     let receipts: bool = postgres::Client::connect(&subject.url, postgres::NoTls)
         .unwrap()
@@ -159,132 +158,4 @@ fn receipt_era_dataset_is_refused_at_open_and_untouched() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(tables, ["metadata", "receipts", "records"]);
-}
-
-/// Transaction counters of the store's database, read from the administrator database so
-/// the measuring session never counts itself.
-fn transactions(admin: &mut postgres::Client, name: &str) -> (i64, i64) {
-    admin
-        .batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
-        .unwrap();
-    let row = admin
-        .query_one(
-            "SELECT xact_commit, xact_rollback FROM pg_catalog.pg_stat_database WHERE datname=$1",
-            &[&name],
-        )
-        .unwrap();
-    (row.get(0), row.get(1))
-}
-/// Statistics reach shared memory when a backend idles (at most ~10 s late): wait until
-/// two reads 11 s apart agree.
-fn settled(admin: &mut postgres::Client, name: &str) -> (i64, i64) {
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let mut last = transactions(admin, name);
-    loop {
-        std::thread::sleep(Duration::from_secs(11));
-        let now = transactions(admin, name);
-        if now == last {
-            return now;
-        }
-        assert!(Instant::now() < deadline, "statistics never settled");
-        last = now;
-    }
-}
-/// Sessions opened to the store's database so far: each new connection is a transaction of its own
-/// (diagnostic for the per-commit budget).
-fn sessions(admin: &mut postgres::Client, name: &str) -> i64 {
-    admin
-        .query_one(
-            "SELECT sessions FROM pg_catalog.pg_stat_database WHERE datname=$1",
-            &[&name],
-        )
-        .unwrap()
-        .get(0)
-}
-/// Vacuums and analyzes autovacuum has run in the store's database so far, catalogs included
-/// (one transaction of `store`; diagnostic for the per-commit budget).
-fn autovacuums(store: &mut postgres::Client) -> i64 {
-    store
-        .query_one(
-            "SELECT COALESCE(sum(autovacuum_count + autoanalyze_count), 0)::bigint FROM pg_catalog.pg_stat_all_tables",
-            &[],
-        )
-        .unwrap()
-        .get(0)
-}
-/// Inserted, updated and deleted tuples of the slot table (one transaction of `store`).
-fn slot_tuples(store: &mut postgres::Client) -> (i64, i64, i64) {
-    let row = store
-        .query_one(
-            "SELECT pg_catalog.pg_stat_get_tuples_inserted(c.oid), pg_catalog.pg_stat_get_tuples_updated(c.oid), pg_catalog.pg_stat_get_tuples_deleted(c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4' AND c.relname='slots'",
-            &[],
-        )
-        .unwrap();
-    (row.get(0), row.get(1), row.get(2))
-}
-
-/// 8.13: a hit-path commit is one transaction holding one slot-row update, and nothing
-/// runs after it commits (receipt maintenance used to add a transaction per commit).
-#[test]
-fn hit_path_commit_is_one_transaction_with_one_slot_update_and_no_post_commit_work() {
-    const COMMITS: i64 = 100;
-    let admin_url = common::postgres_url().expect("owned live PostgreSQL fixture required");
-    let subject = Subject::new("pg_slot_round_trips");
-    let name = subject.url.rsplit('/').next().unwrap().to_string();
-    let mut admin = postgres::Client::connect(&admin_url, postgres::NoTls).unwrap();
-    let mut store = postgres::Client::connect(&subject.url, postgres::NoTls).unwrap();
-    // Autovacuum would add its own transactions to the database counters.
-    store
-        .batch_execute(
-            "ALTER TABLE busbar_persistence_v4.records SET (autovacuum_enabled=false); ALTER TABLE busbar_persistence_v4.slots SET (autovacuum_enabled=false)",
-        )
-        .unwrap();
-    common::initialize(&subject.store);
-    let at = common::address(9, b"hot");
-    let commit = |seq: u64| {
-        let candidate = common::prepare(
-            &subject.store,
-            (u128::from(seq) << 64) | 7,
-            vec![],
-            vec![common::put(at.clone(), &seq.to_le_bytes())],
-        );
-        let key = CommitKey::slotted(
-            7,
-            seq,
-            &busbar_contract::caps::SlotSeal::acquire_for_tests(),
-        )
-        .unwrap();
-        assert!(matches!(
-            common::run(subject.store.commit(candidate, key)).unwrap(),
-            Decision::Applied(_)
-        ));
-    };
-    // First use of the slot creates its row; every later commit is the hit path.
-    commit(1);
-    let vacuums_before = autovacuums(&mut store);
-    let before = settled(&mut admin, &name);
-    let sessions_before = sessions(&mut admin, &name);
-    // This read is the one store-database transaction inside the window besides the commits.
-    let tuples_before = slot_tuples(&mut store);
-    for seq in 2..=(COMMITS as u64 + 1) {
-        commit(seq);
-    }
-    let after = settled(&mut admin, &name);
-    let sessions_after = sessions(&mut admin, &name);
-    let tuples_after = slot_tuples(&mut store);
-    let vacuums_after = autovacuums(&mut store);
-    assert_eq!(
-        after.0 - before.0,
-        COMMITS + 1,
-        "one transaction per hit-path commit and none after it: {before:?} -> {after:?} (sessions {sessions_before} -> {sessions_after}, autovacuum runs {vacuums_before} -> {vacuums_after})"
-    );
-    assert_eq!(after.1, before.1, "no hit-path commit rolls back");
-    assert_eq!(tuples_after.0, tuples_before.0, "a hit inserts no slot row");
-    assert_eq!(
-        tuples_after.1 - tuples_before.1,
-        COMMITS,
-        "one slot update per commit"
-    );
-    assert_eq!(tuples_after.2, tuples_before.2);
-    assert_eq!(cases::Subject::slot_rows(&subject, common::WRITER), 1);
 }

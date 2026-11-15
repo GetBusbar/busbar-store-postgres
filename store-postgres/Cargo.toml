@@ -59,7 +59,6 @@ rustls-pki-types = { workspace = true }
 rcgen = { workspace = true }
 
 busbar-core-connector = { workspace = true }
-busbar-transport-tcp = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 

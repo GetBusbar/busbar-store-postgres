@@ -1,35 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Actual file-drop boot plus native persistence across plugin unload/reload.
-//! Business policy is exercised through the core HTTP scenario in admin_api_e2e.
+//! Core's published binary admits the file-dropped plugin, plus native persistence across plugin
+//! unload/reload. The full boot on a live server and the administration surface are
+//! assembled-product cases, owned by the QA suite (GetBusbar/busbar #217).
 
 pub mod common;
 use common::temp_db::TempDb;
 
 use common::{plugin_path, postgres_url, real_binaries, E2E_RELEASE_PRIVKEY};
 
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// RAII guard for a spawned child process: kills and reaps it on drop, including when a panic
-/// unwinds partway through the test (unlike a manual `child.kill()` call placed after the code that
-/// might panic, which never runs if an earlier assertion fails first).
-struct ChildGuard(Child, PathBuf);
-
-impl ChildGuard {
-    fn output(&self) -> String {
-        std::fs::read_to_string(&self.1).unwrap_or_else(|e| format!("<log unreadable: {e}>"))
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use std::process::Command;
 
 fn cfg(url: &str) -> String {
     serde_json::json!({ "url": url }).to_string()
@@ -63,12 +44,14 @@ fn set_referenced_secret_envs(cmd: &mut Command, config_text: &str) {
     }
 }
 
-/// THE REAL END-TO-END INSTALL PROOF: pack the plugin, drop it in a real `plugins.dir`, run the real
-/// `busbar --validate` against a config naming `store: { module: postgres }` (trust/manifest gate
-/// proof), then boot a REAL `busbar` process (no `--validate`) and poll for real Postgres to
-/// actually be touched — via the documented file-drop mechanism, never a direct `load_store()` call.
+/// CORE ADMITS THE FILE-DROPPED PLUGIN: pack the plugin, drop it in a real `plugins.dir` and run
+/// core's published `busbar --validate` against a config naming `store: { module: postgres }`
+/// (archive pin, manifest, trust and preflight gates in the real host). The config binds no data
+/// listener: this repo installs no accepting transport, and core refuses an explicit `listen:` that
+/// none declares. Booting a real busbar on this store against a live server is a full boot, owned
+/// by the QA suite (GetBusbar/busbar #217).
 #[test]
-fn load_and_exercise_postgres_plugin_via_file_drop() {
+fn core_validates_a_config_on_the_file_dropped_postgres_plugin() {
     let Some(admin_url) = postgres_url() else {
         return;
     };
@@ -125,29 +108,18 @@ fn load_and_exercise_postgres_plugin_via_file_drop() {
     );
 
     let config = work.join("config.yaml");
-    let providers = work.join("providers.yaml");
-
-    std::fs::write(
-        &providers,
-        "mock:\n  protocol: anthropic\n  base_url: \"http://127.0.0.1:9\"\n",
-    )
-    .unwrap();
+    // The published build refuses a config with no providers file beside it; this one declares none.
+    std::fs::write(work.join("providers.yaml"), "{}\n").unwrap();
     let config_text = format!(
-        "listen: \"127.0.0.1:0\"\n\
-         store:\n  module: postgres\n  settings: {{ url: \"{url}\" }}\n\
+        "store:\n  module: postgres\n  settings: {{ url: \"{url}\" }}\n\
          plugins:\n  enabled: true\n  dir: {}\n  fetch:\n    - url: \"https://plugins.example/store-postgres.tar.gz\"\n      sha256: \"{archive_pin}\"\n  trust:\n    allow_unsigned: true\n\
-         auth:\n  chain: []\n\
-         providers:\n  mock:\n    api_key: {{ env: MOCK_KEY }}\n\
-         models:\n  test-model:\n    provider: mock\n",
+         auth:\n  chain: []\n",
         plugins_dir.display()
     );
     std::fs::write(&config, &config_text).unwrap();
 
     let mut validate_cmd = Command::new(&busbar_bin);
-    validate_cmd
-        .arg("--validate")
-        .env("BUSBAR_CONFIG", &config)
-        .env("BUSBAR_PROVIDERS", &providers);
+    validate_cmd.arg("--validate").env("BUSBAR_CONFIG", &config);
     set_referenced_secret_envs(&mut validate_cmd, &config_text);
     let out = validate_cmd.output().expect("run busbar --validate");
     assert!(
@@ -157,78 +129,7 @@ fn load_and_exercise_postgres_plugin_via_file_drop() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let boot_log = work.join("boot.log");
-    let boot_log_out = std::fs::File::create(&boot_log).expect("create the boot log");
-    let boot_log_err = boot_log_out.try_clone().expect("dup the boot log handle");
-    let mut boot_cmd = Command::new(&busbar_bin);
-    boot_cmd
-        .env("BUSBAR_CONFIG", &config)
-        .env("BUSBAR_PROVIDERS", &providers)
-        .env("BUSBAR_STATE_FILE", "")
-        .stdout(Stdio::from(boot_log_out))
-        .stderr(Stdio::from(boot_log_err));
-
-    set_referenced_secret_envs(&mut boot_cmd, &config_text);
-    let child = boot_cmd.spawn().expect("spawn a real busbar boot");
-    let mut guard = ChildGuard(child, boot_log);
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let booted = loop {
-        if let Ok(mut raw) = postgres::Client::connect(&url, postgres::NoTls) {
-            if let Ok(row) = raw.query_one(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='busbar_persistence_v4' AND table_name='metadata')",
-                &[],
-            ) {
-                let exists: bool = row.get(0);
-                if exists {
-                    break true;
-                }
-            }
-        }
-        if let Ok(Some(status)) = guard.0.try_wait() {
-            panic!(
-                "busbar exited before creating the postgres schema (status: {status})\n\
-                 --- boot output ---\n{}",
-                guard.output()
-            );
-        }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(
-        booted,
-        "a real busbar boot with the file-dropped postgres plugin must create the native metadata table \
-         (via primitive Store readiness) within 15s -- proof the real dlopen+connect path executed \
-         during boot, not a no-op\n--- boot output ---\n{}",
-        guard.output()
-    );
-
-    let mut raw = postgres::Client::connect(&url, postgres::NoTls)
-        .expect("raw connect to the fresh database");
-    let facts: Vec<u8> = raw
-        .query_one("SELECT facts FROM busbar_persistence_v4.metadata", &[])
-        .expect("native metadata committed")
-        .get(0);
-    let facts = busbar_contract::abi::sdk::store::v4::metadata::decode(&facts).unwrap();
-    assert_ne!(facts.dataset.0, [0; 16]);
-
-    assert!(
-        matches!(guard.0.try_wait(), Ok(None)),
-        "the real busbar boot must still be running on the file-dropped postgres store, not have \
-         exited after creating the schema\n--- boot output ---\n{}",
-        guard.output()
-    );
-
-    let _direct = common::linked(&cfg(&url)).expect(
-        "connect directly, bypassing the plugin entirely, to confirm the schema the real boot \
-         created is usable",
-    );
-
-    drop(_direct);
-    drop(raw);
-    drop(guard);
+    drop(tmp);
     let _ = std::fs::remove_dir_all(&work);
 }
 
@@ -241,17 +142,28 @@ fn load_and_exercise_postgres_plugin_bad_config_fails_over_abi() {
 
     let err = common::dropped_at(&path, "{ not json")
         .expect_err("malformed config JSON must fail to load, not silently succeed");
-    assert_eq!(err, "primitive store open failed: plugin answered unknown");
+    assert_eq!(
+        err,
+        "plugin 'busbar-store-postgres' open failed: invalid postgres plugin config: settings: \
+         not a JSON document (line 1, column 3)"
+    );
 
     let err = common::dropped_at(&path, "{}").expect_err("a config missing url must fail to load");
-    assert_eq!(err, "primitive store open failed: plugin answered unknown");
+    assert_eq!(
+        err,
+        "plugin 'busbar-store-postgres' open failed: invalid postgres plugin config: `url` is \
+         required (a libpq connection string)"
+    );
 
     let err = common::dropped_at(
         &path,
         &cfg("postgres://u:p@127.0.0.1:1/definitely_not_a_real_db"),
     )
     .expect_err("an unreachable postgres target must fail to load");
-    assert_eq!(err, "primitive store open failed: plugin answered unknown");
+    assert_eq!(
+        err,
+        "plugin 'busbar-store-postgres' open failed: postgres v4 connection unavailable"
+    );
 }
 
 /// A non-plugin library (or a missing file) is refused with a clear error, never a crash. Same
