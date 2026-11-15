@@ -240,7 +240,10 @@ impl Query for Q<'_> {
     }
 }
 /// The advisory locks a plan takes, gate first, in key order.
-fn lock_stmts<'a>(exclusive_gate: bool, plan: &'a LockPlan) -> impl Iterator<Item = Q<'a>> + 'a {
+fn lock_stmts<'a>(
+    exclusive_gate: bool,
+    plan: &'a LockPlan,
+) -> impl Iterator<Item = Q<'a>> + Send + 'a {
     std::iter::once(Q::Lock(exclusive_gate, GLOBAL_GATE)).chain(
         plan.0
             .iter()
@@ -957,8 +960,6 @@ pub(super) async fn commit(
             Mutation::DeleteRange { namespace, .. } => namespace.0,
         });
     }
-    let reads =
-        || std::iter::once(Q::Now).chain(expected_gets(c, &affected).map(|a| Q::Get(a, false)));
     let (root, writer, initializing, ahead) = if initialization {
         let root = get(&mut tx, root_at, true).await?;
         let initializing = if root.is_none() {
@@ -986,7 +987,7 @@ pub(super) async fn commit(
         tx.pipeline(
             &mut [Q::Get(root_at, true), Q::Get(writer_at, true)]
                 .into_iter()
-                .chain(reads()),
+                .chain(reads(c, &affected)),
         )
         .await;
         let root = fetched(opt(&mut tx)?, root_at)?;
@@ -1032,7 +1033,7 @@ pub(super) async fn commit(
         }
     }
     if !ahead {
-        tx.pipeline(&mut reads()).await;
+        tx.pipeline(&mut reads(c, &affected)).await;
     }
     // Share locks survive until COMMIT. A closing writer transition must wait for these
     // admitted transactions before it deletes the writer's slot rows.
@@ -1174,7 +1175,7 @@ fn closed_writer(m: &Mutation<Own>) -> Option<[u8; 16]> {
 fn expected_gets<'a>(
     c: &'a Candidate<Own>,
     affected: &'a BTreeSet<[u8; 16]>,
-) -> impl Iterator<Item = At<'a>> + 'a {
+) -> impl Iterator<Item = At<'a>> + Send + 'a {
     c.predicates
         .iter()
         .map(|p| At::from(&p.address))
@@ -1187,6 +1188,13 @@ fn expected_gets<'a>(
         .filter(|a| queried(*a))
         .chain(affected.iter().map(At::generation))
 }
+/// The clock, then every get [`commit`]'s checks make ([`expected_gets`]).
+fn reads<'a>(
+    c: &'a Candidate<Own>,
+    affected: &'a BTreeSet<[u8; 16]>,
+) -> impl Iterator<Item = Q<'a>> + Send + 'a {
+    std::iter::once(Q::Now).chain(expected_gets(c, affected).map(|a| Q::Get(a, false)))
+}
 /// A put's answers: the full address the server holds, then the one row the upsert wrote.
 fn put_answered(tx: &mut Transaction<'_>, a: At<'_>) -> Result<(), Failure> {
     // Verify full address even for a digest conflict: never overwrite a collision.
@@ -1198,19 +1206,14 @@ fn put_answered(tx: &mut Transaction<'_>, a: At<'_>) -> Result<(), Failure> {
     }
     Ok(())
 }
-/// Every effect of an admitted candidate, in the order the candidate lists them, then the
-/// generation advances, the slot row's Applied verdict and the closed writers' slot rows: one
-/// round trip (per [`crate::pgwire::Client::pipeline`] bound). Each put and delete still verifies
-/// the full address the server holds first, and is judged in order; the transaction commits only
-/// when every one passed, so a statement sent ahead of a refusal is rolled back with it, and an
-/// upsert never overwrites a collision.
-async fn write_effects(
-    tx: &mut Transaction<'_>,
-    prepared: &PreparedCandidate<Own>,
-    advances: &BTreeMap<[u8; 16], u64>,
-    slot: &Recorded,
-) -> Result<(), Failure> {
-    let c = prepared.candidate();
+/// The statements [`write_effects`] pipelines, in its order: each effect (a put or delete after its
+/// address check), each generation advance (likewise), `record`, then each closed writer's slot-row
+/// removal.
+fn effect_stmts<'a>(
+    c: &'a Candidate<Own>,
+    advances: &'a BTreeMap<[u8; 16], u64>,
+    record: Option<Q<'a>>,
+) -> impl Iterator<Item = Q<'a>> + Send + 'a {
     let effects = c.mutations.iter().flat_map(|m| {
         let (check, effect) = match m {
             Mutation::Put { address, value } => (
@@ -1240,6 +1243,28 @@ async fn write_effects(
             .into_iter()
             .chain(std::iter::once(Q::Advance(ns, generation.to_le_bytes())))
     });
+    // Closure deletes the closed writer's rows, serialized by the exclusive control-namespace
+    // lock and the writer row share locks of its admitted transactions.
+    let closes = c
+        .mutations
+        .iter()
+        .filter_map(closed_writer)
+        .map(Q::CloseSlots);
+    effects.chain(generations).chain(record).chain(closes)
+}
+/// Every effect of an admitted candidate, in the order the candidate lists them, then the
+/// generation advances, the slot row's Applied verdict and the closed writers' slot rows: one
+/// round trip (per [`crate::pgwire::Client::pipeline`] bound). Each put and delete still verifies
+/// the full address the server holds first, and is judged in order; the transaction commits only
+/// when every one passed, so a statement sent ahead of a refusal is rolled back with it, and an
+/// upsert never overwrites a collision.
+async fn write_effects(
+    tx: &mut Transaction<'_>,
+    prepared: &PreparedCandidate<Own>,
+    advances: &BTreeMap<[u8; 16], u64>,
+    slot: &Recorded,
+) -> Result<(), Failure> {
+    let c = prepared.candidate();
     // Step 6: the Applied verdict in the locked slot row (a self-fenced send has none).
     let record = match slot.row {
         Some((index, seq)) => {
@@ -1255,15 +1280,7 @@ async fn write_effects(
         }
         None => None,
     };
-    // Closure deletes the closed writer's rows, serialized by the exclusive control-namespace
-    // lock and the writer row share locks of its admitted transactions.
-    let closes = c
-        .mutations
-        .iter()
-        .filter_map(closed_writer)
-        .map(Q::CloseSlots);
-    tx.pipeline(&mut effects.chain(generations).chain(record).chain(closes))
-        .await;
+    tx.pipeline(&mut effect_stmts(c, advances, record)).await;
     // Judge every answer in the order running each statement in turn would have.
     for m in &c.mutations {
         match m {
