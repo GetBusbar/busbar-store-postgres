@@ -203,6 +203,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -220,7 +221,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=91c94d029793b15ed41bb2316ba291be21505fe3#91c94d029793b15ed41bb2316ba291be21505fe3"
+source = "git+https://github.com/GetBusbar/busbar?rev=f03d03fbccf3c410eb296ec2381a52abd00a66cf#f03d03fbccf3c410eb296ec2381a52abd00a66cf"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -255,7 +256,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=91c94d029793b15ed41bb2316ba291be21505fe3#91c94d029793b15ed41bb2316ba291be21505fe3"
+source = "git+https://github.com/GetBusbar/busbar?rev=f03d03fbccf3c410eb296ec2381a52abd00a66cf#f03d03fbccf3c410eb296ec2381a52abd00a66cf"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -268,11 +269,12 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=dd45a46ea8e44292d778771a7162040170ef1875#dd45a46ea8e44292d778771a7162040170ef1875"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f03d03fbccf3c410eb296ec2381a52abd00a66cf#f03d03fbccf3c410eb296ec2381a52abd00a66cf"
 dependencies = [
  "aws-lc-rs",
- "aws-lc-sys",
+ "curve25519-dalek",
  "dimpl",
+ "md-5",
  "rcgen",
  "rustls",
  "rustls-webpki",
@@ -282,7 +284,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=91c94d029793b15ed41bb2316ba291be21505fe3#91c94d029793b15ed41bb2316ba291be21505fe3"
+source = "git+https://github.com/GetBusbar/busbar?rev=f03d03fbccf3c410eb296ec2381a52abd00a66cf#f03d03fbccf3c410eb296ec2381a52abd00a66cf"
 dependencies = [
  "libloading",
  "loom",
@@ -293,7 +295,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-abi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=91c94d029793b15ed41bb2316ba291be21505fe3#91c94d029793b15ed41bb2316ba291be21505fe3"
+source = "git+https://github.com/GetBusbar/busbar?rev=f03d03fbccf3c410eb296ec2381a52abd00a66cf#f03d03fbccf3c410eb296ec2381a52abd00a66cf"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -310,7 +312,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=91c94d029793b15ed41bb2316ba291be21505fe3#91c94d029793b15ed41bb2316ba291be21505fe3"
+source = "git+https://github.com/GetBusbar/busbar?rev=f03d03fbccf3c410eb296ec2381a52abd00a66cf#f03d03fbccf3c410eb296ec2381a52abd00a66cf"
 dependencies = [
  "arc-swap",
  "busbar-contract",
@@ -337,11 +339,13 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-test"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=91c94d029793b15ed41bb2316ba291be21505fe3#91c94d029793b15ed41bb2316ba291be21505fe3"
+source = "git+https://github.com/GetBusbar/busbar?rev=f03d03fbccf3c410eb296ec2381a52abd00a66cf#f03d03fbccf3c410eb296ec2381a52abd00a66cf"
 dependencies = [
  "busbar-contract",
  "busbar-plugin-abi",
  "busbar-plugin-loader",
+ "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -426,7 +430,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.3.0",
  "rand_core 0.10.1",
 ]
 
@@ -486,6 +490,15 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cpufeatures"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "cpufeatures"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
@@ -542,6 +555,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "curve25519-dalek"
+version = "4.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "curve25519-dalek-derive",
+ "fiat-crypto",
+ "rustc_version",
+ "subtle",
+]
+
+[[package]]
+name = "curve25519-dalek-derive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -577,6 +615,7 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -682,6 +721,12 @@ dependencies = [
  "serde",
  "simdutf8",
 ]
+
+[[package]]
+name = "fiat-crypto"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "filetime"
@@ -1691,6 +1736,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc_version"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
+dependencies = [
+ "semver",
+]
+
+[[package]]
 name = "rusticata-macros"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1751,6 +1805,12 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
@@ -1829,7 +1889,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.3.0",
  "digest",
 ]
 
