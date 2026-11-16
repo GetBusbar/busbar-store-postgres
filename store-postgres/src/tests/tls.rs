@@ -481,7 +481,7 @@ fn startup_options(dsn_query: &str) -> String {
         let _ = s.write_all(&fatal("3D000", "no such database"));
     });
     let e = open_loaded(&settings_of(&format!(
-        "postgres://u:zq9pw@127.0.0.1:{port}/d{dsn_query}"
+        "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=disable{dsn_query}"
     )))
     .expect_err("the fake server refuses the startup");
     assert_eq!(
@@ -547,6 +547,48 @@ fn a_server_that_declines_tls_fails_the_open() {
     assert!(!e.is_empty());
 }
 
+/// TRANSPORT-SECURITY-POLICY §5/§6 (owner D5): with no sslmode the store asks for TLS (an
+/// SSLRequest) to every host, loopback included, and a server that answers `N` fails the open.
+/// Nothing is ever sent in clear: no 1.5.5 plaintext startup to loopback.
+#[test]
+fn a_missing_sslmode_asks_for_tls_and_never_falls_back_to_plaintext() {
+    const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F];
+    let first = Arc::new(Mutex::new(Vec::<[u8; 8]>::new()));
+    let after = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (seen_first, seen_after) = (first.clone(), after.clone());
+    let port = fake_server(move |mut s| {
+        let mut req = [0_u8; 8];
+        if s.read_exact(&mut req).is_err() {
+            return;
+        }
+        seen_first.lock().unwrap().push(req);
+        let _ = s.write_all(b"N");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut rest = [0_u8; 256];
+        if let Ok(n) = s.read(&mut rest) {
+            seen_after.lock().unwrap().extend_from_slice(&rest[..n]);
+        }
+    });
+    for dsn in [
+        format!("postgres://u:zq9pw@127.0.0.1:{port}/d"),
+        format!("host=127.0.0.1 port={port} user=u dbname=d password=zq9pw"),
+    ] {
+        let e = open_loaded(&settings_of(&dsn)).expect_err("no TLS, no connection");
+        assert!(!e.is_empty());
+        assert!(!e.contains("zq9pw"), "{e}");
+    }
+    let first = first.lock().unwrap().clone();
+    assert!(!first.is_empty(), "the store dialled");
+    assert!(
+        first.iter().all(|r| *r == SSL_REQUEST),
+        "every connection opened with an SSLRequest, never a plaintext startup: {first:?}"
+    );
+    assert!(
+        after.lock().unwrap().is_empty(),
+        "nothing in clear after the server's N"
+    );
+}
+
 /// RED before the trust store: `prefer` asked for TLS, took the server's `N` and went on in
 /// plaintext (an on-path attacker's downgrade), and `allow` sent no SSLRequest at all. Both are now
 /// refused before any byte is dialled (BUSBAR-3142), even to loopback.
@@ -575,7 +617,7 @@ fn startup_carries_no_options_of_the_stores_own() {
         "no `options` in the startup message"
     );
     assert_eq!(
-        startup_options("?options=-c%20statement_timeout%3D5000"),
+        startup_options("&options=-c%20statement_timeout%3D5000"),
         "-c statement_timeout=5000"
     );
 }
@@ -591,7 +633,9 @@ fn an_oversized_declared_message_length_is_refused() {
     });
     let started = Instant::now();
     let e = open_within(
-        settings_of(&format!("postgres://u:zq9pw@127.0.0.1:{port}/d")),
+        settings_of(&format!(
+            "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=disable"
+        )),
         Duration::from_secs(4),
     )
     .expect("the open returned promptly")
@@ -611,7 +655,9 @@ fn an_oversized_authentication_frame_is_refused_at_its_header() {
         }
     });
     let error = open_within(
-        settings_of(&format!("postgres://u:zq9pw@127.0.0.1:{port}/d")),
+        settings_of(&format!(
+            "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=disable"
+        )),
         Duration::from_secs(1),
     )
     .expect("header rejected promptly")
@@ -627,7 +673,7 @@ fn a_quoted_password_with_an_escaped_quote_is_scrubbed_whole() {
         }
     });
     let dsn =
-        format!("host=127.0.0.1 port={port} user=u dbname=d password='it\\'s tail-of-secret'");
+        format!("host=127.0.0.1 port={port} user=u dbname=d sslmode=disable password='it\\'s tail-of-secret'");
     let e = open_loaded(&settings_of(&dsn)).expect_err("the server refuses");
     assert!(!e.is_empty());
     assert!(
@@ -668,7 +714,7 @@ fn a_fatal_then_eof_on_a_simple_query_refuses_the_native_open() {
         }
     });
     let e = open_loaded(&settings_of(&format!(
-        "postgres://u:zq9pw@127.0.0.1:{port}/d"
+        "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=disable"
     )))
     .expect_err("the server shut the session down");
     assert!(!e.is_empty());
@@ -701,7 +747,7 @@ fn a_fatal_then_eof_on_a_parse_refuses_the_native_open() {
         }
     });
     let e = open_loaded(&settings_of(&format!(
-        "postgres://u:zq9pw@127.0.0.1:{port}/d"
+        "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=disable"
     )))
     .expect_err("the server shut the session down");
     assert!(!e.is_empty());
@@ -736,7 +782,7 @@ fn the_oracle_url_options_cell_preserves_startup_bytes_and_refuses() {
     let url = format!(
         "postgres://oracle:oracle-pw@127.0.0.1:{port}/busbar?application_name=busbar-oracle\
          &options=-c%20statement_timeout%3D5000&connect_timeout=5&keepalives=1\
-         &target_session_attrs=any"
+         &target_session_attrs=any&sslmode=disable"
     );
     let e = open_within(settings_of(&url), Duration::from_secs(20))
         .expect("the open finished")
@@ -769,7 +815,9 @@ fn an_oversized_parameter_description_is_refused_at_its_header() {
         }
     });
     let error = open_within(
-        settings_of(&format!("postgres://u:zq9pw@127.0.0.1:{port}/d")),
+        settings_of(&format!(
+            "postgres://u:zq9pw@127.0.0.1:{port}/d?sslmode=disable"
+        )),
         Duration::from_secs(1),
     )
     .expect("header rejected promptly")

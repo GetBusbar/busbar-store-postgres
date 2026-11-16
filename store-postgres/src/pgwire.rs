@@ -28,13 +28,14 @@ use busbar_contract::secure::SecureString;
 mod receive;
 use receive::ReceiveBuffer;
 
-/// Whether the connection is secured (libpq's `sslmode`). `disable` connects in plaintext (no
-/// SSLRequest), which busbar's host admits only to loopback or to a host an exact
-/// `advanced.tls.destinations` entry with `plaintext: true` names; `require`, `verify-ca` and
-/// `verify-full` ask for TLS and secure the connection through the host (busbar's trust store,
-/// `advanced.tls`), refusing a server that declines. `prefer` and `allow` (opportunistic: an
-/// on-path attacker can strip them to plaintext) are refused, and so is a missing sslmode for a
-/// host that is not loopback (BUSBAR-3142; owner sign-off 2026-11-13: encryption required).
+/// Whether the connection is secured (libpq's `sslmode`; TRANSPORT-SECURITY-POLICY §5). `require`,
+/// `verify-ca`, `verify-full` **and a missing sslmode** (the secure default, for every host,
+/// loopback included) ask for TLS in band (an SSLRequest, then the host's verified upgrade against
+/// busbar's trust store, `advanced.tls`), and a server that declines fails the connect.
+/// `disable` is plaintext, which busbar's host decides on (the instance's explicit
+/// `insecure_transport` acceptance); the store applies no loopback rule of its own. `prefer` and
+/// `allow` are opportunistic (an on-path attacker can strip them to plaintext) and are refused
+/// (BUSBAR-3142).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
     /// Plaintext.
@@ -43,25 +44,26 @@ pub enum SslMode {
     Require,
 }
 
-/// The refusal of an opportunistic or missing `sslmode` (BUSBAR-3142).
-pub(crate) fn opportunistic_refused(what: &str) -> Error {
+/// The refusal of an opportunistic `sslmode` (`prefer` or `allow`; BUSBAR-3142).
+pub(crate) fn opportunistic_refused(mode: &str) -> Error {
     // Rendered once, in the cold module: only a refused DSN reaches here.
     config_err(crate::cold::rendered(&format_args!(
-        "BUSBAR-3142: {what}: busbar requires encryption to a database that is not loopback, and \
-         has no opportunistic TLS (an on-path attacker can answer the SSLRequest with N and strip \
-         the session to plaintext). Set sslmode=require (or verify-ca/verify-full; all are \
-         verified against busbar's trust store, advanced.tls); busbar --migrate-config rewrites \
-         it. sslmode=disable is accepted for a loopback database or one an exact \
-         advanced.tls.destinations entry with plaintext: true names"
+        "BUSBAR-3142: sslmode={mode} is opportunistic: it falls back to plaintext without telling \
+         anyone, which busbar never does. Set sslmode=require (busbar verifies the server against \
+         advanced.tls), or set sslmode=disable and accept plaintext explicitly with \
+         insecure_transport: {{ accept: plaintext, reason: \"<why>\" }} on this instance."
     )))
 }
 
-/// Whether `host` is loopback by its spelling (`localhost`, or a loopback literal).
-pub(crate) fn is_loopback(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+/// The failure of a TLS connect whose server answers the SSLRequest with `N` (BUSBAR-3142,
+/// TRANSPORT-SECURITY-POLICY §5): no plaintext fallback, and the line that would accept it.
+pub(crate) fn declined_tls(address: &str) -> Error {
+    tls_err(format_args!(
+        "BUSBAR-3142: the postgres server at {address} does not offer TLS, and busbar connects \
+         only over verified TLS. Turn on TLS on the server, or set sslmode=disable and add this \
+         line to this instance's block: insecure_transport: {{ accept: plaintext, reason: \
+         \"<why this is acceptable>\" }}"
+    ))
 }
 
 /// Which kind of session a connect accepts (libpq's `target_session_attrs`): the others libpq has
@@ -777,7 +779,7 @@ impl Client {
             self.send(&out).await?;
             let answer = self.read_byte().await?;
             if answer != b'S' {
-                return Err(tls_err("server does not support TLS"));
+                return Err(declined_tls(&endpoint.address));
             }
             self.upgrade(endpoint).await?;
         }
