@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! PostgreSQL primitive persistence over the host connector, with a separate historical reader.
+//! THE POSTGRES STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-abi`): a
+//! driver that runs STORE-TRANSACTIONS M1 over PostgreSQL and reports facts. It reaches its server only through
+//! the host's Need steps (OPEN, STARTTLS, WRITE, READ, CLOSE); domain records, claims, retention, fences and
+//! epochs belong to core. This crate is the LOGIC and its header ([`PLUGIN`], from `plugin!`); the dropped-in
+//! `cdylib` is the sibling `busbar-store-postgres-plugin` crate, which exports the same header as
+//! `busbar_plugin` (`export!`).
 #![forbid(unsafe_code)]
 
+mod cells;
 mod credentials;
-pub(crate) mod legacy;
-// MIGRATE-ON-BOOT §A5: the door's settings `migrate` and the 1.5.5 data step the open runs.
+mod door;
+// MIGRATE-ON-BOOT §A5, round 31: the settings the bag rule keeps and the 1.5.5 data step, both run by `open`.
 mod migrate;
+mod native;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -25,12 +32,17 @@ mod migrate;
     )
 )]
 mod pgwire;
+mod requests;
+mod secure;
 // The cold sibling of the marked modules (LR-157): the text a failure keeps, only.
 mod cold;
 mod settings;
-pub(crate) mod v4;
+mod wire;
 
 use pgwire::Client;
+use std::sync::Arc;
+
+pub use door::PostgresStore;
 
 /// Render a driver error with its CAUSE: `Display` for a server-side failure is just "db error".
 fn render_pg_error(e: &pgwire::Error) -> String {
@@ -58,20 +70,19 @@ fn render_pg_error(e: &pgwire::Error) -> String {
     safe
 }
 
-/// Parsed connection settings and a bounded pool; no business schema or migration policy.
+/// Parsed connection settings and what the instance keeps between ops; no business schema or migration
+/// policy.
 struct ConnectionSettings {
-    shared: std::sync::Arc<Shared>,
+    shared: Arc<Shared>,
 }
-
-/// How many connections an instance keeps: at most eight (1.5.5 kept one).
-pub(crate) const KEPT_CONNECTIONS: usize = 8;
 
 /// What every op of one instance shares.
 pub(crate) struct Shared {
     /// The connection settings.
     pub(crate) config: pgwire::Config,
-    /// The instance's kept connections, bounded at [`KEPT_CONNECTIONS`] (there is no pool setting).
-    pub(crate) pool: std::sync::Arc<busbar_contract::abi::sdk::store::wire::Pool>,
+    /// The statements the server holds per pooled connection, by the host's pooled-connection id (a
+    /// bounded LRU, IF §6.1 rules (a)-(e)).
+    pub(crate) registry: Arc<wire::Registry<pgwire::Statements>>,
     /// The endpoint (an index into the DSN's list) that last connected: the next connect tries it
     /// first.
     pub(crate) endpoint: std::sync::atomic::AtomicUsize,
@@ -80,7 +91,7 @@ pub(crate) struct Shared {
 /// One op's connection: the store's bodies run on it.
 pub(crate) struct Session {
     client: Client,
-    shared: std::sync::Arc<Shared>,
+    shared: Arc<Shared>,
 }
 
 impl std::ops::Deref for Session {
@@ -92,7 +103,7 @@ impl std::ops::Deref for Session {
 
 impl ConnectionSettings {
     /// Capture a borrowed DSN's password before parsing public connection options. Authentication
-    /// and peer-error redaction use the sealed SDK credential; the store keeps no plaintext copy.
+    /// and peer-error redaction use the captured, wiping credential; the store keeps no plaintext copy.
     #[cfg(test)]
     fn new(conn_str: &str) -> Result<Self, String> {
         let config = pgwire::Config::parse(conn_str).map_err(|e| e.to_string())?;
@@ -106,27 +117,27 @@ impl ConnectionSettings {
 
     fn configured(config: pgwire::Config) -> Self {
         Self {
-            shared: std::sync::Arc::new(Shared {
+            shared: Arc::new(Shared {
                 config,
-                pool: busbar_contract::abi::sdk::store::wire::Pool::new(KEPT_CONNECTIONS),
+                registry: Arc::default(),
                 endpoint: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
 
-    pub(crate) fn shared(&self) -> std::sync::Arc<Shared> {
+    pub(crate) fn shared(&self) -> Arc<Shared> {
         self.shared.clone()
     }
 }
 
 impl Session {
-    /// Open one op's connection over `wire`: connect through the host's connector, secure it when
-    /// the settings ask, authenticate.
+    /// Open one op's connection through the host: connect, secure it when the settings ask,
+    /// authenticate (a pooled connection the host hands back is already all three).
     pub(crate) async fn open(
-        wire: busbar_contract::abi::sdk::store::wire::Wire,
-        shared: std::sync::Arc<Shared>,
+        h: &'static busbar_plugin_abi::host::Host,
+        shared: Arc<Shared>,
     ) -> Result<Self, String> {
-        match Client::connect(wire, &shared.config, &shared.endpoint).await {
+        match Client::connect(h, &shared.registry, &shared.config, &shared.endpoint).await {
             Ok(client) => Ok(Self { client, shared }),
             Err(e) => Err(format!(
                 "postgres store: failed to connect: {}",
@@ -135,10 +146,10 @@ impl Session {
         }
     }
 
-    /// The op is done: its connection is kept for the next op if the session is idle, else
-    /// discarded ([`Client::release`]).
+    /// The op is done: its connection is pooled for the next op if the session is idle, else
+    /// dropped ([`Client::finish`]).
     pub(crate) async fn close(mut self) {
-        self.client.release().await;
+        self.client.finish().await;
     }
 
     fn client(&mut self) -> &mut Client {
@@ -146,14 +157,12 @@ impl Session {
     }
 }
 
-pub use v4::{door, MACRO_DOOR};
+/// The header core's loader reads: this store as a linked row, and (through the sibling crate) as the
+/// dropped-in image's one symbol.
+pub use door::PLUGIN;
 pub const NAME: &str = "busbar-store-postgres";
 
 #[cfg(test)]
 mod settings_schema_tests;
 #[cfg(test)]
 mod tests;
-
-// The one-time 1.5.5 upgrade's reading of historical rows: boot-only, never per request, so
-// outside the request-path marker.
-mod source_interpretation;

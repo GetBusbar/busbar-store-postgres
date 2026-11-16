@@ -151,17 +151,21 @@ layout. Legacy application tables are left untouched.
 
 ## How it is built
 
-It is a `cdylib` that serves busbar's store v3 table (`StoreSlots`, via the plugin SDK in
-[`busbar-contract`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-contract))
-and is loaded in-process by busbar over the signed hybrid plugin ABI —
-`dlopen`'d, not spawned as a separate process.
+It is a `cdylib` that serves busbar's `kind: store` on the MIN-3 plugin SDK
+([`busbar-plugin-abi`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-abi))
+and is loaded in-process by busbar — `dlopen`'d, not spawned as a separate
+process. The store is a driver: it runs the store commit rule
+(STORE-TRANSACTIONS M1) over PostgreSQL and reports facts; domain records,
+claims, fences and retention belong to core.
 
 This repo is a same-repo, 2-crate Cargo workspace: it brings 100% of
 what it needs. All the SQL and schema logic lives in the
 `busbar-store-postgres` crate (`store-postgres/`, a same-repo sibling
-this plugin wraps — a custom build can also link it statically instead
-of loading this cdylib); `store-postgres-plugin/src/lib.rs` only re-exports
-that crate and exports its `door` through `export_door!`.
+this plugin wraps — a custom build can also link it statically and
+register its `PLUGIN` header as a row instead of loading this cdylib);
+`store-postgres-plugin/src/lib.rs` only re-exports that crate and, behind
+the `dropped-in` feature, exports the header as `busbar_plugin` through
+`export!`.
 
 
 - **A shared, multi-node governance store.** `store: sqlite` is
@@ -184,15 +188,17 @@ that crate and exports its `door` through `export_door!`.
 
 ### Known limitations (documented honestly, not papered over)
 
-- **The store opens no socket of its own.** It reaches Postgres through
-  busbar's connector (the store declares one outbound `tcp` need in the
-  `operator-infrastructure` egress class).
-- **Up to eight kept connections.** (1.5.x kept one.) The store connects and
-  authenticates on demand and keeps up to eight idle connections; an
-  operation that finds none free waits for one. A
-  dropped transaction is rolled back before reuse. A connection that fails or
-  cannot return to an idle session is closed, and
-  the next operation connects afresh rather than needing a restart.
+- **The store opens no socket of its own.** It reaches Postgres through the
+  host's Need steps (OPEN, STARTTLS, WRITE, READ, CLOSE, in the
+  `operator-infrastructure` egress class); core owns the socket and its pool.
+  Every endpoint the url names is declared at `check` (as an `ENDPOINT`), so
+  core judges it before anything dials.
+- **Pooled connections, statements kept per connection.** Core pools the
+  sockets; the store keeps what the server tied to each one (its prepared
+  statements) in a bounded per-instance LRU keyed by the pooled-connection id,
+  and resets a pooled connection it holds no state for (`DISCARD ALL`) before
+  using it. A dropped transaction is rolled back before the connection returns
+  to the pool; a connection that fails or is not idle is closed, not pooled.
 - **Verified TLS through busbar, by default.** `sslmode=require`, `verify-ca`,
   `verify-full` and an ABSENT `sslmode` (for every host, loopback included) ask
   for TLS with an `SSLRequest` and secure the connection through busbar's
@@ -206,8 +212,9 @@ that crate and exports its `door` through `export_door!`.
   `insecure_transport: { accept: plaintext, reason: "..." }`
   (TRANSPORT-SECURITY-POLICY). `prefer` and `allow` are refused as
   opportunistic (BUSBAR-3142; an on-path attacker can strip them to
-  plaintext). A Unix-socket `host` is refused: the store reaches its server
-  over TCP.
+  plaintext). A `host` that is a directory path is a Unix socket: the store
+  states it as `unix:<dir>/.s.PGSQL.<port>` with no TLS, and core judges that
+  (an operator-configured path under TRANSPORT-SECURITY-POLICY).
 
 The store and migration logic lives in
 [`store-postgres/src/lib.rs`](store-postgres/src/lib.rs);
@@ -292,7 +299,7 @@ setting. So:
 - Malformed values and unknown keywords are refused.
 
 **Refused, with an explanation (never silently ignored):** `channel_binding=require` (no SCRAM-PLUS), `sslrootcert`
-(trust is busbar's), a Unix-socket `host`, `keepalives=0`, and any unknown
+(trust is busbar's), `keepalives=0`, and any unknown
 option.
 
 A database stamped with a newer schema than this build is refused at open.
@@ -300,119 +307,37 @@ A database stamped with a newer schema than this build is refused at open.
 ## Build
 
 Needs a Rust toolchain ([rustup](https://rustup.rs)) and access to the pinned
-Git dependencies listed in [Dependencies](#dependencies). A sibling busbar
-checkout is needed only by tests that build the real busbar executable.
+Git dependencies listed in [Dependencies](#dependencies). GitLab CI (its runners)
+builds, lints and tests; nothing here is compiled on a developer machine, only
+`cargo fmt` runs locally.
 
-```sh
-cargo build --workspace --release   # cdylib: target/release/libbusbar_store_postgres_plugin.{so,dylib}
-cargo test --workspace              # the end-to-end loader tests (see store-postgres-plugin/tests/e2e.rs) — need a real Postgres, see below
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-```
+The dropped-in image is the release library of `busbar-store-postgres-plugin`
+built with `--features dropped-in`, in its own CI step with no dev units.
 
 ### Dependencies
 
-This is a same-repo, 2-crate Cargo workspace (`store-postgres/`, the
-real logic crate — which also carries the store's one door, `door`,
-from `store_door!` over its `StoreSlots` implementation (`src/v3.rs`) —
-and `store-postgres-plugin/`, the thin `cdylib` that exports that door as
-`busbar_plugin_door` through `export_door!`; see [members](Cargo.toml)).
+This is a same-repo, 2-crate Cargo workspace (`store-postgres/`, the real logic
+crate, which carries the store's header `PLUGIN` from `plugin!`, and
+`store-postgres-plugin/`, the thin `cdylib` that exports that header as
+`busbar_plugin` through `export!` behind the `dropped-in` feature; see
+[members](Cargo.toml)).
 
-Its one busbar dependency is `busbar-contract` (plus
-`busbar-plugin-loader`, dev-only, for the conformance and end-to-end
-tests): a **git dependency** on
-[GetBusbar/busbar](https://github.com/GetBusbar/busbar) pinned to the
-rev in field 1 of [`.busbar-ref`](.busbar-ref). No sibling-checkout
-path dependency ships in any manifest, and the manifest revs must agree
-with `.busbar-ref`.
+Its one busbar dependency is `busbar-plugin-abi` (plus `busbar-plugin-test`,
+dev-only: the safe test host and the conformance suites): a **git dependency**
+on [GetBusbar/busbar](https://github.com/GetBusbar/busbar) pinned to the rev in
+field 1 of [`.busbar-ref`](.busbar-ref). No sibling-checkout path dependency
+ships in any manifest, the manifest revs must agree with `.busbar-ref`, and no
+`unsafe` outside `busbar-ffi`.
 
-The end-to-end tests drive the REAL `busbar` binary, built from a
-busbar checkout at that same rev: `BUSBAR_CHECKOUT=<path>`, or a
-`busbar/` checkout beside this repo.
+### Tests
 
-`store-postgres-plugin/tests/conformance.rs` holds the store to ONE
-Statement and ONE behaviour through both doors — compiled in (the
-logic crate's `door`, through the loader's `load_linked`) and dropped in
-(this repo's cdylib, through `load_dropped`), each opened through the
-store v3 table — with RED arms that prove the comparison is not
-vacuous.
-
-### Tests need a real Postgres
-
-Run the whole workspace with `cargo test --workspace --locked`.
-
-Unlike a `kind: hook` plugin, this store's only meaningful coverage is
-against a **live Postgres** — there is no useful mock for "did the SQL
-actually persist."
-
-`store-postgres-plugin/tests/e2e.rs` installs the plugin the way an
-operator does: it packs the built cdylib into a real tarball with the
-same tool the release signs, drops it into a real `plugins.dir`, and
-boots a real `busbar` process against `store: { module: postgres }`.
-That boot runs against a disposable, freshly created database, so the
-schema it finds afterwards can only have come from the boot under test.
-Against a shared database the same check would pass whether or not the
-plugin ever loaded.
-
-`store-postgres/src/tests.rs` holds the store's own coverage against a
-live database: tombstone semantics, slot-safe credential minting,
-revocation, snapshot isolation, and each migration boundary on its own
-throwaway database (including a released 1.5.x database upgraded in place).
-`src/tests/plane_records.rs` covers the plane-record verbs, and
-`src/tests/store_conformance.rs` is this repo's own copy of busbar's `Store`
-conformance suite, taken verbatim from busbar's in-tree copy and wired in
-full.
-
-All of them are gated on the `BUSBAR_TEST_POSTGRES_URL` env var, and
-they refuse to skip silently under CI. An unset variable there is a
-hard failure, not a quiet pass:
-
-```sh
-# Point at any reachable Postgres 16+ database:
-export BUSBAR_TEST_POSTGRES_URL=postgres://busbar:busbar@localhost:5432/busbar_test
-cargo test --workspace
-```
-
-Locally, with the env var unset, most live cases print a `skip:`
-message and pass. The trust-state cases (demotions, the single-use token
-ledger, push-callback liveness — in `plane_records.rs` and the
-`trust_state_…` e2e case) deliberately FAIL instead of skipping, because
-their unimplemented form is silently green; run them against a database. When
-the `CI` env var is set, a *missing* `BUSBAR_TEST_POSTGRES_URL` is a **hard
-failure**, not a silent skip, so CI must provision a real Postgres 16+ database
-and export its URL; this coverage can never quietly vanish there.
-
-### Pack and sign
-
-Once built, the cdylib is packed and signed like any other busbar
-plugin — see
-[`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md#signing-and-packaging)
-in busbar for the full reference. In short:
-
-```sh
-BUSBAR_SIGN_KEY=<signing key> busbar-plugin-pack pack \
-    --lib target/release/libbusbar_store_postgres_plugin.so \
-    --name busbar-store-postgres-plugin --alias postgres --kind store \
-    --version 1.6.0 --publisher busbar \
-    --license Apache-2.0 \
-    --out busbar-store-postgres-plugin-1.6.0-x86_64-linux.tar.gz
-```
-
-For local development without a signing key, `busbar-plugin-pack pack
---allow-unsigned` produces a tarball busbar loads only under
-`plugins.trust.allow_unsigned: true`.
-
-Drop the resulting tarball into busbar's configured `plugins.dir` and
-set:
-
-```yaml
-store:
-  module: postgres
-  settings: { url: "postgres://user:pass@host/busbar" }
-```
-
-— see [`docs/configuration.md`](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md)
-for the full store config reference.
+`store-postgres/src` holds the host-free unit tests (the connection string and
+credential capture, the SCRAM framing, the receive buffer, the request decode,
+the metadata and statement parameters); `store-postgres-plugin/tests/conformance.rs`
+runs the IF §14 suites that need no server through the safe test host, and
+`abi_scan.rs` is the R131 scan. The suites that drive a real PostgreSQL server
+(the store suite, C-STORE-COMMIT, C-POOL-STATE (b)) run in QA; see
+[ASSERTION-MIGRATION.md](ASSERTION-MIGRATION.md) for what moved and why.
 
 ## Replay tokens and tickets
 
@@ -448,76 +373,55 @@ secret forms are refused instead of being silently interpreted as empty values.
 The plane-record, replay-token, conditional-record and usage-correction behavior
 described above belongs to the new 1.6 interfaces, not a changed 1.5.5 contract.
 
-### Staged primitive Store v4
+## The physical format
 
-`busbar_store_postgres::v4::door` exposes the four primitive operations separately
-from the existing v3 door. It uses the same host connector, TLS and asynchronous
-PostgreSQL client; opening v4 never invokes the v3 migration path.
-
-The canonical physical format is version 2 in `busbar_persistence_v4`. A
-pre-release version 1 (receipt-era) dataset is refused at open: recreate it or
-re-run the 1.5.5 migration. Admission
-creates it transactionally only in a database with no existing user relations,
-or validates the existing canonical tables, constraints, indexes and persistent
-metadata. Legacy, unmarked and partial formats require explicit offline migration.
-PostgreSQL must provide `gen_random_uuid()` for initial identity creation.
+The canonical physical format is version 3 in `busbar_persistence_v4`
+(STORE-TRANSACTIONS r39). A dataset of any lower version (1, the receipt era,
+or 2, the slot era without epoch rows) is refused at open with an explanation:
+recreate it or re-run the 1.5.5 migration. A fresh database gets the native
+tables transactionally; a database with a busbar 1.5.5 store is converted by
+the store's own `open` (the 1.5.5 data step, below), keyed on its own marker, on
+every load path. PostgreSQL must provide `gen_random_uuid()` for initial
+identity creation.
 
 Durability is **Local**, verified with a writable primary, `fsync=on`,
-`full_page_writes=on` and transaction-local `synchronous_commit=on`. This does not
-assert replica or quorum acknowledgement. Every operation verifies the persistent
-identity. Transaction-scoped advisory locks admit reads and commits before their
-clock observation: reads take shared namespace locks, while commits exclusively
-lock mutated namespaces and share locks on predicate-only namespaces. Sorted,
-deduplicated lock IDs promote collisions to exclusive access. Generation-address
-reads lock their owning namespace. A shared global gate allows ordinary operations
-to proceed concurrently; physical initialization and scans of all generation
-metadata take it exclusively. READ COMMITTED statements then observe current values
-held stable through the authoritative clock observation and transaction completion.
-Mutations also retain shared row locks on dataset and writer fences through commit;
-retirement updates wait for admitted writers. Conditions, binary-key ranges,
-namespace generations and the commit's slot row share the native transaction. A lost
-commit response is Unknown.
+`full_page_writes=on` and transaction-local `synchronous_commit=on`. This does
+not assert replica or quorum acknowledgement.
 
-Commits dedupe by the caller's queue position, not the operation identity. A slotted
-commit names one of its writer's queue slots (below 65,536) and a sequence that grows
-with every lease. The `slots` table keeps one row per (writer, slot): the last
-evaluated sequence, its candidate fingerprint, verdict and observation. A lower
+The commit is M1, one READ COMMITTED transaction: transaction-scoped advisory
+locks over the request's namespaces in the SDK's `prelude_order` (each
+namespace once, exclusive if mutated, else shared; nothing else is locked), the
+slot row, the FENCEs, the time guard, the predicates, then the mutations and
+each mutated namespace's generation. The store decodes no control record and
+knows no writer, epoch or closure: core fences and judges. A lost commit
+response is unknown, which core resolves by readback.
+
+Commits dedupe by the caller's queue position, not the operation identity. A
+slotted commit names one of its writer's queue slots (below 65,536) and a
+sequence that grows with every lease. The `slots` table keeps one row per
+(writer, slot): the last evaluated sequence, its candidate fingerprint (the
+SHA-256 of the request, by the host's crypto), verdict and observation. A lower
 sequence answers STALE and an equal one replays the recorded verdict (or
-OPID_CONFLICT for a different body); neither writes anything. Every evaluated verdict,
-conflicts included, is recorded with the effects. A transaction that closes a writer
-deletes that writer's rows. A self-fenced commit, which applies at most once by its own
-predicates, skips the slot row. An initialization candidate on a non-empty dataset, or
-any commit whose epoch is not admitted, answers FENCED and writes nothing. Nothing runs
-after a commit: there is no receipt, horizon or sweep.
+OPID_CONFLICT for a different body); neither writes anything. Every evaluated
+verdict, conflicts included, is recorded with the effects. A `DeleteRange` on
+the slot namespace deletes one writer's rows (G1). A self-fenced commit skips
+the slot row. Nothing runs after a commit: there is no receipt, horizon or
+sweep.
 
 Logical addresses retain complete binary namespace/key bytes. Only their fixed
 SHA-256 locator is indexed; point operations validate the complete address and
-refuse collisions. Scans sort full raw keys and use exclusive continuation keys.
-Epochs and generations are exact eight-byte little-endian unsigned integers, never
-narrowed to SQL signed integers. Slot sequences and observations are stored as `int8`;
-a sequence above `i64::MAX` is refused before any read.
+refuse collisions. Scans sort full raw keys and use exclusive continuation
+keys. Generations are exact eight-byte little-endian unsigned integers. Slot
+sequences and observations are stored as `int8`; a sequence above `i64::MAX` is
+refused before any read.
 
-The URL-only settings retain the native addressable allocation admission limit
-(`isize::MAX` bytes); actual allocation failures remain refusals. This imposes no
-new aggregate batch or item ceiling on previously accepted typed operations.
+### The 1.5.5 data step
 
-Four explicit native qualification tests passed on an isolated PostgreSQL 17.11
-(Homebrew) cluster through the actual v4 door, loader and Host/TCP connector. They
-cover persistent identity/reopen, atomic range changes, replay, stale scans, large
-binary keys, unsigned epochs, collision-triggered rollback, admission/time guards,
-absence races, retirement barriers, and the real core identity mint/hydrate/revoke
-path. This verifies those cases on that server version; the path remains staged
-pending the full native failure/deployment CI witnesses before cutover.
-
-The native cases require an explicitly supplied disposable administrator endpoint
-in libpq keyword form, with permission to create isolated test databases. They are
-marked ignored for ordinary unit runs, and never silently skip after invocation:
-
-```sh
-BUSBAR_TEST_POSTGRES_V4_URL='host=127.0.0.1 port=5432 user=test dbname=postgres sslmode=disable' \
-  cargo test -p busbar-store-postgres --lib v4::native_tests -- --ignored --test-threads=1
-```
-
-Native CI must invoke this target explicitly; an ordinary unit-test run does not
-count as native qualification. The core identity crossing uses a test-only kernel
-dependency at the same core pin as the existing loader and contract dependencies.
+`open` converts a busbar 1.5.5 store in place, in one transaction under the
+advisory key 1.5.5's own migrate took (so a 1.5.5 booting beside it waits): the
+live-writer check, the recoverable-credentials gate (`h.migrate_admit`, asked
+before the first data, DDL or marker write), the native DDL, the R0 rows into
+the import namespace, the both-directions verify, the renames of the 1.5.5
+tables to `busbar155_*` and a stub that makes 1.5.5's own open fail. A current
+store costs one marker read and no write. The settings bag keeps exactly `url`;
+any other key is dropped, reported once, and the canonical bag is stated back.

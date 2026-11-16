@@ -6,61 +6,42 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "PostgreSQL primitive persistence over the host connector, with automatic native historical upgrades."
+description = "The PostgreSQL store for busbar's kind:store plugin family, on the MIN-3 SDK: STORE-TRANSACTIONS M1 over the host's connections, with its own 1.5.5 data step."
 
 [lints]
 workspace = true
 
+[lib]
+# rlib only: the logic and `PLUGIN`. A build that LINKS this crate registers `&PLUGIN` as its row (no
+# symbol is exported from here); the dropped-in cdylib is `busbar-store-postgres-plugin` (same repo),
+# which exports the same header as `busbar_plugin` (`export!`).
+crate-type = ["rlib"]
+
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
+busbar-plugin-abi = { workspace = true }
 # Owner-side credential normalization and SCRAM public framing.
 base64 = { workspace = true }
 # SASLprep into a wiping buffer (`saslprep_into`, DEPENDENCY-LADDER F13 fork).
 stringprep = { workspace = true, features = ["zeroize"] }
-serde = { workspace = true }
-# The ONE busbar crate this plugin names (#40: contract only; DECISIONS #84 merged the plugin SDK
-# into it as `busbar_contract::abi::sdk`). Pinned by git rev to the busbar commit in `.busbar-ref`;
-# a busbar build that links this crate `[patch]`es the busbar git source to its own tree, so ONE
-# copy of the contract links.
-busbar-contract = { workspace = true }
+# The settings bag is JSON; `open` reads and canonicalizes it.
+serde_json = { workspace = true }
+# Credentials and what a peer echoes of them are wiped when dropped.
 zeroize = { workspace = true }
-# The Postgres frontend protocol WITHOUT a socket (busbar THE DESIGN, the connections section: the
-# store reaches its server only over the host's connector): the message codec, SCRAM-SHA-256 and md5
-# (`postgres-protocol`) and the binary value encodings (`postgres-types`), the same two crates the
-# 1.5.5 `postgres` driver encoded and decoded with, so every parameter and column reads as before.
+# The Postgres frontend protocol WITHOUT a socket (busbar THE DESIGN: the store reaches its server only
+# through the host's Need steps): the message codec and the binary value encodings, the same two crates
+# the 1.5.5 `postgres` driver encoded and decoded with, so every parameter and column reads as before.
 postgres-protocol = { workspace = true }
 postgres-types = { workspace = true }
 bytes = { workspace = true }
 fallible-iterator = { workspace = true }
 # Percent-decoding of DSN text and captured credential spellings (DEPENDENCY-LADDER S19).
 percent-encoding = { workspace = true }
-# Request-path hash maps (the prepared-statement cache, retirement horizons).
+# Request-path hash maps (the prepared-statement cache, the kept sessions).
 foldhash = { workspace = true }
-serde_json = { workspace = true }
-# Operation receipt maintenance diagnostics.
-tracing = { workspace = true }
 
 [dev-dependencies]
-# Independent SCRAM oracle for the transferred protocol vectors.
-ring = { workspace = true }
-# Real core identity ownership crossing over the staged native door (test-only).
-busbar-kernel = { workspace = true }
 jsonschema = { workspace = true }
-# The unavailable-reason log test installs a capturing subscriber.
-tracing-subscriber = { workspace = true }
-# The live tests open the store through the REAL loader on a dispatcher, its connections over the
-# loader's test connection table (`tcp_conns`, `test-support`), and verify on an independent
-# connection of the `postgres` driver's own.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-postgres = { workspace = true }
-# The TLS test (`src/tests/tls.rs`): an in-test TLS proxy in front of the live server, its CA minted
-# per run; the store's side is the loader's test table trusting that CA. Test-only.
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-rcgen = { workspace = true }
-
-busbar-core-connector = { workspace = true }
-tokio = { workspace = true, features = ["rt", "net", "time"] }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-
-[package.metadata.busbar.test-contexts]
-migration_table_store = [{ path = "tests/root/migration_table.rs" }]
+# The safe test host (rule 1b: the only busbar dev-dependency).
+busbar-plugin-test = { workspace = true }

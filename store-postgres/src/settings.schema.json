@@ -1,7 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "url"
   ],
@@ -10,9 +9,8 @@
       "type": "string",
       "minLength": 1,
       "writeOnly": true,
-      "description": "A non-blank libpq connection string: postgres:// or postgresql:// URI, or keyword/value form. Requires an explicit non-empty user; connections use TCP rather than Unix sockets. The lifecycle parser validates connection syntax, supported options and SSL mode, and captures the password.",
-      "pattern": "\\S",
-      "x-busbar-secret": true
+      "description": "A non-blank libpq connection string: postgres:// or postgresql:// URI, or keyword/value form. Requires an explicit non-empty user. The connection goes over TCP, or over a Unix socket when the host is a directory path. `open` validates connection syntax, supported options and SSL mode, and holds the password in wiping buffers. A secret reference may stand here: core hands the store the resolved text.",
+      "pattern": "\\S"
     }
   }
 }

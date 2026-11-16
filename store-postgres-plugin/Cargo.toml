@@ -6,42 +6,31 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "First-party signed kind:store plugin cdylib: the Postgres backend for busbar's durable governance store, exported over the store C ABI. Drop the built library into the plugins folder and set store.module: postgres to share virtual keys, budgets, and usage across a fleet of busbar nodes."
+description = "First-party signed kind:store plugin cdylib: the Postgres backend for busbar's durable governance store, on the MIN-3 SDK. Drop the built library into the plugins folder and set store.module: postgres to share virtual keys, budgets, and usage across a fleet of busbar nodes."
 
 [lints]
 workspace = true
 
 [lib]
-# cdylib for the C ABI delivery (all the SQL/logic lives in busbar-store-postgres); rlib matches the
-# sibling plugins' convention (auth-oidc-plugin, webrequest-hook) and is REQUIRED for `cargo test` to
-# actually emit the cdylib artifact at all — with cdylib-only, `cargo test --workspace` builds a
-# trivial "0 tests" harness for this package but never produces the .so/.dylib, so
-# an e2e test's own dlopen of its "real built cdylib" silently found nothing (confirmed:
-# `find target/release -iname '*store_postgres_plugin*'` after a bare `cargo test --workspace
-# --release` showed no .so, only the test harness binary).
+# cdylib: the DROPPED-IN image, exporting `busbar_plugin`.
+# rlib: what the tests link.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in
+# cdylib may export it (compiled in = dropped in, one table: a busbar build that links this crate as a
+# row must carry no export symbol). OFF by default; the dropped-in artifact is the release lib of this
+# package with `--features dropped-in`, produced in its own CI step with no dev units (IF §14, §15.11).
+dropped-in = []
+
 [dependencies]
-# THE LOGIC, same repo. Its `store_door!` defines the store's one `door`; this crate only exports
-# that door as the image's one symbol (`busbar_plugin_door`, the contract's `export_door!`).
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-store-postgres = { path = "../store-postgres" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# The plugin test facade (SDK-SAFE-TEST-HOST): tests load and drive the store through it, with no
-# `unsafe`; its `abi_scan` is R131 over this repository (tests/abi_scan.rs).
+# The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b).
 busbar-plugin-test = { workspace = true }
-# The conformance and end-to-end tests load the built cdylib over the REAL loader (sign, pack, scan,
-# open) and the linked row through the same registry — dev-only, never in the shipped artifact. Same
-# pinned rev as the logic crate's busbar-contract, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-busbar-contract = { workspace = true , features = ["test-seal"] }
-serde_json = { workspace = true }
-postgres = { workspace = true }
-# The live tests bind the production connector to the actual TCP carrier. Dev-only.
-busbar-core-connector = { workspace = true }
-foldhash = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
-# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
-busbar-kernel = { workspace = true, features = ["test-support"] }
-async-trait = { workspace = true }
+
+[package.metadata.busbar.test-artifacts]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

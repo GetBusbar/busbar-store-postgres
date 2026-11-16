@@ -109,7 +109,6 @@ impl Config {
             options: None,
             // A missing sslmode asks for verified TLS to every host (TRANSPORT-SECURITY-POLICY §5).
             ssl: SslMode::Require,
-            connect_timeout_ms: None,
             target_session_attrs: SessionAttrs::Any,
         };
         let (mut hosts, mut hostaddrs, mut ports) = (None, None, String::new());
@@ -155,11 +154,9 @@ impl Config {
                         )
                     })?;
 
-                    c.connect_timeout_ms = Some(if secs > 0 {
-                        u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)
-                    } else {
-                        0
-                    });
+                    // Accepted as libpq spells it. The host's own dial and step timeouts bound a
+                    // connect (a Need answers TIMEOUT); there is no per-store bound to set.
+                    let _ = secs;
                 }
                 "target_session_attrs" => {
                     c.target_session_attrs = match v.as_str() {
@@ -263,11 +260,6 @@ impl Config {
             }
         }
         c.endpoints = endpoints(hosts.as_deref(), hostaddrs.as_deref(), &ports)?;
-        if c.endpoints.iter().any(|e| e.dial.starts_with('/')) {
-            return Err(config_err(
-                "a Unix-socket host is not supported: the store reaches its server over TCP",
-            ));
-        }
         if c.user.is_empty() {
             return Err(config_err("user missing"));
         }
@@ -331,11 +323,20 @@ fn endpoints(
                 (false, false) => (if name.starts_with('/') { addr } else { name }, addr),
             };
             let port = ports[if ports.len() == 1 { 0 } else { i }];
+            // A host that is a directory path is a Unix socket there (libpq's `<dir>/.s.PGSQL.<port>`):
+            // OPEN states it as `unix:` with no TLS, and core judges it (rule 14).
+            let unix = dial.starts_with('/');
+            let address = if unix {
+                format!("unix:{}/.s.PGSQL.{port}", dial.trim_end_matches('/'))
+            } else {
+                target(dial, port)
+            };
             Ok(Endpoint {
                 name: name.to_string(),
                 dial: dial.to_string(),
                 port,
-                address: target(dial, port),
+                address,
+                unix,
             })
         })
         .collect()

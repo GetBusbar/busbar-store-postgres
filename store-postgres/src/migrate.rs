@@ -3,8 +3,8 @@
 
 //! MIGRATE-ON-BOOT §A5, postgres: the store upgrades its own 1.5.5 data the first time it opens.
 //!
-//! Settings (the door's `migrate`): bag' keeps exactly `url`, the one key 1.5.5 read; every other
-//! key is dropped with one report line naming it.
+//! Settings: the bag rule lives in [`crate::settings`] (the bag keeps exactly `url`, the one key 1.5.5 read;
+//! every other key is dropped with one report line naming it).
 //!
 //! The data step ([`data`], run by the ordinary open before the native admission). Detect reads the
 //! native marker in one statement: present → the marker verdict (current returns at once; the
@@ -21,42 +21,15 @@
 //! counts, head sums, and every IMPORT row read back); SUMMARY; the nine renames to `busbar155_*`
 //! and the `busbar_schema` stub that makes 1.5.5's own open fail; the live-writer check again; COMMIT.
 
+use crate::cells::{self, table, Cell, HEADLESS, IMPORT_NS};
+use crate::native::{metadata, PHYSICAL_VERSION};
 use crate::pgwire::{Client, Error as PgError, Param};
 use crate::Session;
-use busbar_contract::abi::sdk::migrate::{Migrate, Migrated};
-use busbar_contract::abi::sdk::store::cells::{self, table, Cell, HEADLESS, IMPORT_NS};
-use busbar_contract::abi::sdk::store::v4::metadata;
-use busbar_contract::abi::sdk::store::v4::slot::PHYSICAL_VERSION;
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::host::{level, Hash, Host, HostExt};
+use busbar_plugin_abi::kinds::store::plumbing::RECEIPT_ERA_REFUSAL;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-
-type Host = busbar_contract::abi::sdk::conn::Host<busbar_contract::plugin::markers::StoreKind>;
-
-/// The version string the door receives for a configuration written by busbar 1.5.5.
-const FROM_1_5_5: &str = "1.5.5";
-
-/// The settings conversion (§5 "Settings"): from 1.5.5, bag' keeps exactly `url`.
-pub(crate) struct Settings;
-
-impl Migrate for Settings {
-    type Kind = busbar_contract::plugin::markers::StoreKind;
-    fn migrate(mut settings: serde_json::Value, from: &str) -> Migrated {
-        let mut report = Vec::new();
-        if from == FROM_1_5_5 {
-            if let Some(bag) = settings.as_object_mut() {
-                let dropped: Vec<String> = bag.keys().filter(|k| *k != "url").cloned().collect();
-                for key in dropped {
-                    bag.remove(&key);
-                    report.push(format!(
-                        "removed settings `{key}`: busbar 1.5.5's postgres store read only `url`, \
-                         so this key never had an effect"
-                    ));
-                }
-            }
-        }
-        Migrated::new(settings, report, Vec::new())
-    }
-}
 
 /// The advisory key 1.5.5's own `migrate` took (ASCII `busbar_p`): a 1.5.5 booting beside the data
 /// step waits, and so does a 1.6.0 peer, which then re-detects.
@@ -99,6 +72,9 @@ enum Stop {
     Locked,
     /// The store changed while the step waited for the key: detect again.
     Raced,
+    /// The host answered a refusal or a failure of its own (the recoverable gate, the crypto): returned
+    /// unchanged.
+    Host(Fail),
 }
 
 impl From<PgError> for Stop {
@@ -122,28 +98,46 @@ fn ident(name: &str) -> String {
 
 /// THE DATA STEP: return once the store on this connection is native, current and bound to this
 /// deployment's schema (fresh or migrated first when it is not), or the refusal.
-pub(crate) async fn data(s: &mut Session, host: Option<Host>) -> Result<(), String> {
+pub(crate) async fn data(s: &mut Session, h: &'static Host) -> Result<(), Fail> {
     let mut answer = Err(Stop::Raced);
     for _ in 0..3 {
-        answer = step(s.client(), host.as_ref()).await;
+        answer = step(s.client(), h).await;
         if !matches!(answer, Err(Stop::Raced)) {
             break;
         }
     }
     match answer {
         Ok(()) => Ok(()),
-        Err(Stop::Refuse(text)) => Err(text),
-        Err(Stop::Raced | Stop::Locked) => Err("UNKNOWN: schema `busbar_persistence_v4` exists \
-            without its metadata row: a damaged busbar 1.6 store; restore a backup"
-            .into()),
-        Err(Stop::Db(e)) => Err(format!(
-            "postgres store: the 1.5.5 data step failed: {}",
-            s.config.redact(crate::render_pg_error(&e))
+        Err(Stop::Refuse(text)) => Err(fail_of(text)),
+        Err(Stop::Host(fail)) => Err(fail),
+        Err(Stop::Raced | Stop::Locked) => Err(fail_of(
+            "UNKNOWN: schema `busbar_persistence_v4` exists without its metadata row: a damaged \
+             busbar 1.6 store; restore a backup"
+                .into(),
+        )),
+        Err(Stop::Db(e)) => Err(Fail::failed_because(
+            failed::F_UNAVAILABLE,
+            format!(
+                "postgres store: the 1.5.5 data step failed: {}",
+                s.config.redact(crate::render_pg_error(&e))
+            ),
         )),
     }
 }
 
-async fn step(c: &mut Client, host: Option<&Host>) -> Result<(), Stop> {
+/// The refusal a data-step text stands for (the text's leading word names the class, §4).
+fn fail_of(text: String) -> Fail {
+    let word = text.split([':', ' ']).next().unwrap_or_default();
+    match word {
+        "LIVE_WRITER" => Fail::refused_because(refused::R_CONFLICT, text),
+        "NEWER" | "UNSUPPORTED" | "UNKNOWN" => Fail::refused_because(refused::R_VERSION, text),
+        "CONFIG" => Fail::refused_because(refused::R_CONFIG, text),
+        "VERIFY" => Fail::failed_because(failed::F_INTERNAL, text),
+        _ => Fail::failed_because(failed::F_UNAVAILABLE, text),
+    }
+}
+
+async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
     let (schema, db) = match detect(c).await? {
         None => return Ok(()),
         Some(at) => at,
@@ -158,12 +152,12 @@ async fn step(c: &mut Client, host: Option<&Host>) -> Result<(), Stop> {
     let done = if fresh {
         create_fresh(c, &schema, &db).await
     } else {
-        migrate(c, host, &schema, &db).await
+        migrate(c, h, &schema, &db).await
     };
     match done {
         Ok(report) => {
             c.batch_execute("COMMIT").await?;
-            tracing::info!("{report}");
+            h.log(level::INFO, &report);
             Ok(())
         }
         Err(stop) => {
@@ -238,7 +232,7 @@ async fn detect(c: &mut Client) -> Result<Option<(String, String)>, Stop> {
              url's search_path to `{source}`; otherwise give it its own database"
         ));
     }
-    let Ok(info) = metadata::decode(facts) else {
+    let Some(info) = metadata::decode(facts) else {
         return refuse(
             "UNKNOWN: the native marker `busbar_persistence_v4.metadata` cannot be \
             read: a damaged busbar 1.6 store; restore a backup"
@@ -253,8 +247,7 @@ async fn detect(c: &mut Client) -> Result<Option<(String, String)>, Stop> {
              {p}); start that busbar, or restore the backup taken before it"
         )),
         std::cmp::Ordering::Less => refuse(format!(
-            "UNSUPPORTED: store format {n} is from a pre-release busbar 1.6 build; restore the \
-             1.5.5 backup and upgrade again"
+            "UNSUPPORTED: {RECEIPT_ERA_REFUSAL} (store format {n}, this build reads {p})"
         )),
     }
 }
@@ -391,7 +384,7 @@ fn stub(s: &str) -> String {
     )
 }
 
-fn native_failed(f: busbar_contract::persistence::Failure) -> Stop {
+fn native_failed(f: crate::native::Failure) -> Stop {
     Stop::Refuse(format!(
         "UNKNOWN: postgres store: the native store could not be created ({f:?}); nothing was written"
     ))
@@ -403,7 +396,7 @@ async fn create_fresh(c: &mut Client, schema: &str, db: &str) -> Result<String, 
     if !matches!(arm(c, schema, db).await?, Arm::Fresh) {
         return Err(Stop::Raced);
     }
-    crate::v4::create_native(c, schema)
+    crate::native::create(c, schema)
         .await
         .map_err(native_failed)?;
     c.batch_execute(&stub(&ident(schema))).await?;
@@ -465,29 +458,15 @@ async fn live(c: &mut Client, db: &str, mut tries: u32) -> Result<(), Stop> {
 
 /// The recoverable gate (§5): the count, read under the lock before any write, and the host's
 /// verdict, returned unchanged.
-async fn gate(c: &mut Client, host: Option<&Host>, s: &str) -> Result<(), Stop> {
+async fn gate(c: &mut Client, h: &Host, s: &str) -> Result<(), Stop> {
     let sql = format!("SELECT count(*) FROM {s}.credentials WHERE secret_form = 'recoverable'");
     let n: i64 = c.query_one(&sql, &[]).await?.try_get(0)?;
     let n = u64::try_from(n).unwrap_or(0);
     if n == 0 {
         return Ok(());
     }
-    let Some(host) = host else {
-        return refuse(format!(
-            "CONFIG: this store holds {n} recoverable credentials (SigV4 secret keys) stored in \
-             the clear, and this host cannot seal them; nothing was written"
-        ));
-    };
-    busbar_contract::abi::sdk::store::admit_recoverable(host, n).map_err(|r| {
-        Stop::Refuse(r.text().map_or_else(
-            || {
-                format!(
-                    "CONFIG: {n} recoverable credentials were not admitted; nothing was written"
-                )
-            },
-            str::to_owned,
-        ))
-    })
+    // The host answers: admitted, or its own refusal (returned unchanged, nothing written).
+    h.migrate_admit(n).map_err(Stop::Host)
 }
 
 /// One read value: what the R0 cell is made from.
@@ -570,8 +549,9 @@ const SPECS: [Spec; 6] = [
 ];
 
 /// What the convert wrote, counted as it wrote it.
-#[derive(Default)]
 struct Tally {
+    /// The host, for the SHA-256 of every row.
+    h: &'static Host,
     /// IMPORT rows per tag.
     rows: [i64; 8],
     /// Σ fold per tag (a usage cell: its head, if read, plus its model entries; else 1).
@@ -584,44 +564,70 @@ struct Tally {
 }
 
 /// The order-independent digest of a set of rows: the wrapping sum of each row's sha256.
-fn add(digest: &mut [u64; 4], key: &[u8], value: &[u8]) {
+fn add(h: &Host, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), Stop> {
     let mut bytes = (key.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(key);
     bytes.extend_from_slice(value);
-    let h = busbar_contract::abi::sdk::digest::sha256(&bytes);
-    for (limb, chunk) in digest.iter_mut().zip(h.chunks_exact(8)) {
+    let sum = sha256(h, &bytes)?;
+    for (limb, chunk) in digest.iter_mut().zip(sum.chunks_exact(8)) {
         let mut word = [0u8; 8];
         word.copy_from_slice(chunk);
         *limb = limb.wrapping_add(u64::from_le_bytes(word));
     }
+    Ok(())
+}
+
+/// SHA-256 by the host's crypto.
+fn sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], Stop> {
+    let digest = h
+        .digest(Hash::Sha256, bytes)
+        .map_err(|e| Stop::Host(Fail::from(e)))?;
+    <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
+        Stop::Host(Fail::failed_because(
+            failed::F_INTERNAL,
+            "the host's SHA-256 is not 32 bytes",
+        ))
+    })
 }
 
 /// A record's locator, as the native store computes it: sha256(namespace ‖ key).
-fn locator(key: &[u8]) -> Vec<u8> {
-    let mut bytes = IMPORT_NS.0.to_vec();
+fn locator(h: &Host, key: &[u8]) -> Result<Vec<u8>, Stop> {
+    let mut bytes = IMPORT_NS.to_vec();
     bytes.extend_from_slice(key);
-    busbar_contract::abi::sdk::digest::sha256(&bytes).to_vec()
+    Ok(sha256(h, &bytes)?.to_vec())
 }
 
 const INSERT: &str = "INSERT INTO busbar_persistence_v4.records(locator, namespace, key, value) \
     SELECT l, $2::bytea, k, v FROM unnest($1::bytea[], $3::bytea[], $4::bytea[]) AS t(l, k, v)";
 
 impl Tally {
-    fn push(&mut self, tag: u8, key: Vec<u8>, value: Vec<u8>, fold: i64) {
+    fn new(h: &'static Host) -> Self {
+        Self {
+            h,
+            rows: [0; 8],
+            fold: [0; 8],
+            heads: [0; 2],
+            headless: 0,
+            digest: [0; 4],
+            batch: (Vec::new(), Vec::new(), Vec::new()),
+        }
+    }
+    fn push(&mut self, tag: u8, key: Vec<u8>, value: Vec<u8>, fold: i64) -> Result<(), Stop> {
         let t = usize::from(tag);
         self.rows[t] += 1;
         self.fold[t] += fold;
-        add(&mut self.digest, &key, &value);
-        self.batch.0.push(locator(&key));
+        add(self.h, &mut self.digest, &key, &value)?;
+        self.batch.0.push(locator(self.h, &key)?);
         self.batch.1.push(key);
         self.batch.2.push(value);
+        Ok(())
     }
     /// Insert what was pushed: plain INSERTs into the IMPORT namespace, created empty in this
     /// transaction, so a row can never overwrite another.
     async fn flush(&mut self, c: &mut Client) -> Result<(), Stop> {
         if !self.batch.1.is_empty() {
             let (l, k, v) = std::mem::take(&mut self.batch);
-            c.execute(INSERT, &[&l, &&IMPORT_NS.0[..], &k, &v]).await?;
+            c.execute(INSERT, &[&l, &&IMPORT_NS[..], &k, &v]).await?;
         }
         Ok(())
     }
@@ -670,7 +676,7 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
                 cells::key(spec.tag, &key),
                 cells::value(&cells),
                 1,
-            );
+            )?;
         }
         out.flush(c).await?;
         if rows.len() < PAGE {
@@ -750,7 +756,7 @@ async fn usage(c: &mut Client, s: &str, out: &mut Tally) -> Result<(), Stop> {
             }
             out.headless += i64::from(headless);
             let key = cells::key(table::USAGE, &[k[0].cell(), k[1].cell()]);
-            out.push(table::USAGE, key, cells::value(&cells), fold);
+            out.push(table::USAGE, key, cells::value(&cells), fold)?;
         }
         out.flush(c).await?;
         if keys.len() < PAGE {
@@ -804,7 +810,7 @@ async fn verify(c: &mut Client, s: &str, out: &Tally) -> Result<[i64; 8], Stop> 
                     "SELECT key, value FROM busbar_persistence_v4.records WHERE namespace = \
                           $1 AND key > $2 ORDER BY key LIMIT {PAGE}"
                 ),
-                &[&&IMPORT_NS.0[..], &after],
+                &[&&IMPORT_NS[..], &after],
             )
             .await?
             .iter()
@@ -814,7 +820,7 @@ async fn verify(c: &mut Client, s: &str, out: &Tally) -> Result<[i64; 8], Stop> 
             let t = usize::from(cells::tag_of(key).unwrap_or(0));
             let n = if t < 8 { t } else { 0 };
             back.0[n] += 1;
-            add(&mut back.1, key, value);
+            add(out.h, &mut back.1, key, value)?;
         }
         match page.last() {
             Some((key, _)) if page.len() == PAGE => after.clone_from(key),
@@ -848,12 +854,7 @@ async fn verify(c: &mut Client, s: &str, out: &Tally) -> Result<[i64; 8], Stop> 
 }
 
 /// Migrate (one transaction, the caller's): see the module doc for the order.
-async fn migrate(
-    c: &mut Client,
-    host: Option<&Host>,
-    schema: &str,
-    db: &str,
-) -> Result<String, Stop> {
+async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Result<String, Stop> {
     take_key(c).await?;
     if !matches!(arm(c, schema, db).await?, Arm::Migrate) {
         return Err(Stop::Raced);
@@ -866,11 +867,11 @@ async fn migrate(
         "SET LOCAL lock_timeout = '10s'; LOCK TABLE {all} IN EXCLUSIVE MODE"
     ))
     .await?;
-    gate(c, host, &s).await?;
-    crate::v4::create_native(c, schema)
+    gate(c, h, &s).await?;
+    crate::native::create(c, schema)
         .await
         .map_err(native_failed)?;
-    let mut out = Tally::default();
+    let mut out = Tally::new(h);
     for spec in &SPECS {
         copy(c, &s, spec, &mut out).await?;
     }
@@ -887,7 +888,7 @@ async fn migrate(
     let value = cells::value(&summary);
     let sql = "INSERT INTO busbar_persistence_v4.records(locator, namespace, key, value) VALUES \
                ($1, $2, $3, $4)";
-    c.execute(sql, &[&locator(&key), &&IMPORT_NS.0[..], &key, &value])
+    c.execute(sql, &[&locator(h, &key)?, &&IMPORT_NS[..], &key, &value])
         .await?;
     let mut ddl = String::new();
     for (t, _) in RELATIONS {
