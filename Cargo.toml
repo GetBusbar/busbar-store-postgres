@@ -59,9 +59,9 @@ large_futures = "deny"
 test-only-features = []
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "72df8ad7de71fa0924440260b1336d305e33cab9" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "f713454007ef02b08aa1e2d4b9691654a4e72eab" }
 # The plugin test facade (SDK-SAFE-TEST-HOST): the members' one busbar test dependency, dev-only.
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "72df8ad7de71fa0924440260b1336d305e33cab9" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "f713454007ef02b08aa1e2d4b9691654a4e72eab" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
