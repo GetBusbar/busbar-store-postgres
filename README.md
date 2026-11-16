@@ -52,6 +52,23 @@ must resolve that requirement before upgrading. This validation happens before
 connecting or changing the database. Supported TLS modes, explicit connection
 timeouts, and multi-host failover remain available.
 
+## Upgrading from busbar 1.5.5 (MIGRATE-ON-BOOT)
+
+The store upgrades its own 1.5.5 data the first time a 1.6.0 open reaches it
+([`store-postgres/src/migrate.rs`](store-postgres/src/migrate.rs)). The 1.5.5 store lives in the
+schema its url resolved to (`current_schema()`: `"$user"`, an `options=-c search_path=X` schema, or
+`public`); the native store records that schema and refuses (CONFIG) a deployment whose url resolves to
+another one, and a database holding `busbar_schema` in a second schema. In one transaction, under the
+advisory key 1.5.5's own migration took: every session on the database that is not a 1.6.0 connection
+(`application_name` `busbar-1.6`) refuses LIVE_WRITER (checked before the lock and again before COMMIT);
+the nine 1.5.5 tables are locked, their rows copied into the import namespace core converts, verified,
+renamed `busbar155_<table>`, and a `busbar_schema` stub whose CHECK fails 1.5.5's own open is left in
+their place. A kill before COMMIT leaves the database as 1.5.5 left it. Rollback: drop the
+`busbar_persistence_v4` schema first, then the stub, then rename the `busbar155_*` tables back.
+
+The text below describes the earlier core-driven upgrade, which core still drives through its prepared
+open until it moves to the plain open.
+
 The first connect of this build upgrades an existing database **in place**
 (schema v6/v7/v8 → v9, inside one transaction, under the same advisory lock every
 node's migration takes). The compatibility refusals below leave the migration
@@ -201,8 +218,8 @@ that crate and exports its `door` through `export_door!`.
   an exact `advanced.tls.destinations` entry with `plaintext: true` names.
   `prefer` and `allow` are refused (BUSBAR-3142; an on-path attacker can strip
   them to plaintext), and so is an ABSENT `sslmode` for a host that is not
-  loopback (owner sign-off 2026-11-13: encryption required); `busbar
-  --migrate-config` rewrites them to `require`. A server that declines TLS, or a
+  loopback (owner sign-off 2026-11-13: encryption required); set `sslmode=require`
+  (or `verify-ca`/`verify-full`) in the store's `url`. A server that declines TLS, or a
   TLS handshake failure, is refused. To loopback an absent `sslmode` is still
   plaintext (1.5.x parity), but set `sslmode`
   explicitly. A Unix-socket

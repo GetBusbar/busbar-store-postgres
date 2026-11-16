@@ -1074,7 +1074,8 @@ async fn initialize_target(session: &mut Session) -> Result<BackendInfo, Error> 
     session
         .client()
         .execute(
-            "INSERT INTO busbar_persistence_v4.metadata(singleton,facts) VALUES(true,$1)",
+            // The core-driven upgrade reads and writes `public` only; its store is bound there.
+            "INSERT INTO busbar_persistence_v4.metadata(singleton,facts,source_schema) VALUES(true,$1,'public')",
             &[&metadata.as_slice()],
         )
         .await
