@@ -27,6 +27,9 @@ mod lifecycle;
     )
 )]
 mod native;
+/// The native DDL and marker, as the open writes them: the 1.5.5 data step (`crate::migrate`) creates
+/// the store through it, never a copy.
+pub(crate) use native::create as create_native;
 use std::sync::atomic::{AtomicBool, Ordering};
 busbar_contract::own_seal!(Own);
 struct Backend {
@@ -81,6 +84,8 @@ impl NativeBackend for Backend {
     fn connect(&self, op: &mut Op<'_>) -> Step<Result<(), String>> {
         let info = self.info.clone();
         let opened = self.opened.clone();
+        // The recoverable gate asks the host inside this open (MIGRATE-ON-BOOT §5).
+        let host = op.host().copied();
         connection!(
             self,
             op,
@@ -89,10 +94,10 @@ impl NativeBackend for Backend {
                 if native::receipt_era(&mut s).await {
                     return Err(refusal(native::Open::ReceiptEra));
                 }
-                let allow = lifecycle::admit(&mut s, None)
-                    .await
-                    .map_err(|_| "postgres v4 admission refused".to_string())?;
-                match native::connect(&mut s, allow).await {
+                // The store's own 1.5.5 data step: a current store returns at once; a 1.5.5 or
+                // empty one is migrated or created, bound to its schema, before the admission.
+                Box::pin(crate::migrate::data(&mut s, host)).await?;
+                match native::open(&mut s).await {
                     Err(error) => Err(refusal(error)),
                     Ok(value) => {
                         if let Some(old) = info.get() {
@@ -262,6 +267,7 @@ busbar_contract::statement_extensions!(EXTENSIONS: [
 busbar_contract::store_v4_door!(Backend, crate::NAME, env!("CARGO_PKG_VERSION"), 64, needs: crate::settings::NEEDS,
     extensions: EXTENSIONS,
     settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("../settings.schema.json")),
+    migrate: busbar_contract::abi::sdk::migrate::Migrator<crate::migrate::Settings>,
     former_names: &["busbar-store-postgres-plugin"]);
 /// The open refusal the loader's store refusal diagnostic carries.
 fn refusal(error: native::Open) -> String {

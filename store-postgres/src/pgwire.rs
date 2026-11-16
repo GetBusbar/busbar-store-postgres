@@ -43,6 +43,9 @@ pub enum SslMode {
     Require,
 }
 
+/// What every connection is called unless its url names it: a 1.6.0 connection.
+pub(crate) const APPLICATION_NAME: &str = "busbar-1.6";
+
 /// The refusal of an opportunistic or missing `sslmode` (BUSBAR-3142).
 pub(crate) fn opportunistic_refused(what: &str) -> Error {
     // Rendered once, in the cold module: only a refused DSN reaches here.
@@ -50,8 +53,8 @@ pub(crate) fn opportunistic_refused(what: &str) -> Error {
         "BUSBAR-3142: {what}: busbar requires encryption to a database that is not loopback, and \
          has no opportunistic TLS (an on-path attacker can answer the SSLRequest with N and strip \
          the session to plaintext). Set sslmode=require (or verify-ca/verify-full; all are \
-         verified against busbar's trust store, advanced.tls); busbar --migrate-config rewrites \
-         it. sslmode=disable is accepted for a loopback database or one an exact \
+         verified against busbar's trust store, advanced.tls) in the store's `url`. \
+         sslmode=disable is accepted for a loopback database or one an exact \
          advanced.tls.destinations entry with plaintext: true names"
     )))
 }
@@ -825,9 +828,12 @@ impl Client {
         if let Some(o) = &cfg.options {
             params.push(("options", o));
         }
-        if let Some(a) = &cfg.application_name {
-            params.push(("application_name", a));
-        }
+        // Every 1.6.0 connection names itself, so the 1.5.5 data step's live-writer check
+        // (`crate::migrate`) never counts one; a url's own application_name is kept as given.
+        params.push((
+            "application_name",
+            cfg.application_name.as_deref().unwrap_or(APPLICATION_NAME),
+        ));
         let mut out = BytesMut::new();
         frontend::startup_message(params.iter().copied(), &mut out).map_err(parse_err)?;
         self.send(&out).await?;
