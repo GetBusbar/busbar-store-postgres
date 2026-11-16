@@ -210,7 +210,7 @@ fn cleartext_and_md5_frames_survive_partial_and_pending_host_writes() {
                 .unwrap();
         });
         let settings = settings_of(&format!(
-            "host=127.0.0.1 port={port} user=wire-user password=sealed-wire-secret require_auth={method} connect_timeout=3"
+            "host=127.0.0.1 port={port} user=wire-user password=sealed-wire-secret require_auth={method} connect_timeout=3 sslmode=disable"
         ));
         let (error, counts) = loaded(&settings, false);
         assert!(!error.is_empty());
@@ -248,7 +248,7 @@ fn the_signed_default_floor_refuses_cleartext_and_md5_before_a_password_write() 
             tx.send(socket.read(&mut offered).unwrap()).unwrap();
         });
         let settings = settings_of(&format!(
-            "postgres://wire-user:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3"
+            "postgres://wire-user:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3&sslmode=disable"
         ));
         let (error, counts) = loaded(&settings, false);
         assert!(!error.is_empty());
@@ -274,7 +274,7 @@ fn a_partial_authentication_write_failure_discards_the_connection() {
         tx.send(prefix).unwrap();
     });
     let settings = settings_of(&format!(
-        "host=127.0.0.1 port={port} user=u password=sealed-wire-secret require_auth=password connect_timeout=3"
+        "host=127.0.0.1 port={port} user=u password=sealed-wire-secret require_auth=password connect_timeout=3 sslmode=disable"
     ));
     for _ in 0..2 {
         let (error, counts) = loaded(&settings, true);
@@ -331,7 +331,7 @@ fn scram_uses_a_fresh_nonce_and_rejects_an_invalid_server_verifier() {
         socket.write_all(&tail).unwrap();
     });
     let settings = settings_of(&format!(
-        "postgres://wire-user:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3"
+        "postgres://wire-user:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3&sslmode=disable"
     ));
     let mut nonces = Vec::new();
     for _ in 0..2 {
@@ -377,7 +377,7 @@ fn malformed_scram_continue_and_wrong_authentication_stage_write_no_proof() {
         });
         let (error, _) = loaded(
             &settings_of(&format!(
-                "postgres://u:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3"
+                "postgres://u:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3&sslmode=disable"
             )),
             false,
         );
@@ -417,7 +417,7 @@ fn valid_legacy_scram_iteration_counts_reach_the_proof_write() {
         });
         let (error, _) = loaded(
             &settings_of(&format!(
-                "postgres://u:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3"
+                "postgres://u:sealed-wire-secret@127.0.0.1:{port}/db?connect_timeout=3&sslmode=disable"
             )),
             false,
         );
@@ -443,7 +443,7 @@ fn startup_parameters_keep_their_public_wire_encoding_and_order() {
             .unwrap();
     });
     let settings = settings_of(&format!(
-        "host=127.0.0.1 port={port} user=wire-user password=sealed-wire-secret dbname=db application_name=wire-app options='-c statement_timeout=7' connect_timeout=3"
+        "host=127.0.0.1 port={port} user=wire-user password=sealed-wire-secret dbname=db application_name=wire-app options='-c statement_timeout=7' connect_timeout=3 sslmode=disable"
     ));
     let (error, _) = loaded(&settings, false);
     assert!(!error.is_empty());
@@ -467,7 +467,7 @@ fn a_nul_password_is_refused_before_a_cleartext_frame_is_written() {
     });
     let (error, _) = loaded(
         &settings_of(&format!(
-            "postgres://u:before%00after@127.0.0.1:{port}/db?require_auth=password&connect_timeout=3"
+            "postgres://u:before%00after@127.0.0.1:{port}/db?require_auth=password&connect_timeout=3&sslmode=disable"
         )),
         false,
     );
@@ -484,7 +484,7 @@ fn an_explicit_authentication_floor_can_refuse_an_unauthenticated_server() {
     });
     let (error, _) = loaded(
         &settings_of(&format!(
-            "postgres://u:sealed-wire-secret@127.0.0.1:{port}/db?require_auth=scram-sha-256&connect_timeout=3"
+            "postgres://u:sealed-wire-secret@127.0.0.1:{port}/db?require_auth=scram-sha-256&connect_timeout=3&sslmode=disable"
         )),
         false,
     );

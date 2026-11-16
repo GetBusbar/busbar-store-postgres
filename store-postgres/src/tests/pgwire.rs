@@ -116,9 +116,9 @@ fn what_this_client_cannot_honour_is_refused_not_ignored() {
     assert!(e.to_string().contains("sslrootcert"), "{e}");
 }
 
-/// `prefer` and `allow` are refused with their code (BUSBAR-3142, owner sign-off 2026-11-13:
-/// encryption required): an on-path attacker can strip them to plaintext. The password is never
-/// echoed by the refusal.
+/// `prefer` and `allow` are refused as opportunistic (BUSBAR-3142, TRANSPORT-SECURITY-POLICY §5):
+/// the text names verified TLS and the one explicit acceptance, for every host, loopback
+/// included. The password is never echoed by the refusal.
 #[test]
 fn sslmode_prefer_and_allow_are_refused() {
     for mode in ["prefer", "allow"] {
@@ -128,42 +128,64 @@ fn sslmode_prefer_and_allow_are_refused() {
             format!("postgres://u:zq9pw@127.0.0.1/d?sslmode={mode}"),
         ] {
             let e = Config::parse(&dsn).expect_err(&dsn).to_string();
-            assert!(e.contains("BUSBAR-3142"), "{dsn}: {e}");
+            assert!(
+                e.contains(&format!(
+                    "BUSBAR-3142: sslmode={mode} is opportunistic: it falls back to plaintext \
+                     without telling anyone, which busbar never does. Set sslmode=require \
+                     (busbar verifies the server against advanced.tls), or set sslmode=disable \
+                     and accept plaintext explicitly with insecure_transport: \
+                     {{ accept: plaintext, reason: \"<why>\" }} on this instance."
+                )),
+                "{dsn}: {e}"
+            );
+            assert!(!e.contains("loopback"), "no loopback exemption: {e}");
             assert!(!e.contains("zq9pw"), "{e}");
         }
     }
 }
 
-/// A missing sslmode is refused for a host that is not loopback (the owner-signed oracle cell
-/// `store.boot|postgres|private-validate`), and stays plaintext to loopback (1.5.5's cells).
+/// A server that answers the SSLRequest with `N` fails the connect with the policy's text
+/// (TRANSPORT-SECURITY-POLICY §5): the server, no fallback, and the one line that would accept it.
 #[test]
-fn a_missing_sslmode_is_refused_for_a_host_that_is_not_loopback() {
+fn a_declined_tls_names_the_server_and_the_acceptance_line() {
+    assert_eq!(
+        declined_tls("db.internal:5432").to_string(),
+        "error performing TLS handshake: BUSBAR-3142: the postgres server at db.internal:5432 \
+         does not offer TLS, and busbar connects only over verified TLS. Turn on TLS on the \
+         server, or set sslmode=disable and add this line to this instance's block: \
+         insecure_transport: { accept: plaintext, reason: \"<why this is acceptable>\" }"
+    );
+}
+
+/// A missing sslmode asks for verified TLS (TLS_INBAND) to every host, loopback included: the
+/// secure default (TRANSPORT-SECURITY-POLICY §5, owner D5; it replaces the loopback-plaintext
+/// rule this test asserted before). Only `sslmode=disable` is plaintext.
+#[test]
+fn a_missing_sslmode_asks_for_verified_tls_to_every_host() {
     for dsn in [
         "postgres://oracle:oracle-pw@10.255.255.1:5432/busbar",
         "host=db user=u",
         "host=127.0.0.1,db.internal user=u",
         "host=a.internal,b.internal hostaddr=127.0.0.1,10.0.0.1 user=u",
-    ] {
-        let e = Config::parse(dsn).err().map(|e| e.to_string());
-        assert!(
-            e.as_deref().is_some_and(|e| e.contains("BUSBAR-3142")),
-            "{dsn}: {e:?}"
-        );
-    }
-    for dsn in [
         "postgres://u@127.0.0.1:5432/busbar",
         "postgres://u@localhost/busbar",
+        "postgres://u@[::1]/busbar",
         "postgres://u@127.0.0.1:1,127.0.0.1:2/busbar",
         "host=127.0.0.1 user=u",
-        "postgres://u@db.internal/busbar?sslmode=disable",
     ] {
         assert_eq!(
             Config::parse(dsn)
                 .unwrap_or_else(|e| panic!("{dsn}: {e}"))
                 .ssl,
-            SslMode::Plain,
+            SslMode::Require,
             "{dsn}"
         );
+    }
+    for dsn in [
+        "postgres://u@db.internal/busbar?sslmode=disable",
+        "host=127.0.0.1 user=u sslmode=disable",
+    ] {
+        assert_eq!(Config::parse(dsn).unwrap().ssl, SslMode::Plain, "{dsn}");
     }
 }
 

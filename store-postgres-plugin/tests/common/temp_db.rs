@@ -32,8 +32,14 @@ impl TempDb {
     }
 
     /// Rewrite the admin DSN to name this database, keeping the credentials. The shape is the one
-    /// this crate's own fixtures and `dsn_password` already assume.
+    /// this crate's own fixtures and `dsn_password` already assume. The CI PostgreSQL service has
+    /// no TLS listener, and a missing sslmode asks for verified TLS to every host, loopback included
+    /// (TRANSPORT-SECURITY-POLICY §5/§6), so the fixture states its plaintext: `sslmode=disable`.
     pub(crate) fn url(&self) -> String {
+        format!("{}?sslmode=disable", self.url_without_sslmode())
+    }
+
+    fn url_without_sslmode(&self) -> String {
         let rest = self
             .admin_url
             .split("://")
