@@ -1,0 +1,1178 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE NATIVE STATEMENTS (IF §8.1, STORE-TRANSACTIONS §2.5 M1 and §2.6 postgres): read, scan, commit and
+//! clock over PostgreSQL. A store is a driver: it runs M1 and reports facts. It decodes no control record and
+//! knows no writer, epoch or closure; core fences, judges and retries.
+//!
+//! Physical format (`physical_version` 3): records keyed by a SHA-256 point locator (the full address is
+//! verified on every read and write, so a digest collision is refused, never overwritten), one row per
+//! (writer, slot) for the slot record (G1), and one generation record per mutated namespace in
+//! `GENERATION_NS` (G2, written only here).
+//!
+//! The advisory locks a request takes are the SDK's `prelude_order` over its addresses and nothing else (N12):
+//! each namespace once, exclusive if mutated, else shared. A scan locks its namespace shared; a clock locks
+//! nothing. A scan page is one READ COMMITTED `SELECT`, a consistent statement snapshot.
+
+use std::collections::BTreeMap;
+
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::kinds::store::plumbing::{
+    self as slot, CommitSlot, Judgement, SlotRow, Verdict,
+};
+use busbar_plugin_abi::store as wire;
+
+use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Stmt, Transaction};
+use crate::requests::{self, CommitReq, Held, Mutation, ReadReq, ScanReq};
+use crate::Session;
+
+/// The store's physical format (STORE-TRANSACTIONS r39): records plus one row per (writer, slot), no epoch
+/// rows. A dataset of any lower version is refused at open (M4).
+pub(crate) const PHYSICAL_VERSION: u32 = 3;
+
+pub(crate) const SCHEMA: &str = "CREATE SCHEMA busbar_persistence_v4;
+CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL, source_schema text NOT NULL);
+CREATE TABLE busbar_persistence_v4.records (locator bytea PRIMARY KEY, namespace bytea NOT NULL, key bytea NOT NULL, value bytea NOT NULL);
+CREATE TABLE busbar_persistence_v4.slots(writer bytea NOT NULL, slot int4 NOT NULL CHECK (slot >= 0), seq int8 NOT NULL, fp bytea NOT NULL, verdict int2 NOT NULL, observed int8 NOT NULL, PRIMARY KEY(writer, slot));";
+
+/// Why an operation did not run to an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The server failed or the connection did: unevaluated or unknown (core resolves by readback).
+    Unavailable,
+    /// The request cannot be run: a definite refusal, nothing written.
+    Invalid(&'static str),
+    /// Stored state is not what this store wrote.
+    Corrupt,
+    /// An allocation or a size limit.
+    Overloaded,
+    /// The dataset is of another physical version (M4): refused, nothing written.
+    Version(&'static str),
+}
+
+impl From<Failure> for Fail {
+    fn from(f: Failure) -> Self {
+        match f {
+            Failure::Unavailable => {
+                Fail::failed_because(failed::F_UNAVAILABLE, "postgres connection unavailable")
+            }
+            Failure::Invalid(text) => Fail::refused_because(refused::R_INVALID, text),
+            Failure::Corrupt => Fail::failed_because(
+                failed::F_INTERNAL,
+                "the postgres store's records are not what this store wrote",
+            ),
+            Failure::Overloaded => Fail::failed(failed::F_LIMIT),
+            Failure::Version(text) => Fail::refused_because(refused::R_VERSION, text),
+        }
+    }
+}
+
+fn db(_: crate::pgwire::Error) -> Failure {
+    Failure::Unavailable
+}
+
+fn exact<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], Failure> {
+    bytes.try_into().map_err(|_| Failure::Corrupt)
+}
+
+/// The facts one opened dataset carries: its identity, its atomicity domain and the clock authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Info {
+    pub(crate) dataset: [u8; 16],
+    pub(crate) atomic_domain: [u8; 16],
+    pub(crate) authority: [u8; 16],
+}
+
+impl Info {
+    /// The `info` answer's record (IF §8.1): this store is durable on its server's own storage.
+    pub(crate) fn rec(&self) -> wire::InfoRec {
+        wire::InfoRec {
+            dataset: self.dataset,
+            atomic_domain: self.atomic_domain,
+            clock_authority: self.authority,
+            physical_version: PHYSICAL_VERSION,
+            durability: wire::DUR_LOCAL,
+        }
+    }
+}
+
+/// The metadata row's `facts` bytes: a fixed 64, versioned prefix, the three identities, the physical
+/// version and the durability byte (0 ephemeral, 1 local, 2 quorum on disk; this store writes 1).
+pub(crate) mod metadata {
+    use super::{Info, PHYSICAL_VERSION};
+
+    pub(crate) const ENCODED_SIZE: usize = 64;
+    const PREFIX: [u8; 8] = [b'B', b'S', b'P', b'4', 1, 0, 0, 0];
+    const LOCAL: u8 = 1;
+
+    /// What a row decodes to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Facts {
+        pub(crate) info: Info,
+        pub(crate) physical_version: u32,
+        pub(crate) local: bool,
+    }
+
+    pub(crate) fn encode(info: &Info) -> Option<[u8; ENCODED_SIZE]> {
+        if info.dataset == [0; 16] || info.atomic_domain == [0; 16] || info.authority == [0; 16] {
+            return None;
+        }
+        let mut bytes = [0; ENCODED_SIZE];
+        bytes[..8].copy_from_slice(&PREFIX);
+        bytes[8..24].copy_from_slice(&info.dataset);
+        bytes[24..40].copy_from_slice(&info.atomic_domain);
+        bytes[40..56].copy_from_slice(&info.authority);
+        bytes[56..60].copy_from_slice(&PHYSICAL_VERSION.to_le_bytes());
+        bytes[60] = LOCAL;
+        Some(bytes)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Facts> {
+        let bytes: &[u8; ENCODED_SIZE] = bytes.try_into().ok()?;
+        if bytes[..8] != PREFIX || bytes[61..] != [0; 3] {
+            return None;
+        }
+        let info = Info {
+            dataset: bytes[8..24].try_into().ok()?,
+            atomic_domain: bytes[24..40].try_into().ok()?,
+            authority: bytes[40..56].try_into().ok()?,
+        };
+        let physical_version = u32::from_le_bytes(bytes[56..60].try_into().ok()?);
+        if info.dataset == [0; 16]
+            || info.atomic_domain == [0; 16]
+            || info.authority == [0; 16]
+            || physical_version == 0
+            || bytes[60] > 2
+        {
+            return None;
+        }
+        Some(Facts {
+            info,
+            physical_version,
+            local: bytes[60] == LOCAL,
+        })
+    }
+}
+
+/// A record's address, borrowed, with its point locator.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    namespace: [u8; 16],
+    key: &'a [u8],
+    locator: [u8; 32],
+}
+
+impl<'a> At<'a> {
+    fn new(h: &Host, namespace: [u8; 16], key: &'a [u8]) -> Result<Self, Failure> {
+        Ok(Self {
+            namespace,
+            key,
+            locator: locator(h, &namespace, key)?,
+        })
+    }
+
+    /// The generation record of namespace `ns`: the record at key `ns` in `GENERATION_NS`.
+    fn generation(h: &Host, ns: &'a [u8; 16]) -> Result<Self, Failure> {
+        Self::new(h, wire::GENERATION_NS, ns)
+    }
+}
+
+/// SHA-256 of the namespace then the key, by the host's crypto.
+fn locator(h: &Host, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failure> {
+    thread_local! {
+        /// The digest input, reused by every lookup on this thread.
+        static INPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    INPUT.with_borrow_mut(|bytes| {
+        bytes.clear();
+        bytes.extend_from_slice(namespace);
+        bytes.extend_from_slice(key);
+        let digest = h
+            .digest(Hash::Sha256, bytes)
+            .map_err(|_| Failure::Unavailable)?;
+        <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Failure::Corrupt)
+    })
+}
+
+/// The native advisory-lock key of a namespace: 63 bits of its SHA-256. The hash is only the native key,
+/// never an order; a 63-bit collision between two transactions can form a cycle, which PostgreSQL detects
+/// (40P01), rolling back with nothing written, and `db` answers `Unavailable`, which core resends.
+fn namespace_lock(h: &Host, namespace: &[u8; 16]) -> Result<i64, Failure> {
+    let digest = h
+        .digest(Hash::Sha256, namespace)
+        .map_err(|_| Failure::Unavailable)?;
+    let head: [u8; 8] = digest.as_slice()[..8]
+        .try_into()
+        .map_err(|_| Failure::Corrupt)?;
+    Ok(i64::from_le_bytes(head) & i64::MAX)
+}
+
+/// Whether a lookup of `a` asks the server (a generation key is exactly a namespace, so any other
+/// length names nothing).
+fn queried(a: At<'_>) -> bool {
+    !(a.namespace == wire::GENERATION_NS && a.key.len() != 16)
+}
+
+// The statements every op runs; one text each, so each is prepared once per connection.
+const LOCK_EXCLUSIVE: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1)";
+const LOCK_SHARED: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)";
+// `begin_sql` already sets READ COMMITTED; setting it again here was a second, idle statement.
+const SET_DURABLE: &str = "SET LOCAL synchronous_commit = on";
+const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
+const BIND: &str = "SELECT singleton,facts FROM busbar_persistence_v4.metadata";
+const NOW: &str = "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint";
+const GET: &str = "SELECT namespace,key,value FROM busbar_persistence_v4.records WHERE locator=$1";
+const SLOT_ROW: &str = "SELECT seq,fp,verdict,observed FROM busbar_persistence_v4.slots WHERE writer=$1 AND slot=$2 FOR UPDATE";
+const SLOT_PLACEHOLDER: &str =
+    "INSERT INTO busbar_persistence_v4.slots VALUES($1,$2,0,'\\x',0,0) ON CONFLICT DO NOTHING";
+const PUT: &str = "INSERT INTO busbar_persistence_v4.records(locator,namespace,key,value) VALUES($1,$2,$3,$4) ON CONFLICT(locator) DO UPDATE SET value=EXCLUDED.value WHERE records.namespace=EXCLUDED.namespace AND records.key=EXCLUDED.key";
+const DELETE: &str =
+    "DELETE FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3";
+const DELETE_RANGE: &str = "DELETE FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND octet_length(key)::numeric=$3::text::numeric";
+const RECORD: &str = "UPDATE busbar_persistence_v4.slots SET seq=$3,fp=$4,verdict=$5,observed=$6 WHERE writer=$1 AND slot=$2";
+const CLOSE_SLOTS: &str = "DELETE FROM busbar_persistence_v4.slots WHERE writer=$1";
+const SCAN: &str = "SELECT key,value FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND ($3::bool=false OR key>$4) ORDER BY key LIMIT $5";
+
+/// The next answer of the op's last pipeline ([`crate::pgwire::Client::pipeline`]), as
+/// `Transaction::query`/`execute` would have returned it: how many rows it carries (taken with
+/// `Transaction::row`) and how many rows it affected.
+fn next(tx: &mut Transaction<'_>) -> Result<(usize, u64), Failure> {
+    tx.answer().ok_or(Failure::Unavailable)?.map_err(db)
+}
+
+/// The next answer's one row, as `Transaction::query_one` would have returned it.
+fn one(tx: &mut Transaction<'_>) -> Result<Row, Failure> {
+    match next(tx)?.0 {
+        1 => tx.row().ok_or(Failure::Unavailable),
+        _ => Err(Failure::Unavailable),
+    }
+}
+
+/// The next answer's row, if one, as `Transaction::query_opt` would have returned it.
+fn opt(tx: &mut Transaction<'_>) -> Result<Option<Row>, Failure> {
+    match next(tx)?.0 {
+        0 => Ok(None),
+        1 => tx.row().ok_or(Failure::Unavailable).map(Some),
+        _ => Err(Failure::Unavailable),
+    }
+}
+
+/// One statement an op pipelines. Its parameters are the op's own data, borrowed.
+#[derive(Clone, Copy)]
+enum Q<'a> {
+    /// An advisory transaction lock: exclusive or shared, and its key.
+    Lock(bool, i64),
+    /// The dataset binding ([`BIND`]).
+    Bind,
+    /// The server clock ([`NOW`]).
+    Now,
+    /// The record at an address ([`GET`]).
+    Get(At<'a>),
+    /// A writer's slot row, locked ([`SLOT_ROW`]).
+    SlotRow([u8; 16], i32),
+    /// One page of a namespace ([`SCAN`]).
+    Scan {
+        namespace: &'a [u8],
+        prefix: &'a [u8],
+        resume: bool,
+        after: &'a [u8],
+        limit: i64,
+    },
+    /// An upsert of a record's value ([`PUT`]).
+    Put(At<'a>, &'a [u8]),
+    /// A namespace's generation record set to its advance ([`PUT`]): the record's address, the namespace
+    /// it names and its next value.
+    Advance(At<'a>, &'a [u8; 16], [u8; 8]),
+    /// The removal of a record ([`DELETE`]).
+    Delete(At<'a>),
+    /// The removal of a key range ([`DELETE_RANGE`]): namespace, prefix, exact key length.
+    DeleteRange(&'a [u8; 16], &'a [u8], u64),
+    /// The evaluated verdict in the locked slot row ([`RECORD`]).
+    Record {
+        writer: &'a [u8; 16],
+        slot: i32,
+        seq: i64,
+        fp: &'a [u8; 32],
+        verdict: i16,
+        observed: i64,
+    },
+    /// G1: the removal of a writer's slot rows ([`CLOSE_SLOTS`]).
+    CloseSlots([u8; 16]),
+}
+
+impl Params for Q<'_> {
+    fn count(&self) -> usize {
+        match self {
+            Self::Bind | Self::Now => 0,
+            Self::Lock(..) | Self::Get(..) | Self::CloseSlots(_) => 1,
+            Self::SlotRow(..) => 2,
+            Self::Delete(_) | Self::DeleteRange(..) => 3,
+            Self::Put(..) | Self::Advance(..) => 4,
+            Self::Scan { .. } => 5,
+            Self::Record { .. } => 6,
+        }
+    }
+    fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
+        match (*self, k) {
+            (Self::Bind | Self::Now, _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Lock(_, key), _) => to(&key),
+            (Self::Get(at) | Self::Put(at, _) | Self::Delete(at), 0) => to(&&at.locator[..]),
+            (Self::Get(..), _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Put(at, _) | Self::Delete(at), 1) => to(&&at.namespace[..]),
+            (Self::Put(at, _) | Self::Delete(at), 2) => to(&at.key),
+            (Self::Put(_, value), _) => to(&value),
+            (Self::Delete(_), _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Advance(at, _, _), 0) => to(&&at.locator[..]),
+            (Self::Advance(..), 1) => to(&&wire::GENERATION_NS[..]),
+            (Self::Advance(_, ns, _), 2) => to(&&ns[..]),
+            (Self::Advance(_, _, generation), _) => to(&&generation[..]),
+            (Self::SlotRow(writer, _), 0) => to(&&writer[..]),
+            (Self::SlotRow(_, slot), _) => to(&slot),
+            (Self::Scan { namespace, .. }, 0) => to(&namespace),
+            (Self::Scan { prefix, .. }, 1) => to(&prefix),
+            (Self::Scan { resume, .. }, 2) => to(&resume),
+            (Self::Scan { after, .. }, 3) => to(&after),
+            (Self::Scan { limit, .. }, _) => to(&limit),
+            (Self::DeleteRange(namespace, _, _), 0) => to(&&namespace[..]),
+            (Self::DeleteRange(_, prefix, _), 1) => to(&prefix),
+            (Self::DeleteRange(_, _, length), _) => {
+                let (text, n) = length_text(&length)?;
+                to(&std::str::from_utf8(&text[..n])?)
+            }
+            (Self::Record { writer, .. }, 0) => to(&&writer[..]),
+            (Self::Record { slot, .. }, 1) => to(&slot),
+            (Self::Record { seq, .. }, 2) => to(&seq),
+            (Self::Record { fp, .. }, 3) => to(&&fp[..]),
+            (Self::Record { verdict, .. }, 4) => to(&verdict),
+            (Self::Record { observed, .. }, _) => to(&observed),
+            (Self::CloseSlots(writer), _) => to(&&writer[..]),
+        }
+    }
+}
+
+impl Query for Q<'_> {
+    fn sql(&self) -> Sql {
+        Sql::Bound(match self {
+            Self::Lock(true, _) => LOCK_EXCLUSIVE,
+            Self::Lock(false, _) => LOCK_SHARED,
+            Self::Bind => BIND,
+            Self::Now => NOW,
+            Self::Get(_) => GET,
+            Self::SlotRow(..) => SLOT_ROW,
+            Self::Scan { .. } => SCAN,
+            Self::Put(..) | Self::Advance(..) => PUT,
+            Self::Delete(_) => DELETE,
+            Self::DeleteRange(..) => DELETE_RANGE,
+            Self::Record { .. } => RECORD,
+            Self::CloseSlots(_) => CLOSE_SLOTS,
+        })
+    }
+}
+
+/// A key length as the text `$3::text` takes, written into a stack buffer: the buffer and how
+/// much of it the text fills.
+fn length_text(n: &impl std::fmt::Display) -> Result<([u8; 20], usize), std::io::Error> {
+    let mut text = [0u8; 20];
+    let free = {
+        let mut out = &mut text[..];
+        std::io::Write::write_fmt(&mut out, format_args!("{n}"))?;
+        out.len()
+    };
+    Ok((text, 20 - free))
+}
+
+/// The locks of a plan, in `prelude_order`, as statements.
+fn lock_stmts(plan: &[(i64, bool)]) -> impl Iterator<Item = Q<'_>> + Send + '_ {
+    plan.iter().map(|&(key, exclusive)| Q::Lock(exclusive, key))
+}
+
+/// The plan's native keys: the SDK's order, each namespace's hash as its key.
+fn plan_of(h: &Host, order: &[([u8; 16], bool)]) -> Result<Vec<(i64, bool)>, Failure> {
+    order
+        .iter()
+        .map(|(ns, exclusive)| Ok((namespace_lock(h, ns)?, *exclusive)))
+        .collect()
+}
+
+/// Every lock's answer, in order ([`lock_stmts`]).
+fn locked(tx: &mut Transaction<'_>, plan: &[(i64, bool)]) -> Result<(), Failure> {
+    for _ in plan {
+        one(tx)?;
+    }
+    Ok(())
+}
+
+/// Begin, pin the transaction's durability, and refuse a server that would not keep a commit:
+/// the three statements in one round trip.
+async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
+    let mut tx = s
+        .client()
+        .transaction_then(&mut [Stmt::Simple(SET_DURABLE), Stmt::Query(DURABLE, &[])].into_iter())
+        .await
+        .map_err(db)?;
+    next(&mut tx)?;
+    if !one(&mut tx)?.try_get::<_, bool>(0).map_err(db)? {
+        return Err(Failure::Invalid(
+            "the postgres server would not keep a commit durably (fsync, full_page_writes, \
+             synchronous_commit, recovery or read-only)",
+        ));
+    }
+    Ok(tx)
+}
+
+/// The ordinary open, after the store's own data step (`crate::migrate::data`) left a native store that is
+/// current and bound to this deployment's schema: the native metadata and schema checked. Other
+/// applications' relations in the database are not this store's concern.
+pub(crate) async fn open(s: &mut Session) -> Result<Info, Failure> {
+    let mut tx = begin(s).await?;
+    let info = admitted(&mut tx).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(info)
+}
+
+/// Create the native schema and its metadata row, bound to `source_schema` (the schema this
+/// deployment's url resolves to, `current_schema()`), on a connection inside the caller's
+/// transaction.
+pub(crate) async fn create(
+    c: &mut crate::pgwire::Client,
+    source_schema: &str,
+) -> Result<Info, Failure> {
+    c.batch_execute(SCHEMA).await.map_err(db)?;
+    let row = c.query_one("SELECT uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid())", &[]).await.map_err(db)?;
+    let info = Info {
+        dataset: exact(row.try_get(0).map_err(db)?)?,
+        atomic_domain: exact(row.try_get(1).map_err(db)?)?,
+        authority: exact(row.try_get(2).map_err(db)?)?,
+    };
+    let bytes = metadata::encode(&info).ok_or(Failure::Corrupt)?;
+    c.execute(
+        "INSERT INTO busbar_persistence_v4.metadata VALUES(true,$1,$2)",
+        &[&&bytes[..], &source_schema],
+    )
+    .await
+    .map_err(db)?;
+    Ok(info)
+}
+
+/// The native metadata, judged: exactly one row, this build's physical version, durable, and the
+/// native schema exactly as created.
+async fn admitted(tx: &mut Transaction<'_>) -> Result<Info, Failure> {
+    // The physical version is read before the schema check: an earlier dataset has a different table
+    // set, and its refusal names it rather than calling it corrupt (M4).
+    let rows = tx
+        .query(
+            "SELECT singleton, facts FROM busbar_persistence_v4.metadata",
+            &[],
+        )
+        .await
+        .map_err(db)?;
+    if rows.len() != 1 || !rows[0].try_get::<_, bool>(0).map_err(db)? {
+        return Err(Failure::Corrupt);
+    }
+    let bytes: Vec<u8> = rows[0].try_get(1).map_err(db)?;
+    let facts = metadata::decode(&bytes).ok_or(Failure::Corrupt)?;
+    if facts.physical_version < PHYSICAL_VERSION {
+        return Err(Failure::Version(slot::RECEIPT_ERA_REFUSAL));
+    }
+    if facts.physical_version != PHYSICAL_VERSION || !facts.local {
+        return Err(Failure::Version(
+            "NEWER: this store was written by a newer busbar store format",
+        ));
+    }
+    validate_schema(tx.client()).await?;
+    Ok(facts.info)
+}
+
+pub(crate) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<(), Failure> {
+    let rows = tx.query("SELECT c.relname::text,a.attname::text,t.typname::text,a.attnotnull FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid JOIN pg_catalog.pg_type t ON t.oid=a.atttypid WHERE n.nspname='busbar_persistence_v4' AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped ORDER BY c.relname,a.attnum", &[]).await.map_err(db)?;
+    let expected = [
+        ("metadata", "singleton", "bool"),
+        ("metadata", "facts", "bytea"),
+        ("metadata", "source_schema", "text"),
+        ("records", "locator", "bytea"),
+        ("records", "namespace", "bytea"),
+        ("records", "key", "bytea"),
+        ("records", "value", "bytea"),
+        ("slots", "writer", "bytea"),
+        ("slots", "slot", "int4"),
+        ("slots", "seq", "int8"),
+        ("slots", "fp", "bytea"),
+        ("slots", "verdict", "int2"),
+        ("slots", "observed", "int8"),
+    ];
+    if rows.len() != expected.len() {
+        return Err(Failure::Corrupt);
+    }
+    for (r, (table, column, ty)) in rows.iter().zip(expected) {
+        if r.try_get::<_, String>(0).map_err(db)? != table
+            || r.try_get::<_, String>(1).map_err(db)? != column
+            || r.try_get::<_, String>(2).map_err(db)? != ty
+            || !r.try_get::<_, bool>(3).map_err(db)?
+        {
+            return Err(Failure::Corrupt);
+        }
+    }
+    let constraints = tx.query("SELECT c.relname::text,pg_catalog.pg_get_constraintdef(k.oid)::text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4' ORDER BY c.relname,k.contype,k.conname", &[]).await.map_err(db)?;
+    let expected = [
+        ("metadata", "CHECK (singleton)"),
+        ("metadata", "PRIMARY KEY (singleton)"),
+        ("records", "PRIMARY KEY (locator)"),
+        ("slots", "CHECK ((slot >= 0))"),
+        ("slots", "PRIMARY KEY (writer, slot)"),
+    ];
+    if constraints.len() != expected.len() {
+        return Err(Failure::Corrupt);
+    }
+    for (r, (table, def)) in constraints.iter().zip(expected) {
+        if r.try_get::<_, String>(0).map_err(db)? != table
+            || r.try_get::<_, String>(1).map_err(db)? != def
+        {
+            return Err(Failure::Corrupt);
+        }
+    }
+    let safe: bool = tx.query_one("SELECT count(*)=3 AND bool_and(c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT c.relhassubclass AND NOT c.relhasrules AND NOT c.relhastriggers) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4' AND c.relkind IN ('r','p','v','m','f','S')", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
+    if !safe {
+        return Err(Failure::Corrupt);
+    }
+    let indexes: bool = tx.query_one("SELECT count(*)=3 AND bool_and(i.indisprimary AND i.indisunique AND i.indisvalid AND i.indisready) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4'", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
+    let defaults: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_class c ON c.oid=d.adrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4')", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
+    if !indexes || defaults {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+
+/// The judgement of the metadata the server answered (the next answer): this very dataset.
+fn bound(tx: &mut Transaction<'_>, info: Info) -> Result<(), Failure> {
+    if next(tx)?.0 != 1 {
+        return Err(Failure::Corrupt);
+    }
+    let row = tx.row().ok_or(Failure::Unavailable)?;
+    if !row.try_get::<_, bool>(0).map_err(db)? {
+        return Err(Failure::Corrupt);
+    }
+    let facts: &[u8] = row.try_get(1).map_err(db)?;
+    match metadata::decode(facts) {
+        Some(f) if f.info == info && f.physical_version == PHYSICAL_VERSION => Ok(()),
+        _ => Err(Failure::Corrupt),
+    }
+}
+
+/// The clock the server answered, in Unix seconds.
+fn observed(row: &Row) -> Result<u64, Failure> {
+    let now: i64 = row.try_get(0).map_err(db)?;
+    u64::try_from(now).map_err(|_| Failure::Corrupt)
+}
+
+async fn observation(tx: &mut Transaction<'_>) -> Result<u64, Failure> {
+    observed(&tx.query_one(NOW, &[]).await.map_err(db)?)
+}
+
+/// The record at `a`, with its full address verified (a digest collision is corrupt, never a value).
+async fn get(tx: &mut Transaction<'_>, a: At<'_>) -> Result<Option<Held>, Failure> {
+    if !queried(a) {
+        return Ok(None);
+    }
+    fetched(tx.query_opt(GET, &[&&a.locator[..]]).await.map_err(db)?, a)
+}
+
+/// [`get`]'s judgement of the row the server answered for `a`.
+fn fetched(row: Option<Row>, a: At<'_>) -> Result<Option<Held>, Failure> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    same_address(&row, a)?;
+    Ok(Some(zeroizing(row.try_get(2).map_err(db)?)))
+}
+
+/// [`fetched`] without keeping the value: only its full address is verified.
+fn verified(row: Option<Row>, a: At<'_>) -> Result<(), Failure> {
+    let Some(row) = row else {
+        return Ok(());
+    };
+    same_address(&row, a)?;
+    row.try_get::<_, &[u8]>(2).map_err(db)?;
+    Ok(())
+}
+
+fn same_address(row: &Row, a: At<'_>) -> Result<(), Failure> {
+    let ns: &[u8] = row.try_get(0).map_err(db)?;
+    let key: &[u8] = row.try_get(1).map_err(db)?;
+    if ns != a.namespace || key != a.key {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+
+fn zeroizing(bytes: Vec<u8>) -> Held {
+    zeroize::Zeroizing::new(bytes)
+}
+
+/// A namespace generation from its record (none is generation 0).
+fn generation_of(value: Option<Held>) -> Result<u64, Failure> {
+    match value {
+        None => Ok(0),
+        Some(v) => {
+            let n = u64::from_le_bytes(v.as_slice().try_into().map_err(|_| Failure::Corrupt)?);
+            if n == 0 {
+                Err(Failure::Corrupt)
+            } else {
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// A fresh answer's record with the store's own authority.
+fn committed(code: u32, observed_at: u64, info: &Info) -> wire::Committed {
+    wire::Committed {
+        code,
+        _r: 0,
+        observed_at,
+        authority: info.authority,
+    }
+}
+
+pub(crate) async fn clock(
+    s: &mut Session,
+    info: Info,
+    dataset: [u8; 16],
+) -> Result<wire::ClockRec, Failure> {
+    if dataset != info.dataset {
+        return Err(Failure::Invalid(
+            "request names a dataset this instance did not open",
+        ));
+    }
+    let mut tx = begin(s).await?;
+    // The binding and the clock: one round trip, no lock.
+    tx.pipeline(&mut [Q::Bind, Q::Now].into_iter()).await;
+    bound(&mut tx, info)?;
+    let now = observed(&one(&mut tx)?)?;
+    tx.commit().await.map_err(db)?;
+    Ok(wire::ClockRec {
+        observed_at: now,
+        authority: info.authority,
+    })
+}
+
+/// A read's answer.
+pub(crate) enum Read {
+    /// The time guard failed at this observation.
+    GuardFailed { observed_at: u64 },
+    /// One value per address, in request order.
+    Values {
+        observed_at: u64,
+        values: Vec<Option<Held>>,
+    },
+}
+
+pub(crate) async fn read(
+    s: &mut Session,
+    h: &'static Host,
+    info: Info,
+    r: ReadReq,
+) -> Result<Read, Failure> {
+    if r.dataset != info.dataset {
+        return Err(Failure::Invalid(
+            "request names a dataset this instance did not open",
+        ));
+    }
+    let plan = plan_of(h, &r.lock_order())?;
+    let ats = r
+        .addresses
+        .iter()
+        .map(|a| At::new(h, a.namespace, &a.key))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut tx = begin(s).await?;
+    // The locks, the binding, the clock and (with no time guard to judge first) every value: one
+    // round trip. The reads take no lock, so one sent ahead of a refusal changes nothing.
+    let guarded = r.guard.flags != 0;
+    let gets = || ats.iter().copied().filter(|a| queried(*a)).map(Q::Get);
+    tx.pipeline(
+        &mut lock_stmts(&plan)
+            .chain([Q::Bind, Q::Now])
+            .chain(gets().filter(|_| !guarded)),
+    )
+    .await;
+    locked(&mut tx, &plan)?;
+    bound(&mut tx, info)?;
+    let now = observed(&one(&mut tx)?)?;
+    let answer = if !requests::permits(&r.guard, now)
+        .map_err(|_| Failure::Invalid("a time guard carries a flag outside the two bounds"))?
+    {
+        Read::GuardFailed { observed_at: now }
+    } else {
+        if guarded {
+            tx.pipeline(&mut gets()).await;
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(ats.len())
+            .map_err(|_| Failure::Overloaded)?;
+        for a in &ats {
+            values.push(if queried(*a) {
+                fetched(opt(&mut tx)?, *a)?
+            } else {
+                None
+            });
+        }
+        Read::Values {
+            observed_at: now,
+            values,
+        }
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(answer)
+}
+
+/// One scan page.
+pub(crate) enum Page {
+    /// The pinned generation moved: no rows.
+    Stale { generation: u64 },
+    Rows {
+        generation: u64,
+        rows: Vec<(Vec<u8>, Held)>,
+        /// More rows follow: continue after the last key.
+        more: bool,
+    },
+}
+
+pub(crate) async fn scan(
+    s: &mut Session,
+    h: &'static Host,
+    info: Info,
+    r: ScanReq,
+) -> Result<Page, Failure> {
+    if r.dataset != info.dataset {
+        return Err(Failure::Invalid(
+            "request names a dataset this instance did not open",
+        ));
+    }
+    // One shared lock on the scanned namespace (N12), even for `GENERATION_NS`: its own generation never
+    // changes (G2), so the page's statements cannot disagree.
+    let plan = plan_of(h, &[(r.namespace, false)])?;
+    let generation_at = At::generation(h, &r.namespace)?;
+    let mut tx = begin(s).await?;
+    // The lock, the binding, the generation and the page: one round trip. The page is a read that
+    // takes no lock, so one sent ahead of a stale answer changes nothing.
+    // Raw bytea ordering, independent of the fixed-width indexed point locator.
+    let page_query = Q::Scan {
+        namespace: &r.namespace[..],
+        prefix: &r.prefix[..],
+        resume: r.after.is_some(),
+        after: r.after.as_deref().unwrap_or_default(),
+        limit: i64::try_from(r.max_rows.saturating_add(1)).unwrap_or(i64::MAX),
+    };
+    tx.pipeline(&mut lock_stmts(&plan).chain([Q::Bind, Q::Get(generation_at), page_query]))
+        .await;
+    locked(&mut tx, &plan)?;
+    bound(&mut tx, info)?;
+    let generation = generation_of(fetched(opt(&mut tx)?, generation_at)?)?;
+    if !r.allow_change && r.pinned.is_some_and(|g| g != generation) {
+        return Ok(Page::Stale { generation });
+    }
+    let (count, _) = next(&mut tx)?;
+    let mut rows: Vec<(Vec<u8>, Held)> = Vec::new();
+    let mut more = false;
+    let mut used = 0usize;
+    for _ in 0..count {
+        let row = tx.row().ok_or(Failure::Unavailable)?;
+        let key: Vec<u8> = row.try_get(0).map_err(db)?;
+        let value = zeroizing(row.try_get(1).map_err(db)?);
+        let size = key
+            .len()
+            .checked_add(value.len())
+            .ok_or(Failure::Overloaded)?;
+        if rows.len() == r.max_rows || used.checked_add(size).is_none_or(|n| n > r.max_bytes) {
+            if rows.is_empty() {
+                return Err(Failure::Invalid(
+                    "one row is larger than the scan's max_bytes, so no page can hold it",
+                ));
+            }
+            more = true;
+            break;
+        }
+        used += size;
+        rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+        rows.push((key, value));
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(Page::Rows {
+        generation,
+        rows,
+        more,
+    })
+}
+
+/// A locked slot row. A first-use placeholder has `seq == 0` and records nothing.
+struct Locked {
+    seq: u64,
+    row: Option<SlotRow>,
+}
+
+/// Step 2's judgement of the slot row the server answered (and locked).
+fn locked_slot(row: Option<Row>) -> Result<Option<Locked>, Failure> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let seq: i64 = row.try_get(0).map_err(db)?;
+    let seq = u64::try_from(seq).map_err(|_| Failure::Corrupt)?;
+    if seq == 0 {
+        return Ok(Some(Locked { seq, row: None }));
+    }
+    let fp: Vec<u8> = row.try_get(1).map_err(db)?;
+    let verdict: i16 = row.try_get(2).map_err(db)?;
+    let observed: i64 = row.try_get(3).map_err(db)?;
+    Ok(Some(Locked {
+        seq,
+        row: Some(SlotRow {
+            seq,
+            fp: exact(fp)?,
+            verdict: Verdict::from_u8(u8::try_from(verdict).map_err(|_| Failure::Corrupt)?)
+                .map_err(|_| Failure::Corrupt)?,
+            observed: u64::try_from(observed).map_err(|_| Failure::Corrupt)?,
+        }),
+    }))
+}
+
+/// The slot row, read and locked.
+async fn slot_row(
+    tx: &mut Transaction<'_>,
+    writer: [u8; 16],
+    slot: i32,
+) -> Result<Option<Locked>, Failure> {
+    locked_slot(
+        tx.query_opt(SLOT_ROW, &[&&writer[..], &slot])
+            .await
+            .map_err(db)?,
+    )
+}
+
+/// A recorded verdict's columns, as [`RECORD`] binds them after the writer and slot.
+fn record_columns(verdict: Verdict, observed_at: u64) -> Result<(i16, i64), Failure> {
+    let observed = i64::try_from(observed_at).map_err(|_| Failure::Corrupt)?;
+    Ok((i16::from(verdict.to_u8()), observed))
+}
+
+/// The slot a slotted send holds: its index and sequence as the columns bind them.
+type Row3 = (i32, i64);
+
+/// Record an evaluated verdict in the locked slot row (a self-fenced send has none).
+async fn record(
+    tx: &mut Transaction<'_>,
+    writer: [u8; 16],
+    row: Option<Row3>,
+    fp: &[u8; 32],
+    verdict: Verdict,
+    observed_at: u64,
+) -> Result<(), Failure> {
+    let Some((slot, seq)) = row else {
+        return Ok(());
+    };
+    let (verdict, observed) = record_columns(verdict, observed_at)?;
+    let changed = tx
+        .execute(
+            RECORD,
+            &[&&writer[..], &slot, &seq, &&fp[..], &verdict, &observed],
+        )
+        .await
+        .map_err(db)?;
+    if changed != 1 {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+
+/// An evaluated verdict that applied nothing: a slotted send records it and commits; a self-fenced
+/// send has no row and rolls back.
+async fn evaluated(
+    mut tx: Transaction<'_>,
+    writer: [u8; 16],
+    row: Option<Row3>,
+    fp: &[u8; 32],
+    verdict: Verdict,
+    observed_at: u64,
+    info: &Info,
+) -> Result<wire::Committed, Failure> {
+    if row.is_some() {
+        record(&mut tx, writer, row, fp, verdict, observed_at).await?;
+        tx.commit().await.map_err(|_| Failure::Unavailable)?;
+    }
+    Ok(committed(verdict.code(), observed_at, info))
+}
+
+/// Whether a FENCE or PREDICATE holds against the records now.
+async fn holds(
+    tx: &mut Transaction<'_>,
+    h: &'static Host,
+    c: &requests::Cond,
+) -> Result<bool, Failure> {
+    let at = At::new(h, c.namespace, &c.key)?;
+    let value = get(tx, at).await?;
+    Ok(slot::holds(
+        c.tag,
+        &c.expected,
+        value.as_ref().map(|v| v.as_slice()),
+    ))
+}
+
+/// The commit rule (STORE-TRANSACTIONS §2.5 M1) in one READ COMMITTED transaction. STALE, replay,
+/// OPID_CONFLICT and FENCED write nothing: their transaction is dropped, which rolls it back when the
+/// session is released. `fp` is the candidate's fingerprint (the digest of the request bytes).
+pub(crate) async fn commit(
+    s: &mut Session,
+    h: &'static Host,
+    info: Info,
+    fp: [u8; 32],
+    c: CommitReq,
+) -> Result<wire::Committed, Failure> {
+    // Step 1: bind to the opened dataset (the slot fields were validated by the decode, N1).
+    if c.id.dataset != info.dataset {
+        return Err(Failure::Invalid(
+            "request names a dataset this instance did not open",
+        ));
+    }
+    // The slot is below MAX_SLOTS, so it fits int4; a sequence beyond int8 cannot be recorded.
+    let row: Option<Row3> = match c.slot {
+        CommitSlot::Slotted { slot, seq } => Some((
+            i32::try_from(slot).map_err(|_| Failure::Invalid("slot beyond int4"))?,
+            i64::try_from(seq).map_err(|_| Failure::Invalid("sequence beyond int8"))?,
+        )),
+        CommitSlot::SelfFenced => None,
+    };
+    let writer = c.id.writer;
+    // Step 0: the locks, in `prelude_order`.
+    let plan = plan_of(h, &c.lock_order())?;
+    let mut tx = begin(s).await?;
+    // The locks, the binding and (for a slotted send) the locked slot row: one round trip.
+    tx.pipeline(
+        &mut lock_stmts(&plan)
+            .chain([Q::Bind])
+            .chain(row.map(|(index, _)| Q::SlotRow(writer, index))),
+    )
+    .await;
+    locked(&mut tx, &plan)?;
+    bound(&mut tx, info)?;
+    let current = if row.is_some() {
+        locked_slot(opt(&mut tx)?)?
+    } else {
+        None
+    };
+    // Step 2: the slot record. A missing row counts as seq 0.
+    if let (Some((index, _)), CommitSlot::Slotted { seq, .. }) = (row, c.slot) {
+        let current = match current {
+            Some(current) => current,
+            None => {
+                // A concurrent first use blocks here on the in-progress tuple; the
+                // re-select (a new statement snapshot) then sees its committed row.
+                tx.execute(SLOT_PLACEHOLDER, &[&&writer[..], &index])
+                    .await
+                    .map_err(db)?;
+                slot_row(&mut tx, writer, index)
+                    .await?
+                    .ok_or(Failure::Corrupt)?
+            }
+        };
+        // A placeholder (seq 0) has no recorded evaluation (`row` is none): any sequence is later than it.
+        match slot::judge(current.row.as_ref(), seq, &fp) {
+            Judgement::Fresh => {}
+            Judgement::Stale => {
+                let observed_at = observation(&mut tx).await?;
+                return Ok(committed(wire::COMMIT_STALE, observed_at, &info));
+            }
+            Judgement::OpIdConflict => {
+                let observed_at = observation(&mut tx).await?;
+                return Ok(committed(wire::COMMIT_OPID_CONFLICT, observed_at, &info));
+            }
+            Judgement::Replay => {
+                // The in-doubt op's own retry replays its recorded verdict and observation.
+                let recorded = current.row.ok_or(Failure::Corrupt)?;
+                return Ok(recorded.replay(info.authority));
+            }
+        }
+    }
+    // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
+    for fence in &c.fences {
+        if !holds(&mut tx, h, fence).await? {
+            let observed_at = observation(&mut tx).await?;
+            return Ok(committed(wire::COMMIT_FENCED, observed_at, &info));
+        }
+    }
+    // Step 4: the time guard, then the predicates, are the verdict; every evaluated verdict is recorded.
+    let observed_at = observation(&mut tx).await?;
+    let guard_ok = requests::permits(&c.guard, observed_at)
+        .map_err(|_| Failure::Invalid("a time guard carries a flag outside the two bounds"))?;
+    if !guard_ok {
+        return evaluated(tx, writer, row, &fp, Verdict::TimeGuard, observed_at, &info).await;
+    }
+    for p in &c.predicates {
+        if !holds(&mut tx, h, p).await? {
+            return evaluated(tx, writer, row, &fp, Verdict::Conflict, observed_at, &info).await;
+        }
+    }
+    // Step 5: apply. Each touched namespace (the slot namespace included, like any mutated namespace)
+    // advances its generation; the namespace-exclusive locks stabilize predicates and ranges, including
+    // absence, and protect every affected generation through COMMIT.
+    let mut namespaces: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+    for m in &c.mutations {
+        namespaces.insert(m.namespace, 0);
+    }
+    for (ns, advance) in &mut namespaces {
+        let at = At::generation(h, ns)?;
+        *advance = generation_of(get(&mut tx, at).await?)?
+            .checked_add(1)
+            .ok_or(Failure::Invalid(
+                "a namespace's generation counter is exhausted",
+            ))?;
+    }
+    let applied = Recorded {
+        writer,
+        row,
+        fp,
+        observed_at,
+    };
+    write_effects(&mut tx, h, &c.mutations, &namespaces, &applied).await?;
+    tx.commit().await.map_err(|_| Failure::Unavailable)?;
+    Ok(committed(wire::COMMIT_APPLIED, observed_at, &info))
+}
+
+/// The Applied verdict an admitted slotted send records in its locked slot row.
+struct Recorded {
+    writer: [u8; 16],
+    row: Option<Row3>,
+    fp: [u8; 32],
+    observed_at: u64,
+}
+
+/// One mutation with the addresses its statements need.
+struct Effect<'a> {
+    m: &'a Mutation,
+    /// The record a put or delete touches; none for a range.
+    at: Option<At<'a>>,
+}
+
+/// The statements [`write_effects`] pipelines, in its order: each effect (a put or delete after its
+/// address check, a range, or G1's per-writer slot delete), each generation advance (likewise), then
+/// the slot row's Applied verdict.
+fn effect_stmts<'a>(
+    effects: &'a [Effect<'a>],
+    advances: &'a [(At<'a>, &'a [u8; 16], u64)],
+    record: Option<Q<'a>>,
+) -> impl Iterator<Item = Q<'a>> + Send + 'a {
+    let writes = effects.iter().flat_map(|e| {
+        let (check, effect) = match (e.m.tag, e.at) {
+            (wire::MUTATION_PUT, Some(at)) => (Some(at), Q::Put(at, e.m.value.as_slice())),
+            (wire::MUTATION_DELETE, Some(at)) => (Some(at), Q::Delete(at)),
+            _ if e.m.namespace == wire::SLOT_NS => (
+                None,
+                // The decode guarantees a 16-byte writer prefix (G2).
+                Q::CloseSlots(<[u8; 16]>::try_from(e.m.key.as_slice()).unwrap_or([0; 16])),
+            ),
+            _ => (
+                None,
+                Q::DeleteRange(&e.m.namespace, e.m.key.as_slice(), e.m.exact_length),
+            ),
+        };
+        check
+            .filter(|a| queried(*a))
+            .map(Q::Get)
+            .into_iter()
+            .chain(std::iter::once(effect))
+    });
+    let generations = advances.iter().flat_map(|(at, ns, generation)| {
+        queried(*at)
+            .then_some(Q::Get(*at))
+            .into_iter()
+            .chain(std::iter::once(Q::Advance(
+                *at,
+                *ns,
+                generation.to_le_bytes(),
+            )))
+    });
+    writes.chain(generations).chain(record)
+}
+
+/// A put's answers: the full address the server holds, then the one row the upsert wrote.
+fn put_answered(tx: &mut Transaction<'_>, a: At<'_>) -> Result<(), Failure> {
+    // Verify full address even for a digest conflict: never overwrite a collision.
+    if queried(a) {
+        verified(opt(tx)?, a)?;
+    }
+    if next(tx)?.1 != 1 {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+
+/// Every effect of an admitted candidate, in the order the candidate lists them, then the generation
+/// advances and the slot row's Applied verdict: one round trip (per [`crate::pgwire::Client::pipeline`]
+/// bound). Each put and delete still verifies the full address the server holds first, and is judged in
+/// order; the transaction commits only when every one passed, so a statement sent ahead of a refusal is
+/// rolled back with it, and an upsert never overwrites a collision.
+async fn write_effects(
+    tx: &mut Transaction<'_>,
+    h: &'static Host,
+    mutations: &[Mutation],
+    advances: &BTreeMap<[u8; 16], u64>,
+    slot: &Recorded,
+) -> Result<(), Failure> {
+    let effects = mutations
+        .iter()
+        .map(|m| {
+            let at = match m.tag {
+                wire::MUTATION_PUT | wire::MUTATION_DELETE => {
+                    Some(At::new(h, m.namespace, &m.key)?)
+                }
+                _ => None,
+            };
+            Ok(Effect { m, at })
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let advance_ats = advances
+        .iter()
+        .map(|(ns, generation)| Ok((At::generation(h, ns)?, ns, *generation)))
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let record = match slot.row {
+        Some((index, seq)) => {
+            let (verdict, observed) = record_columns(Verdict::Applied, slot.observed_at)?;
+            Some(Q::Record {
+                writer: &slot.writer,
+                slot: index,
+                seq,
+                fp: &slot.fp,
+                verdict,
+                observed,
+            })
+        }
+        None => None,
+    };
+    tx.pipeline(&mut effect_stmts(&effects, &advance_ats, record))
+        .await;
+    // Judge every answer in the order running each statement in turn would have.
+    for e in &effects {
+        match e.at {
+            Some(at) if e.m.tag == wire::MUTATION_PUT => put_answered(tx, at)?,
+            Some(at) => {
+                if queried(at) {
+                    verified(opt(tx)?, at)?;
+                }
+                next(tx)?;
+            }
+            None => {
+                next(tx)?;
+            }
+        }
+    }
+    for (at, _, _) in &advance_ats {
+        put_answered(tx, *at)?;
+    }
+    if slot.row.is_some() && next(tx)?.1 != 1 {
+        return Err(Failure::Corrupt);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "tests/native_tests.rs"]
+mod tests;

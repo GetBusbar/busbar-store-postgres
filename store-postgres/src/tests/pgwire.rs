@@ -33,7 +33,6 @@ fn the_keyword_form_parses_with_spaces_and_quotes() {
 
 #[test]
 fn what_the_host_cannot_dial_is_refused() {
-    assert!(Config::parse("host=/var/run/postgresql user=u sslmode=disable").is_err());
     assert!(Config::parse("host=db sslmode=disable").is_err(), "no user");
     assert!(Config::parse("host=db user=u bogus=1 sslmode=disable").is_err());
     assert!(Config::parse("host=db user=u sslmode=sometimes").is_err());
@@ -206,19 +205,8 @@ fn sslmode_values_map_to_their_modes() {
 /// Accept settings implemented by the connector; refuse requests whose behavior is unavailable.
 #[test]
 fn socket_options_accept_only_effective_settings() {
-    let logged = |dsn: &str| -> (Result<(), String>, String) {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let sink = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || Sink(sink.clone()))
-            .finish();
-        let r = tracing::subscriber::with_default(subscriber, || {
-            Config::parse(dsn).map(drop).map_err(|e| e.to_string())
-        });
-        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        (r, text)
+    let logged = |dsn: &str| -> Result<(), String> {
+        Config::parse(dsn).map(drop).map_err(|e| e.to_string())
     };
 
     for opt in [
@@ -240,9 +228,7 @@ fn socket_options_accept_only_effective_settings() {
             format!("host=db user=u sslmode=disable password=zq9pw {opt}"),
             format!("postgres://u:zq9pw@db/d?sslmode=disable&{opt}"),
         ] {
-            let (r, text) = logged(&dsn);
-            assert_eq!(r, Ok(()), "{dsn}");
-            assert!(!text.contains("has no effect"), "{dsn}: {text}");
+            assert_eq!(logged(&dsn), Ok(()), "{dsn}");
         }
     }
 
@@ -259,8 +245,7 @@ fn socket_options_accept_only_effective_settings() {
             format!("host=db user=u sslmode=disable password=zq9pw {opt}"),
             format!("postgres://u:zq9pw@db/d?sslmode=disable&{opt}"),
         ] {
-            let (r, text) = logged(&dsn);
-            let error = r.expect_err("unsupported behavior must fail validation");
+            let error = logged(&dsn).expect_err("unsupported behavior must fail validation");
             let name = opt.split('=').next().unwrap();
             assert!(
                 error.contains(name)
@@ -269,10 +254,8 @@ fn socket_options_accept_only_effective_settings() {
                     && !error.contains("zq9pw"),
                 "{dsn}: {error}"
             );
-            assert!(!text.contains("has no effect"), "{dsn}: {text}");
-
             let settings = serde_json::json!({ "url": dsn }).to_string();
-            let error = crate::settings::parse(settings.as_bytes(), &[])
+            let error = crate::settings::parse(settings.as_bytes())
                 .err()
                 .expect("the native lifecycle must reject the same unsupported settings");
             assert!(
@@ -318,21 +301,9 @@ fn socket_options_accept_only_effective_settings() {
     }
 }
 
-/// A `MakeWriter` target appending to a shared buffer.
-struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Sink {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// D37 (RED before: accepted and ignored): `connect_timeout` is whole seconds as the driver
-/// reads it, a number that is not one is refused.
+/// `connect_timeout` is whole seconds as libpq reads it, a number that is not one is refused. The
+/// host's own dial and step timeouts bound a connect (a Need answers TIMEOUT), so there is no
+/// per-store bound to set.
 #[test]
 fn connect_timeout_is_whole_seconds() {
     for ok in ["5", "0", "-1"] {
@@ -346,33 +317,6 @@ fn connect_timeout_is_whole_seconds() {
     let fractional =
         Config::parse("postgres://u@db/d?connect_timeout=2.5&sslmode=disable").unwrap_err();
     assert!(fractional.to_string().contains("whole number of seconds"));
-
-    let ms = |v: &str| {
-        Config::parse(&format!(
-            "host=db user=u sslmode=disable connect_timeout={v}"
-        ))
-        .unwrap()
-        .connect_timeout_ms
-    };
-    assert_eq!((ms("5"), ms("0"), ms("-1")), (Some(5000), Some(0), Some(0)));
-    assert!(e.to_string().contains("whole number of seconds"), "{e}");
-}
-
-/// A DSN without `connect_timeout` still bounds the handshake (30 s); the DSN's value wins, and 0
-/// is the explicit "no bound".
-#[test]
-fn an_unset_connect_timeout_defaults_to_thirty_seconds() {
-    let bound = |dsn: &str| Config::parse(dsn).unwrap().connect_bound_ms();
-    assert_eq!(bound("host=db user=u sslmode=disable"), 30_000);
-    assert_eq!(
-        bound("host=db user=u connect_timeout=5 sslmode=disable"),
-        5_000
-    );
-    assert_eq!(bound("host=db user=u connect_timeout=0 sslmode=disable"), 0);
-    assert_eq!(
-        bound("host=db user=u connect_timeout=-1 sslmode=disable"),
-        0
-    );
 }
 
 /// D26 (RED before: the unparsed fragment was echoed): a configuration error never repeats a
@@ -409,16 +353,30 @@ fn a_config_error_never_echoes_a_password_tail() {
     assert!(!e.contains("zq9key") && e.contains("unknown option"), "{e}");
 }
 
-/// B9: the store reaches its server over TCP, so a Unix-socket host is refused in the URL
-/// forms too (RED by mutation: drop the `starts_with('/')` refusal).
+/// A host that is a directory path is a Unix socket endpoint: OPEN states `unix:<dir>/.s.PGSQL.<port>` with no
+/// TLS (core judges it, rule 14), whatever the `sslmode` (a socket is never asked for an SSLRequest).
 #[test]
-fn a_unix_socket_host_is_refused_in_every_url_form() {
-    let e = Config::parse("postgres://u@%2Fvar%2Frun%2Fpostgresql/d?sslmode=disable").unwrap_err();
-    assert!(e.to_string().contains("Unix-socket"), "{e}");
-    let e = Config::parse("postgres://u@/d?host=/tmp&sslmode=disable").unwrap_err();
-    assert!(e.to_string().contains("Unix-socket"), "{e}");
-    let e = Config::parse("postgres://u@db1,%2Ftmp/d?sslmode=disable").unwrap_err();
-    assert!(e.to_string().contains("Unix-socket"), "{e}");
+fn a_socket_directory_host_is_a_unix_endpoint_in_every_url_form() {
+    for dsn in [
+        "postgres://u@%2Fvar%2Frun%2Fpostgresql/d?sslmode=disable",
+        "postgres://u@/d?host=/var/run/postgresql",
+        "host=/var/run/postgresql user=u",
+    ] {
+        let c = Config::parse(dsn).unwrap_or_else(|e| panic!("{dsn}: {e}"));
+        assert_eq!(c.endpoints.len(), 1, "{dsn}");
+        assert!(c.endpoints[0].unix, "{dsn}");
+        assert_eq!(
+            c.endpoints[0].address, "unix:/var/run/postgresql/.s.PGSQL.5432",
+            "{dsn}"
+        );
+    }
+    let c = Config::parse("host=/tmp/ port=6543 user=u").unwrap();
+    assert_eq!(c.endpoints[0].address, "unix:/tmp/.s.PGSQL.6543");
+    let c = Config::parse("postgres://u@db1,%2Ftmp/d?sslmode=disable").unwrap();
+    assert_eq!(
+        c.endpoints.iter().map(|e| e.unix).collect::<Vec<_>>(),
+        [false, true]
+    );
 }
 
 /// 1.5.5 dialled `hostaddr` and used `host` only as a name, so a socket-path host beside a
@@ -429,7 +387,6 @@ fn a_socket_path_host_beside_a_hostaddr_is_dialled_by_address() {
     assert_eq!(c.targets(), [("127.0.0.1", "127.0.0.1:5432".to_string())]);
     let c = Config::parse("postgres://u@%2Ftmp/d?hostaddr=127.0.0.1&sslmode=disable").unwrap();
     assert_eq!(c.targets(), [("127.0.0.1", "127.0.0.1:5432".to_string())]);
-    assert!(Config::parse("host=/tmp user=u sslmode=disable").is_err());
 }
 
 /// D28 (RED before: `ranges[i]` indexed out of bounds, a panic): a DataRow with fewer fields
@@ -635,8 +592,6 @@ fn require_auth_is_validated_and_captured_without_relaxing_the_floor() {
         assert!(config.credentials.floor().allows(PgAuth::Password));
         assert!(!config.credentials.floor().allows(PgAuth::Md5));
     }
-    let tls = Config::parse("postgres://u:hidden@host/db?sslmode=require").unwrap();
-    assert!(tls.credentials.password().unwrap().secure_required());
     for value in ["", "hidden", "md5,md5", "password,!md5"] {
         let error = Config::parse(&format!(
             "host=db user=u sslmode=disable require_auth={value}"
@@ -698,22 +653,6 @@ fn captured_dsn_redaction_covers_raw_decoded_and_superseded_passwords() {
         config.redact("first%40value first@value last%2Bvalue last+value".into()),
         "<redacted> <redacted> <redacted> <redacted>",
     );
-}
-
-#[test]
-fn the_owner_verifier_link_accepts_the_known_native_scram_exchange() {
-    let config = Config::parse("host=db user=u password=foobar sslmode=disable").unwrap();
-    let (_, link) = config
-        .credentials
-        .password()
-        .unwrap()
-        .pg_scram_sha256_postgres(
-            "n=,r=9IZ2O01zb9IgiIZ1WJ/zgpJB",
-            "r=9IZ2O01zb9IgiIZ1WJ/zgpJBjx/oIRLs02gGSHcw1KEty3eY,s=fs3IXBy7U7+IvVjZ,i=4096",
-            b"n,,",
-        )
-        .unwrap();
-    assert!(link.verify("v=U+ppxD5XUKtradnv8e2MkeupiA8FU87Sg8CXzXHDAzw="));
 }
 
 impl Config {

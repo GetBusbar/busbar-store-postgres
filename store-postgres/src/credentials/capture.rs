@@ -10,9 +10,9 @@ fn strict(s: &str) -> Result<Bytes, &'static str> {
     Ok(out)
 }
 
-fn remember(echoes: &mut Vec<Cred>, raw: &str, decoded: &Bytes) {
-    echoes.push(Cred::captured(SecureVec::from(raw.as_bytes())));
-    echoes.push(Cred::captured(decoded.clone()));
+fn remember(echoes: &mut Vec<Bytes>, raw: &str, decoded: &Bytes) {
+    echoes.push(SecureVec::from(raw.as_bytes()));
+    echoes.push(decoded.clone());
 }
 
 pub(super) fn visit_postgres_keyword<'a>(
@@ -43,7 +43,7 @@ pub(super) fn visit_postgres_keyword<'a>(
         while next(i).is_some_and(char::is_whitespace) {
             i += next(i).expect("character").len_utf8();
         }
-        let mut value = busbar_contract::secure::SecureString::with_capacity(text.len() - i);
+        let mut value = SecureString::with_capacity(text.len() - i);
         if next(i) == Some('\'') {
             i += 1;
             loop {

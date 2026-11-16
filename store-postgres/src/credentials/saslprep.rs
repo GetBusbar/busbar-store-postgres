@@ -4,7 +4,7 @@
 //! SASLprep with guarded owned buffers: stringprep's `saslprep_into` (the `zeroize` feature)
 //! wipes every intermediate buffer and writes the result straight into a [`SecureString`].
 
-use busbar_contract::secure::SecureString;
+use crate::secure::SecureString;
 
 /// `None` preserves the original bytes, as PostgreSQL requires on preparation failure.
 pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {

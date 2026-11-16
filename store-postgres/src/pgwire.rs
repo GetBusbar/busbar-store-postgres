@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The Postgres frontend protocol over the host's connector: a small async client whose every byte
-//! goes through the op's one connection ([`Wire`], the store SDK's `wire`), so this store opens no
+//! goes through the op's one connection ([`Wire`], the host's Need steps), so this store opens no
 //! socket of its own.
 
 use std::collections::VecDeque;
@@ -19,11 +19,12 @@ use postgres_types::{FromSql, Kind, ToSql, Type};
 
 use crate::credentials::pg_scram_nonce;
 use crate::credentials::{CredUrl, PgAuth};
+use crate::secure::SecureString;
 #[cfg(test)]
 pub(crate) use crate::settings::dsn::{keywords, target};
-use busbar_contract::abi::sdk::cred::Seal;
-use busbar_contract::abi::sdk::store::wire::Wire;
-use busbar_contract::secure::SecureString;
+use crate::wire::{why, Dial, Registry, Wire};
+use busbar_plugin_abi::host::Host;
+use zeroize::Zeroizing;
 
 mod receive;
 use receive::ReceiveBuffer;
@@ -88,9 +89,12 @@ pub struct Endpoint {
     pub(crate) name: String,
     pub(crate) dial: String,
     pub(crate) port: u16,
-    /// The connector's `host:port` target (`[v6]:port` for an IPv6 address), written once at
-    /// parse so a connect formats nothing.
+    /// The connector's OPEN destination: `host:port` (`[v6]:port` for an IPv6 address), or
+    /// `unix:<dir>/.s.PGSQL.<port>` for a socket directory; written once at parse so a connect
+    /// formats nothing.
     pub(crate) address: String,
+    /// `address` is a `unix:` path: never an SSLRequest, plaintext for core's transport policy to judge.
+    pub(crate) unix: bool,
 }
 
 /// A parsed connection string (the URL or the libpq keyword form).
@@ -107,9 +111,6 @@ pub struct Config {
     pub application_name: Option<String>,
     pub options: Option<String>,
     pub ssl: SslMode,
-    /// `connect_timeout` in milliseconds (whole seconds in the string, as the driver read it);
-    /// `None` = unset (the default bound); `Some(0)` = no store handshake bound, host dial default.
-    pub(crate) connect_timeout_ms: Option<u32>,
     pub(crate) target_session_attrs: SessionAttrs,
 }
 
@@ -145,16 +146,7 @@ fn message_limit(tag: u8, authenticated: bool) -> u32 {
     }
 }
 
-/// The handshake bound when the DSN has no `connect_timeout`.
-const DEFAULT_CONNECT_TIMEOUT_MS: u32 = 30_000;
-
 impl Config {
-    /// The store handshake/dial override, in milliseconds (0 = host dial default; no handshake bound).
-    fn connect_bound_ms(&self) -> u32 {
-        self.connect_timeout_ms
-            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS)
-    }
-
     /// Scrub a peer's echoed password without exposing the sealed credential to the store.
     pub(crate) fn redact(&self, text: String) -> String {
         let text = SecureString::from(text);
@@ -461,7 +453,7 @@ const STATEMENTS_KEPT: usize = 256;
 /// goes in only once the server answered its Parse (a failed Parse prepares nothing), and stays
 /// across a rolled-back transaction (a prepared statement is not transactional).
 #[derive(Default)]
-struct Cache {
+pub(crate) struct Cache {
     backend_pid: Option<i32>,
     by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
     /// Each cached SQL text by its last use: the least recently run is the first entry.
@@ -508,7 +500,7 @@ impl Scratch {
 }
 
 /// [`Cache`], shared with the wire's session.
-type Statements = Arc<Mutex<Cache>>;
+pub(crate) type Statements = Arc<Mutex<Cache>>;
 
 impl Cache {
     fn get(&mut self, sql: &str) -> Option<Arc<Statement>> {
@@ -563,11 +555,14 @@ fn is_stale_statement(e: &Error) -> bool {
 }
 
 /// One connection to the server, over the op's wire. The connection is KEPT for the instance's
-/// next op (the store SDK's kept set) only when [`Client::release`] finds the session idle: the
-/// last message read was `ReadyForQuery` with status `I` (no transaction open or failed), nothing
-/// is left unread and no transaction awaits its rollback.
+/// next op (the host's pool, with this store's statements keyed by the pooled-connection id) only
+/// when [`Client::finish`] finds the session idle: the last message read was `ReadyForQuery` with
+/// status `I` (no transaction open or failed), nothing is left unread and no transaction awaits
+/// its rollback.
 pub struct Client {
     wire: Wire,
+    /// The host, for the crypto of the authentication exchange.
+    h: &'static Host,
     authenticated: bool,
     credentials: Arc<CredUrl>,
     buf: ReceiveBuffer,
@@ -578,10 +573,12 @@ pub struct Client {
     status: u8,
     /// The last message read was `ReadyForQuery` and nothing was sent after it.
     at_ready: bool,
-    /// [`Client::release`] found the session idle: keep the connection.
+    /// [`Client::finish`] found the session idle: keep the connection.
     keep: bool,
-    /// The statements prepared on this connection (the wire's session).
+    /// The statements prepared on this connection (the instance's per-session state).
     statements: Statements,
+    /// Where the instance keeps `statements` for this pooled connection between ops.
+    registry: Arc<Registry<Statements>>,
     /// The connection's answer buffers, taken from [`Cache::spare`] for this op.
     scratch: Scratch,
 }
@@ -589,7 +586,6 @@ pub struct Client {
 impl Drop for Client {
     fn drop(&mut self) {
         if !self.keep {
-            self.wire.discard();
             return;
         }
         self.scratch.clear();
@@ -688,10 +684,11 @@ impl Client {
         error
     }
 
-    /// Connect over `wire` (its need 0) to the server `cfg` names, secure the connection when
-    /// `cfg` asks, and authenticate.
+    /// Connect through the host (OPEN) to the server `cfg` names, secure the connection when `cfg`
+    /// asks, and authenticate; a pooled connection the host hands back is already both.
     pub async fn connect(
-        wire: Wire,
+        h: &'static Host,
+        registry: &Arc<Registry<Statements>>,
         cfg: &Config,
         preferred: &AtomicUsize,
     ) -> Result<Client, Error> {
@@ -703,14 +700,12 @@ impl Client {
         let mut failed: Option<(usize, Error)> = None;
         let mut joined: Option<String> = None;
         for i in std::iter::once(first).chain((0..n).filter(|i| *i != first)) {
-            match Self::attempt(&wire, cfg, &cfg.endpoints[i]).await {
+            match Self::attempt(h, registry, cfg, &cfg.endpoints[i]).await {
                 Ok(c) => {
                     preferred.store(i, Ordering::Relaxed);
                     return Ok(c);
                 }
                 Err(e) => {
-                    wire.unbound();
-                    wire.close().await;
                     if joined.is_none() {
                         let Some((first, cause)) = failed.take() else {
                             failed = Some((i, e));
@@ -729,54 +724,106 @@ impl Client {
         Err(failed.map_or_else(|| config_err("no server to connect to"), |(_, e)| e))
     }
 
-    /// One endpoint's connect: dial, secure, authenticate, check the session's kind.
-    async fn attempt(wire: &Wire, cfg: &Config, endpoint: &Endpoint) -> Result<Client, Error> {
-        let ms = cfg.connect_bound_ms();
-        wire.connect_timed(0, Some(&endpoint.address), ms)
-            .await
-            .map_err(Error::connect)?;
-        let reused = wire.reused();
-
-        let statements = match wire.session::<Statements>() {
-            Some(s) if reused => s,
-            _ => {
-                let s = Statements::default();
-                wire.set_session(s.clone());
-                s
-            }
+    /// One endpoint's connect: dial, secure, authenticate, check the session's kind. A failure
+    /// closes the connection (never pooled).
+    async fn attempt(
+        h: &'static Host,
+        registry: &Arc<Registry<Statements>>,
+        cfg: &Config,
+        endpoint: &Endpoint,
+    ) -> Result<Client, Error> {
+        let dial = if endpoint.unix || cfg.ssl == SslMode::Plain {
+            Dial::Plain
+        } else {
+            Dial::Inband
         };
+        let wire = Wire::open(&endpoint.address, dial, &endpoint.name)
+            .await
+            .map_err(|e| Error::connect(why(e)))?;
+        let (mut c, known) = Self::over(h, registry, wire, cfg);
+        match c.start(cfg, endpoint, dial, known).await {
+            Ok(()) => Ok(c),
+            Err(e) => {
+                c.discard().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// A client over `wire`: a pooled connection takes back the statements this instance kept
+    /// for it (IF §6.1 rule (b)); a new one starts empty.
+    fn over(
+        h: &'static Host,
+        registry: &Arc<Registry<Statements>>,
+        wire: Wire,
+        cfg: &Config,
+    ) -> (Client, bool) {
+        let held = if wire.reused() {
+            registry.take(wire.pooled())
+        } else {
+            None
+        };
+        let known = held.is_some();
+        let statements = held.unwrap_or_default();
         let scratch = std::mem::take(
             &mut statements
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .spare,
         );
-        let mut c = Client {
-            wire: wire.clone(),
-            authenticated: reused,
-            credentials: cfg.credentials.clone(),
-            buf: ReceiveBuffer::default(),
+        let client = Client {
+            authenticated: wire.reused(),
             rollback_pending: false,
             status: b'I',
             at_ready: true,
             keep: false,
+            buf: ReceiveBuffer::default(),
+            credentials: cfg.credentials.clone(),
+            h,
+            wire,
             statements,
+            registry: registry.clone(),
             scratch,
         };
-        if reused {
-            return Ok(c);
+        (client, known)
+    }
+
+    /// The connection is bad: close it, never pooled.
+    async fn discard(&mut self) {
+        self.keep = false;
+        self.wire.close(false).await;
+    }
+
+    async fn start(
+        &mut self,
+        cfg: &Config,
+        endpoint: &Endpoint,
+        dial: Dial,
+        known: bool,
+    ) -> Result<(), Error> {
+        if self.wire.reused() {
+            // OPEN(TLS_INBAND) answers fresh, or REUSED with TLS_DONE; a reused plaintext connection
+            // that was never upgraded is refused (no plaintext continuation, round 29).
+            if dial == Dial::Inband && !self.wire.tls_done() {
+                return Err(tls_err(
+                    "the host handed back a pooled connection without its TLS upgrade",
+                ));
+            }
+            // A pooled connection the instance holds no state for (evicted, or never kept): the
+            // server session's statements are unknown, so reset it in band before anything relies
+            // on them (IF §6.1 rule (c)).
+            if !known {
+                self.batch_execute("DISCARD ALL").await?;
+            }
+            return Ok(());
         }
-        if ms > 0 {
-            wire.bound(ms);
-        }
-        c.handshake(cfg, endpoint).await?;
-        c.authenticated = true;
-        wire.unbound();
-        Ok(c)
+        self.handshake(cfg, endpoint).await?;
+        self.authenticated = true;
+        Ok(())
     }
 
     async fn handshake(&mut self, cfg: &Config, endpoint: &Endpoint) -> Result<(), Error> {
-        if cfg.ssl != SslMode::Plain {
+        if cfg.ssl != SslMode::Plain && !endpoint.unix {
             let mut out = BytesMut::new();
             frontend::ssl_request(&mut out);
             self.send(&out).await?;
@@ -795,8 +842,10 @@ impl Client {
         if !self.buf.is_empty() {
             return Err(tls_err("server sent unencrypted data after accepting TLS"));
         }
-        let name = Some(endpoint.name.as_str());
-        self.wire.upgrade_secure(name).await.map_err(tls_err)
+        self.wire
+            .upgrade_secure(&endpoint.name)
+            .await
+            .map_err(|e| tls_err(why(e)))
     }
 
     async fn check_session_attrs(&mut self, cfg: &Config) -> Result<(), Error> {
@@ -862,7 +911,7 @@ impl Client {
                 }
                 Message::AuthenticationMd5Password(b) => {
                     let message = password()?
-                        .pg_md5_message(&cfg.user, b.salt())
+                        .pg_md5_message(self.h, &cfg.user, b.salt())
                         .map_err(auth_err)?;
                     self.send_sealed(message).await?;
                     authenticated = true;
@@ -882,7 +931,7 @@ impl Client {
                     }
 
                     // `n,,n=,r=<nonce>`, written inline: the bare message is its tail after `n,,`.
-                    let nonce = pg_scram_nonce().map_err(auth_err)?;
+                    let nonce = pg_scram_nonce(self.h).map_err(auth_err)?;
                     let mut client_first = [0u8; 32];
                     client_first[..8].copy_from_slice(b"n,,n=,r=");
                     client_first[8..].copy_from_slice(nonce.as_bytes());
@@ -902,7 +951,7 @@ impl Client {
                     };
                     let server_first = scram_server_first(cont.data())?;
                     let (message, link) = password
-                        .pg_scram_sha256_postgres(first_bare, server_first, b"n,,")
+                        .pg_scram_sha256_postgres(self.h, first_bare, server_first, b"n,,")
                         .map_err(auth_err)?;
                     self.send_sealed(message).await?;
                     let Message::AuthenticationSaslFinal(fin) = self.read_auth().await? else {
@@ -948,43 +997,49 @@ impl Client {
         self.at_ready && self.status == b'I' && !self.rollback_pending && self.buf.is_empty()
     }
 
-    /// The op is done with the connection: keep it if the session is idle, else it is discarded
-    /// when the client drops.
-    pub async fn release(&mut self) {
-        if self.rollback_pending
+    /// The op is done with the connection: CLOSE it, pooled (with this instance's statements put back
+    /// for its pooled-connection id) if the session is idle and whole, else dropped.
+    pub async fn finish(&mut self) {
+        let settled = !(self.rollback_pending
             && self.at_ready
             && self.buf.is_empty()
-            && self.settle().await.is_err()
-        {
-            return;
+            && self.settle().await.is_err());
+        self.keep = settled && self.is_idle();
+        if self.keep {
+            self.registry
+                .keep(self.wire.pooled(), self.statements.clone());
         }
-        self.keep = self.is_idle();
+        self.wire.close(self.keep).await;
     }
 
     async fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
         #[cfg(test)]
         SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
-        self.wire.write_all(bytes).await.map_err(io_err)
+        self.wire.write_all(bytes).await.map_err(|e| io_err(why(e)))
     }
 
-    /// A whole credential-bearing frame stays inside the SDK through partial writes and Pending.
-    async fn send_sealed(&mut self, message: Seal) -> Result<(), Error> {
+    /// A credential-bearing frame: wiped when it drops (the host zeroes its copy of the step).
+    async fn send_sealed(&mut self, message: Zeroizing<Vec<u8>>) -> Result<(), Error> {
         #[cfg(test)]
         SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
-        self.wire.write_sealed(message).await.map_err(io_err)
+        self.wire
+            .write_all(&message)
+            .await
+            .map_err(|e| io_err(why(e)))
     }
 
     async fn more(&mut self) -> Result<(), Error> {
-        let n = self.wire.fill().await.map_err(io_err)?;
+        let n = self.wire.fill().await.map_err(|e| io_err(why(e)))?;
         if n == 0 {
             return Err(Error::new(Kind_::Closed));
         }
         let buf = &mut self.buf;
         self.wire.input(|i| {
             buf.append(i);
-            i.clear();
+            // What the server sent may echo a credential: wipe the staging buffer, not just empty it.
+            zeroize::Zeroize::zeroize(i);
         });
         Ok(())
     }
