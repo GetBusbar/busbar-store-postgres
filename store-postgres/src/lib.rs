@@ -6,6 +6,8 @@
 
 mod credentials;
 pub(crate) mod legacy;
+// MIGRATE-ON-BOOT §A5: the door's settings `migrate` and the 1.5.5 data step the open runs.
+mod migrate;
 // busbar:request-path
 #[cfg_attr(
     not(test),

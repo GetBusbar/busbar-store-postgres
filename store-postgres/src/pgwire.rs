@@ -44,6 +44,9 @@ pub enum SslMode {
     Require,
 }
 
+/// What every connection is called unless its url names it: a 1.6.0 connection.
+pub(crate) const APPLICATION_NAME: &str = "busbar-1.6";
+
 /// The refusal of an opportunistic `sslmode` (`prefer` or `allow`; BUSBAR-3142).
 pub(crate) fn opportunistic_refused(mode: &str) -> Error {
     // Rendered once, in the cold module: only a refused DSN reaches here.
@@ -827,9 +830,12 @@ impl Client {
         if let Some(o) = &cfg.options {
             params.push(("options", o));
         }
-        if let Some(a) = &cfg.application_name {
-            params.push(("application_name", a));
-        }
+        // Every 1.6.0 connection names itself, so the 1.5.5 data step's live-writer check
+        // (`crate::migrate`) never counts one; a url's own application_name is kept as given.
+        params.push((
+            "application_name",
+            cfg.application_name.as_deref().unwrap_or(APPLICATION_NAME),
+        ));
         let mut out = BytesMut::new();
         frontend::startup_message(params.iter().copied(), &mut out).map_err(parse_err)?;
         self.send(&out).await?;

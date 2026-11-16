@@ -10,7 +10,7 @@ use busbar_contract::abi::sdk::store::v4::slot::{self as sdk_slot, Verdict};
 use busbar_contract::persistence::control;
 use std::collections::{BTreeMap, BTreeSet};
 pub(super) const SCHEMA: &str = "CREATE SCHEMA busbar_persistence_v4;
-CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL);
+CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL, source_schema text NOT NULL);
 CREATE TABLE busbar_persistence_v4.records (locator bytea PRIMARY KEY, namespace bytea NOT NULL, key bytea NOT NULL, value bytea NOT NULL);
 CREATE TABLE busbar_persistence_v4.slots(writer bytea NOT NULL, slot int4 NOT NULL CHECK (slot >= 0), seq int8 NOT NULL, fp bytea NOT NULL, verdict int2 NOT NULL, observed int8 NOT NULL, PRIMARY KEY(writer, slot));";
 /// Why an ordinary open failed.
@@ -495,27 +495,62 @@ pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<Backe
         if nonempty {
             return Err(Failure::Refused.into());
         }
-        tx.batch_execute(SCHEMA).await.map_err(db)?;
-        let row = tx.query_one("SELECT uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid())", &[]).await.map_err(db)?;
-        let info = BackendInfo {
-            dataset: DatasetId(exact(row.try_get(0).map_err(db)?)?),
-            atomic_domain: exact(row.try_get(1).map_err(db)?)?,
-            clock_authority: exact(row.try_get(2).map_err(db)?)?,
-            physical_version: PHYSICAL_VERSION,
-            durability: Durability::Local,
-        };
-        let bytes = metadata::encode(info).map_err(|_| Failure::Corrupt)?;
-        tx.execute(
-            "INSERT INTO busbar_persistence_v4.metadata VALUES(true,$1)",
-            &[&&bytes[..]],
-        )
-        .await
-        .map_err(db)?;
+        let schema: Option<String> = tx
+            .query_one("SELECT current_schema()::text", &[])
+            .await
+            .map_err(db)?
+            .try_get(0)
+            .map_err(db)?;
+        create(tx.client(), schema.as_deref().ok_or(Failure::Refused)?).await?;
     }
     let foreign: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE left(n.nspname,3)<>'pg_' AND n.nspname NOT IN ('information_schema','busbar_persistence_v4') AND c.relkind IN ('r','p','v','m','f','S'))", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
     if foreign && !allow_legacy {
         return Err(Failure::Refused.into());
     }
+    let info = admitted(&mut tx).await?;
+    tx.commit().await.map_err(db)?;
+    super::lifecycle::establish_origin(s, info).await?;
+    Ok(info)
+}
+/// The ordinary open, after the store's own data step (`crate::migrate::data`) left a native store
+/// that is current and bound to this deployment's schema: the native metadata and schema checked
+/// under the gate. Other applications' relations in the database are not this store's concern
+/// (the data step's schema binding replaces the old "refuse any other relation" rule).
+pub(super) async fn open(s: &mut Session) -> Result<BackendInfo, Open> {
+    let mut tx = begin(s).await?;
+    locks(&mut tx, true, &LockPlan::default()).await?;
+    let info = admitted(&mut tx).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(info)
+}
+/// Create the native schema and its metadata row, bound to `source_schema` (the schema this
+/// deployment's url resolves to, `current_schema()`), on a connection inside the caller's
+/// transaction.
+pub(crate) async fn create(
+    c: &mut crate::pgwire::Client,
+    source_schema: &str,
+) -> Result<BackendInfo, Failure> {
+    c.batch_execute(SCHEMA).await.map_err(db)?;
+    let row = c.query_one("SELECT uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid())", &[]).await.map_err(db)?;
+    let info = BackendInfo {
+        dataset: DatasetId(exact(row.try_get(0).map_err(db)?)?),
+        atomic_domain: exact(row.try_get(1).map_err(db)?)?,
+        clock_authority: exact(row.try_get(2).map_err(db)?)?,
+        physical_version: PHYSICAL_VERSION,
+        durability: Durability::Local,
+    };
+    let bytes = metadata::encode(info).map_err(|_| Failure::Corrupt)?;
+    c.execute(
+        "INSERT INTO busbar_persistence_v4.metadata VALUES(true,$1,$2)",
+        &[&&bytes[..], &source_schema],
+    )
+    .await
+    .map_err(db)?;
+    Ok(info)
+}
+/// The native metadata, judged: exactly one row, this build's physical version, durable, and the
+/// native schema exactly as created.
+async fn admitted(tx: &mut Transaction<'_>) -> Result<BackendInfo, Open> {
     // The physical version is read before the schema check: a receipt-era dataset has a
     // different table set, and its refusal names it rather than calling it corrupt.
     let rows = tx
@@ -537,8 +572,6 @@ pub(super) async fn connect(s: &mut Session, allow_legacy: bool) -> Result<Backe
         return Err(Failure::Refused.into());
     }
     validate_schema(tx.client()).await?;
-    tx.commit().await.map_err(db)?;
-    super::lifecycle::establish_origin(s, info).await?;
     Ok(info)
 }
 pub(super) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<(), Failure> {
@@ -546,6 +579,7 @@ pub(super) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
     let expected = [
         ("metadata", "singleton", "bool"),
         ("metadata", "facts", "bytea"),
+        ("metadata", "source_schema", "text"),
         ("records", "locator", "bytea"),
         ("records", "namespace", "bytea"),
         ("records", "key", "bytea"),
