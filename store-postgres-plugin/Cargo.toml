@@ -28,6 +28,9 @@ busbar-store-postgres = { path = "../store-postgres" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
+# The plugin test facade (SDK-SAFE-TEST-HOST): tests load and drive the store through it, with no
+# `unsafe`; its `abi_scan` is R131 over this repository (tests/abi_scan.rs).
+busbar-plugin-test = { workspace = true }
 # The conformance and end-to-end tests load the built cdylib over the REAL loader (sign, pack, scan,
 # open) and the linked row through the same registry — dev-only, never in the shipped artifact. Same
 # pinned rev as the logic crate's busbar-contract, so one busbar source resolves.
