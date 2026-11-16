@@ -113,7 +113,7 @@ fn core_validates_a_config_on_the_file_dropped_postgres_plugin() {
     let config_text = format!(
         "store:\n  module: postgres\n  settings: {{ url: \"{url}\" }}\n\
          plugins:\n  enabled: true\n  dir: {}\n  fetch:\n    - url: \"https://plugins.example/store-postgres.tar.gz\"\n      sha256: \"{archive_pin}\"\n  trust:\n    allow_unsigned: true\n\
-         auth:\n  chain: []\n",
+         auth:\n  chain: []\n  admin_auth: []\n",
         plugins_dir.display()
     );
     std::fs::write(&config, &config_text).unwrap();
