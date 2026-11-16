@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
-//! Shared connector and configuration assertions; primitive invariants live in v4/native_tests.
+//! Shared connector and configuration assertions; the primitive invariants live in `native_tests` and
+//! `requests_tests`.
 use super::*;
-
-#[path = "../tests-support/postgres_clock.rs"]
-pub(crate) mod postgres_clock;
-#[path = "../tests-support/postgres_io.rs"]
-pub(crate) mod postgres_io;
 
 /// A clearly synthetic password generated at test time, so no credential-shaped literal sits in
 /// source: `test-only-<tag>-<random hex>`.
@@ -16,7 +12,7 @@ fn test_secret(tag: &str) -> String {
     format!("test-only-{tag}-{hex:016x}")
 }
 
-/// Constructors capture passwords once, and the only remaining error-redaction path uses Cred.
+/// Constructors capture passwords once, and the only remaining error-redaction path uses the captured spellings.
 #[test]
 fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
     let s = test_secret("dsn");

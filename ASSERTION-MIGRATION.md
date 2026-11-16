@@ -1,0 +1,44 @@
+# Assertion migration (W1-P-STORE-POSTGRES, MIN-3 port)
+
+Every test the repo held before the port, judged under TEST-VALUE: kept (and where it runs now), reshaped, or
+dropped with its reason. A wanted assertion is never weakened; what cannot run host-free moves to QA with the
+case named, not deleted silently.
+
+Tests drive the plugin only through `busbar-plugin-test` (the safe test host: no `unsafe`, none of the loader back
+doors R131 scans for). Nothing is compiled locally; GitLab CI builds, lints and tests.
+
+## Kept, host-free (`store-postgres/src`)
+
+| Test file | State |
+|---|---|
+| `tests/pgwire.rs` (connection string, endpoints, hostaddr, sslmode, `prefer`/`allow` BUSBAR-3142 text, declined-TLS text, socket options, `require_auth`, SCRAM server-first/-final grammar, message limits, row/error Debug redaction, percent decoding) | kept. Reshaped: the `connect_timeout` pair now asserts only the whole-second grammar (the host's own dial and step timeouts bound a connect, there is no per-store bound); the Unix-socket refusals became `a_socket_directory_host_is_a_unix_endpoint_in_every_url_form` (`unix:<dir>/.s.PGSQL.<port>`, no TLS, core judges it); the tracing-capture harness is gone with `tracing` (nothing logs any more). |
+| `tests/receive.rs` (receive-buffer ownership and erasure) | kept unchanged. |
+| `tests.rs` (captured DSN passwords redact peer echoes, server diagnostics escape and bound) | kept; the redaction now runs over the store's own wiping secure types. |
+| `settings_schema_tests.rs` | kept; the schema now accepts the 1.5.x bag shape (round 31: it covers every bag `open` accepts) and carries no `x-busbar-secret`. |
+| `credentials/capture_tests.rs`, `credentials/decode_tests.rs`, `credentials/saslprep.rs` tests | kept; the capture helper reads the wiping password directly (no chip observer). |
+
+## New, host-free
+
+| Test | What it holds |
+|---|---|
+| `tests/requests_tests.rs` | the decode of a read, a scan page and a commit (slot validation N1, G1, G2 through the SDK's `decode_commit`), `prelude_order` lock sets (N12), the time guard interval. |
+| `tests/native_tests.rs` | the metadata the store writes and judges (version 3, earlier versions decode so open refuses them by name, M4), `info` facts, failure to `Fail` class mapping, statement parameter counts, slot-row replay and judgement. |
+| `cells.rs`, `wire.rs`, `secure.rs` unit tests | the R0 cell codec read back by the SDK's `Records`; the per-instance kept-session LRU (C-POOL-STATE rules (b), (e)); the wiping text and bytes. |
+| `store-postgres-plugin/tests/conformance.rs` | `suites::migrate` refusal cases that need no server (no url, a non-text url, a blank url, not a connection string, `prefer`/`allow`, no user). |
+| `store-postgres-plugin/tests/abi_scan.rs` | R131 (from STH-P, unchanged). |
+
+## Dropped or moved to QA (with reason)
+
+| Old test | Reason |
+|---|---|
+| `store-postgres/src/tests/auth.rs`, `tests/tls.rs` (fake server and in-test TLS proxy over the loader's connection table) | needed the loader's `ConnTable` (an R131 back door); TLS is now the host's STARTTLS, the store sends the SSLRequest only. The policy texts stay asserted in `tests/pgwire.rs`; the TLS handshake and the authentication exchange against a real server run in QA. |
+| `credentials/transferred_tests.rs` (SCRAM, MD5, cleartext framing against an independent `ring` oracle) | the exchange now runs on the host's crypto (`h.pbkdf2_sha256`, `h.hmac`, `h.digest`), which a host-free test cannot call. The exchange is exercised against a real server in QA (SCRAM-SHA-256, plus `require_auth` refusals). The SCRAM grammar checks stay. |
+| `v4/native_tests.rs`, `v4/lifecycle/native_tests.rs`, `tests/kept_product.rs`, `legacy/native_tests.rs` (live server through the loader) | the loader and its `Backend` shell are gone (the MIN-3 store has `read`/`scan`/`commit`/`clock`/`info` only). The M1 cases C-STORE-COMMIT (STORE-TRANSACTIONS §8 item 18), the slot-row transaction counters and the no-growth cases run in QA against a live server. |
+| `tests/self_migrate.rs` (the 1.5.5 data step, 803 lines, live server) | the data step is `migrate.rs`, called from `open`; `suites::migrate` plus a live 1.5.5 fixture run it in QA (settled bag written back, a second open one marker read and no write; the red arms of MOB-P1). The fixtures (`tests/fixtures/1.5.5`) are removed from this repo with the loader harness that read them; QA re-adds them beside the live test. |
+| `source_interpretation/**`, `legacy/**` (historical readers) | deleted by IF §8.1: the old-format code is the `migrate` module, reachable only from `open`. Their tests went with them. |
+| `store-postgres-plugin/tests/e2e.rs`, `conformance.rs` (old), `kernel_startup_kit.rs`, `no_retention.rs`, `reference_url.rs`, `former_names.rs`, `settings_schema.rs`, `support/**`, `common/**` | loader and kernel harnesses. `former_names` is the `plugin!` arm (C-ALIAS in core); `reference_url` is core's `D_REF_PATH` binding (C-REF-PATH) plus `describe` declaring `/url`; `kernel_startup_kit` needs epoch rows and is owed at W2-SW-STORE; the growth and boot cases are QA's. |
+| `v4/lifecycle/**` (bootstrap, snapshot, control, guards, origin) | store lifecycle is core's now (fences, epochs, closure, initialization via `Absent(root)`); the store runs M1 and decodes no control record. |
+
+## Not carried
+
+`declares.json` (inert). `testing/settings/integer_token*.rs` (an orphan helper nothing includes) is left as it was.

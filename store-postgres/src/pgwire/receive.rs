@@ -10,8 +10,7 @@ use bytes::Bytes;
 use postgres_protocol::message::backend::Message;
 
 /// Wipe bytes this buffer still owns: one fill (a memset, not a byte-by-byte volatile loop), kept
-/// observable so the optimiser cannot drop it as a dead store, as `busbar_contract::secure`'s own
-/// hot wipe does.
+/// observable so the optimiser cannot drop it as a dead store, as the wiping secure types do.
 fn wipe(bytes: &mut [u8]) {
     bytes.fill(0);
     std::hint::black_box(&*bytes);

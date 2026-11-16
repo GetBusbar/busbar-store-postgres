@@ -4,8 +4,8 @@
 //! PostgreSQL owns DSN interpretation, permitted authentication methods and SCRAM framing.
 //! Password preprocessing occurs only during initial ingestion, before capture into SDK custody.
 
-use busbar_contract::abi::sdk::cred::{redact_encoded_echoes, Cred};
-use busbar_contract::secure::SecureVec;
+use crate::secure::{SecureString, SecureVec};
+use base64::Engine as _;
 
 mod capture;
 // busbar:request-path
@@ -89,23 +89,24 @@ enum PasswordAt {
     Keyword,
 }
 
+/// The password as the operator spelled it and as SASLprep prepared it, both wiped on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Password {
-    original: Cred,
-    prepared: Cred,
+    original: Bytes,
+    prepared: Bytes,
     contains_nul: bool,
     floor: RequireAuth,
 }
 
 impl Password {
-    fn capture(bytes: Bytes, secure: bool) -> Self {
+    fn capture(bytes: Bytes) -> Self {
         let contains_nul = bytes.contains(&0);
         let prepared = saslprep::password(&bytes)
-            .map(busbar_contract::secure::SecureString::into_bytes)
+            .map(SecureString::into_bytes)
             .unwrap_or_else(|| bytes.clone());
         Self {
-            original: Cred::captured(bytes).require_secure_if(secure),
-            prepared: Cred::captured(prepared).require_secure_if(secure),
+            original: bytes,
+            prepared,
             contains_nul,
             floor: RequireAuth::DEFAULT,
         }
@@ -119,18 +120,15 @@ impl Password {
     pub(crate) fn len(&self) -> usize {
         self.original.len()
     }
-
-    #[cfg(test)]
-    pub(crate) fn secure_required(&self) -> bool {
-        self.original.secure_required()
-    }
 }
 
+/// The connection string with its password taken out: the public text, the password and the spellings
+/// a server might echo it back in.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CredUrl {
     public: String,
     password: Option<Password>,
-    echoes: Vec<Cred>,
+    echoes: Vec<Bytes>,
     floor: RequireAuth,
 }
 
@@ -150,80 +148,67 @@ impl CredUrl {
     pub(crate) fn floor(&self) -> RequireAuth {
         self.floor
     }
+    /// `text` with every spelling of the password (raw, percent-encoded, base64) replaced by
+    /// `<redacted>`: what a peer echoes of it never reaches a log or a refusal.
     pub(crate) fn redact_echo(&self, text: &str) -> String {
-        let credentials: Vec<_> = self
+        let mut spellings: Vec<Vec<u8>> = Vec::new();
+        for secret in self
             .password
             .iter()
             .map(|password| &password.original)
             .chain(self.echoes.iter())
-            .collect();
-        redact_encoded_echoes(text, &credentials)
+        {
+            if secret.is_empty() {
+                continue;
+            }
+            spellings.push(secret.to_vec());
+            spellings.push(
+                percent_encoding::percent_encode(secret, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string()
+                    .into_bytes(),
+            );
+            spellings.push(
+                base64::engine::general_purpose::STANDARD
+                    .encode(&secret[..])
+                    .into_bytes(),
+            );
+        }
+        // Longest first, so a spelling that contains another is replaced whole.
+        spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        spellings.dedup();
+        let mut out = text.as_bytes().to_vec();
+        for spelling in &spellings {
+            out = replace_all(&out, spelling, b"<redacted>");
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 }
 
-fn captured(public: String, found: Option<(Bytes, PasswordAt)>, echoes: Vec<Cred>) -> CredUrl {
-    let secure = secure_requested(&public);
+/// Every occurrence of `needle` in `haystack` replaced by `with`.
+fn replace_all(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut at = 0;
+    while at < haystack.len() {
+        if haystack[at..].starts_with(needle) {
+            out.extend_from_slice(with);
+            at += needle.len();
+        } else {
+            out.push(haystack[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+fn captured(public: String, found: Option<(Bytes, PasswordAt)>, echoes: Vec<Bytes>) -> CredUrl {
     CredUrl {
         public,
-        password: found.map(|(bytes, _)| Password::capture(bytes, secure)),
+        password: found.map(|(bytes, _)| Password::capture(bytes)),
         echoes,
         floor: RequireAuth::DEFAULT,
-    }
-}
-
-fn secure_requested(public: &str) -> bool {
-    let mut secure = false;
-    let mut socket = false;
-    let mut parameter = |key: &str, value: &[u8]| {
-        if key == "host" && value.starts_with(b"/") {
-            socket = true;
-        }
-        if key == "sslmode" {
-            secure |= matches!(value, b"require" | b"verify-ca" | b"verify-full");
-        }
-    };
-    if let Some((_, rest)) = public.split_once("://") {
-        let (head, query) = rest.split_once('?').unwrap_or((rest, ""));
-        for pair in query.split('&') {
-            if let Some((key, value)) = pair.split_once('=') {
-                let key = decode::decode(key);
-                let value = decode::decode(value);
-                if let Ok(key) = core::str::from_utf8(&key) {
-                    parameter(key, &value);
-                }
-            }
-        }
-        let authority = head.split('/').next().unwrap_or_default();
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        socket |= decode::decode(host).starts_with(b"/");
-    } else {
-        let _ = capture::visit_postgres_keyword(public, |key, value, _| {
-            parameter(key, &value);
-            Ok(())
-        });
-    }
-    secure && !socket
-}
-
-pub(crate) struct PostgresUrl(pub(crate) CredUrl);
-impl<'de> serde::Deserialize<'de> for PostgresUrl {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Capture;
-        impl serde::de::Visitor<'_> for Capture {
-            type Value = PostgresUrl;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a string")
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<PostgresUrl, E> {
-                CredUrl::parse_postgres(value.trim())
-                    .map(PostgresUrl)
-                    .map_err(|_| E::custom("invalid credential DSN"))
-            }
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<PostgresUrl, E> {
-                self.visit_str(busbar_contract::secure::SecureString::from(value).as_str())
-            }
-        }
-        deserializer.deserialize_string(Capture)
     }
 }
 
