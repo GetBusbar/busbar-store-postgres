@@ -101,3 +101,83 @@ fn server_diagnostics_escape_controls_and_bound_output() {
     assert!(rendered.ends_with("[truncated]"));
     assert!(rendered.len() < 4200);
 }
+
+/// What `check` declares for a DSN: each host's dest and TLS mode exactly as the OPEN will state them
+/// (`door::check` loops these same pairs; TRANSPORT-SECURITY-POLICY §5 postgres row).
+fn declared_endpoints(dsn: &str) -> Vec<(String, u32)> {
+    let store = ConnectionSettings::new(dsn).unwrap_or_else(|e| panic!("{dsn}: {e}"));
+    store
+        .shared()
+        .config
+        .endpoints
+        .iter()
+        .map(|ep| (ep.address.clone(), door::tls_of(ep, &store)))
+        .collect()
+}
+
+/// Policy §5 and §8 postgres P arm: the sslmode to ENDPOINT table. `require`, `verify-ca`, `verify-full` and
+/// an ABSENT sslmode declare TLS_INBAND for every host, loopback included; `sslmode=disable` declares TLS_NONE;
+/// a socket directory declares a `unix:` dest with TLS_NONE whatever the sslmode says (core refuses it
+/// without `accept: plaintext`: there is no unix exemption).
+#[test]
+fn check_declares_the_sslmode_endpoint_table() {
+    use busbar_plugin_abi::need::need_flag::{TLS_INBAND, TLS_NONE};
+    for dsn in [
+        "postgres://u@db.internal:5432/d",
+        "postgres://u@db.internal:5432/d?sslmode=require",
+        "postgres://u@db.internal:5432/d?sslmode=verify-ca",
+        "postgres://u@db.internal:5432/d?sslmode=verify-full",
+    ] {
+        assert_eq!(
+            declared_endpoints(dsn),
+            [("db.internal:5432".to_string(), TLS_INBAND)],
+            "{dsn}"
+        );
+    }
+    assert_eq!(
+        declared_endpoints("postgres://u@127.0.0.1:5432/d"),
+        [("127.0.0.1:5432".to_string(), TLS_INBAND)],
+        "no loopback exemption"
+    );
+    assert_eq!(
+        declared_endpoints("postgres://u@db.internal:5432/d?sslmode=disable"),
+        [("db.internal:5432".to_string(), TLS_NONE)]
+    );
+    // Every host of a list is declared, each with the one sslmode's mode.
+    assert_eq!(
+        declared_endpoints("host=a.internal,127.0.0.1 port=5432,6000 user=u"),
+        [
+            ("a.internal:5432".to_string(), TLS_INBAND),
+            ("127.0.0.1:6000".to_string(), TLS_INBAND)
+        ]
+    );
+    for dsn in [
+        "host=/run/postgresql user=u",
+        "host=/run/postgresql user=u sslmode=disable",
+        "host=/run/postgresql user=u sslmode=require",
+    ] {
+        let declared = declared_endpoints(dsn);
+        assert_eq!(declared.len(), 1, "{dsn}");
+        assert!(declared[0].0.starts_with("unix:/run/postgresql"), "{dsn}");
+        assert_eq!(declared[0].1, TLS_NONE, "{dsn}");
+    }
+}
+
+/// Policy §5 and §8 postgres P arm, through the settings bag `check` and `open` both parse: `prefer` and
+/// `allow` are refused with the BUSBAR-3142 text before any dial, so `check` never declares an endpoint
+/// for them.
+#[test]
+fn a_bag_with_an_opportunistic_sslmode_is_refused_before_any_endpoint() {
+    for mode in ["prefer", "allow"] {
+        let bag = format!(r#"{{"url":"postgres://u:zq9pw@db.internal/d?sslmode={mode}"}}"#);
+        let e = settings::parse(bag.as_bytes())
+            .err()
+            .unwrap_or_else(|| panic!("{mode} was accepted"));
+        assert!(
+            e.contains(&format!("BUSBAR-3142: sslmode={mode} is opportunistic")),
+            "{e}"
+        );
+        assert!(e.contains("insecure_transport"), "{e}");
+        assert!(!e.contains("zq9pw"), "{e}");
+    }
+}
