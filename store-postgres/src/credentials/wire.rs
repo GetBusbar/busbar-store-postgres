@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use base64::Engine as _;
-use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt};
-use zeroize::Zeroizing;
+use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
 
 /// Why a credential message was not made: a fixed text, never a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +76,7 @@ pub(crate) fn pg_scram_nonce(h: &Host) -> Result<ScramNonce, Refused> {
 }
 
 /// What a SCRAM exchange left to check: the server's signature, held until the server-final.
-pub(crate) struct ScramLink(Zeroizing<Vec<u8>>);
+pub(crate) struct ScramLink(Digest);
 
 impl ScramLink {
     /// Whether `server_final` (`v=<base64>`) proves the server knew the password.
@@ -106,27 +105,52 @@ impl ScramLink {
         let Ok(got) = base64::engine::general_purpose::STANDARD.decode(v) else {
             return false;
         };
-        crate::secure::constant_time_eq(&self.0, &got)
+        self.0.ct_eq(&got)
     }
+}
+
+/// `parts` joined into one exact-size wiping owner: sized once, filled in place, never grown.
+fn concat(parts: &[&[u8]]) -> SecureVec {
+    let mut out = SecureVec::zeroed(parts.iter().map(|p| p.len()).sum());
+    let mut at = 0;
+    for part in parts {
+        out[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    out
 }
 
 /// A frontend `p` message around `body`, wiped on drop.
-fn message(body: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(body.len() + 5));
-    out.push(b'p');
-    out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
-    out.extend_from_slice(body);
+fn message(body: &[u8]) -> SecureVec {
+    concat(&[b"p", &((body.len() + 4) as i32).to_be_bytes(), body])
+}
+
+fn hex_lower(bytes: &[u8]) -> SecureVec {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = SecureVec::zeroed(bytes.len() * 2);
+    for (pair, b) in out.chunks_exact_mut(2).zip(bytes) {
+        pair[0] = DIGITS[usize::from(b >> 4)];
+        pair[1] = DIGITS[usize::from(b & 15)];
+    }
     out
 }
 
-fn hex_lower(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len() * 2));
-    for b in bytes {
-        out.push(DIGITS[usize::from(b >> 4)]);
-        out.push(DIGITS[usize::from(b & 15)]);
+/// The SCRAM client proof (`ClientKey XOR ClientSignature`) as its base64 text. The XOR lands in a
+/// 32-byte owner and the text in a 44-byte one (32 bytes always encode to 44), so no plain `String`
+/// or `Vec` ever holds either.
+fn scram_proof(key: &[u8], sig: &[u8]) -> Result<SecureVec, Refused> {
+    if key.len() != 32 || sig.len() != 32 {
+        return Err(Refused("the SCRAM keys are not 32 bytes"));
     }
-    out
+    let mut xor = SecureVec::zeroed(32);
+    for ((p, k), s) in xor.iter_mut().zip(key).zip(sig) {
+        *p = k ^ s;
+    }
+    let mut text = SecureVec::zeroed(44);
+    match base64::engine::general_purpose::STANDARD.encode_slice(&xor[..], &mut text[..]) {
+        Ok(44) => Ok(text),
+        _ => Err(Refused("the SCRAM proof did not encode to 44 bytes")),
+    }
 }
 
 impl Password {
@@ -138,14 +162,12 @@ impl Password {
         }
     }
 
-    pub(crate) fn pg_password_message(&self) -> Result<Zeroizing<Vec<u8>>, Refused> {
+    pub(crate) fn pg_password_message(&self) -> Result<SecureVec, Refused> {
         self.allows(PgAuth::Password, PG_CLEARTEXT_REFUSED)?;
         if self.contains_nul {
             return Err(Refused("NUL byte in PostgreSQL cleartext password"));
         }
-        let mut body = Zeroizing::new(Vec::with_capacity(self.original.len() + 1));
-        body.extend_from_slice(&self.original);
-        body.push(0);
+        let body = concat(&[&self.original, &[0]]);
         Ok(message(&body))
     }
 
@@ -154,22 +176,15 @@ impl Password {
         h: &Host,
         user: &str,
         salt: [u8; 4],
-    ) -> Result<Zeroizing<Vec<u8>>, Refused> {
+    ) -> Result<SecureVec, Refused> {
         self.allows(PgAuth::Md5, PG_MD5_REFUSED)?;
-        let mut first = Zeroizing::new(Vec::with_capacity(self.original.len() + user.len()));
-        first.extend_from_slice(&self.original);
-        first.extend_from_slice(user.as_bytes());
+        let first = concat(&[&self.original, user.as_bytes()]);
         let inner = h.digest(Hash::Md5, &first).map_err(crypto)?;
         let inner = hex_lower(inner.as_slice());
-        let mut second = Zeroizing::new(Vec::with_capacity(inner.len() + 4));
-        second.extend_from_slice(&inner);
-        second.extend_from_slice(&salt);
+        let second = concat(&[&inner, &salt]);
         let outer = h.digest(Hash::Md5, &second).map_err(crypto)?;
         let outer = hex_lower(outer.as_slice());
-        let mut body = Zeroizing::new(Vec::with_capacity(3 + outer.len() + 1));
-        body.extend_from_slice(b"md5");
-        body.extend_from_slice(&outer);
-        body.push(0);
+        let body = concat(&[b"md5", &outer, &[0]]);
         Ok(message(&body))
     }
 
@@ -179,7 +194,7 @@ impl Password {
         client_first_bare: &str,
         server_first: &str,
         channel_binding: &[u8],
-    ) -> Result<(Zeroizing<Vec<u8>>, ScramLink), Refused> {
+    ) -> Result<(SecureVec, ScramLink), Refused> {
         self.scram(h, client_first_bare, server_first, channel_binding)
     }
 
@@ -189,7 +204,7 @@ impl Password {
         client_first_bare: &str,
         server_first: &str,
         channel_binding: &[u8],
-    ) -> Result<(Zeroizing<Vec<u8>>, ScramLink), Refused> {
+    ) -> Result<(SecureVec, ScramLink), Refused> {
         self.allows(PgAuth::ScramSha256, PG_SCRAM_REFUSED)?;
         const BAD: Refused = Refused("the SCRAM server-first message is malformed");
         fn attr<'m>(msg: &'m str, k: &str) -> Option<&'m str> {
@@ -230,43 +245,34 @@ impl Password {
             .map_err(crypto)?;
         let binding = base64::engine::general_purpose::STANDARD.encode(channel_binding);
         // `client-first-bare,server-first,c=<binding>,r=<nonce>`.
-        let mut auth_message = Zeroizing::new(Vec::with_capacity(
-            client_first_bare.len() + server_first.len() + binding.len() + nonce.len() + 8,
-        ));
-        auth_message.extend_from_slice(client_first_bare.as_bytes());
-        auth_message.push(b',');
-        auth_message.extend_from_slice(server_first.as_bytes());
-        auth_message.extend_from_slice(b",c=");
-        auth_message.extend_from_slice(binding.as_bytes());
-        auth_message.extend_from_slice(b",r=");
-        auth_message.extend_from_slice(nonce.as_bytes());
+        let auth_message = concat(&[
+            client_first_bare.as_bytes(),
+            b",",
+            server_first.as_bytes(),
+            b",c=",
+            binding.as_bytes(),
+            b",r=",
+            nonce.as_bytes(),
+        ]);
         let client_sig = h
             .hmac(Hash::Sha256, stored_key.as_slice(), &auth_message)
             .map_err(crypto)?;
-        let mut proof = Zeroizing::new([0u8; 32]);
-        let (key, sig) = (client_key.as_slice(), client_sig.as_slice());
-        if key.len() != 32 || sig.len() != 32 {
-            return Err(Refused("the SCRAM keys are not 32 bytes"));
-        }
-        for i in 0..32 {
-            proof[i] = key[i] ^ sig[i];
-        }
-        let proof = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&proof[..]));
+        let proof = scram_proof(client_key.as_slice(), client_sig.as_slice())?;
         let server_sig = h
             .hmac(Hash::Sha256, server_key.as_slice(), &auth_message)
             .map_err(crypto)?;
-        let mut body = Zeroizing::new(Vec::with_capacity(
-            binding.len() + nonce.len() + proof.len() + 8,
-        ));
-        body.extend_from_slice(b"c=");
-        body.extend_from_slice(binding.as_bytes());
-        body.extend_from_slice(b",r=");
-        body.extend_from_slice(nonce.as_bytes());
-        body.extend_from_slice(b",p=");
-        body.extend_from_slice(proof.as_bytes());
-        Ok((
-            message(&body),
-            ScramLink(Zeroizing::new(server_sig.as_slice().to_vec())),
-        ))
+        let body = concat(&[
+            b"c=",
+            binding.as_bytes(),
+            b",r=",
+            nonce.as_bytes(),
+            b",p=",
+            &proof,
+        ]);
+        Ok((message(&body), ScramLink(server_sig)))
     }
 }
+
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+mod tests;
