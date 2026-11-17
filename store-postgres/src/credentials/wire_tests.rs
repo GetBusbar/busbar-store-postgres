@@ -3,7 +3,6 @@
 // the SCRAM proof are held by the SDK's wiping owners, never a plain `String`/`Vec` or a
 // `zeroize::Zeroizing` wrapper.
 use super::*;
-use base64::Engine as _;
 use busbar_plugin_abi::host::Digest;
 use busbar_plugin_test::wipe_counts;
 
