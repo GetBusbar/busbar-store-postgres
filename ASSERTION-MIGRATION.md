@@ -7,6 +7,21 @@ case named, not deleted silently.
 Tests drive the plugin only through `busbar-plugin-test` (the safe test host: no `unsafe`, none of the loader back
 doors R131 scans for). Nothing is compiled locally; GitLab CI builds, lints and tests.
 
+## Native host consumer (source candidate; CI qualification pending)
+
+`tests/native_host.rs` runs the existing ten-case `StoreHarness` suite over this plugin's
+normal host I/O via `FakeNeeds::with_sockets`. The job provisions distinct empty databases
+in `BUSBAR_TEST_POSTGRES_CASES_FILE` (JSON object from exact suite case ids to libpq DSNs)
+and explicit PEM CA roots in `BUSBAR_TEST_POSTGRES_CA_FILE`. Each DSN selects one numeric
+loopback endpoint, TLS, and a certificate-valid server name (`hostaddr` may supply the
+numeric dial address). Missing cases, repeated database identities, missing trust and TLS
+failures fail the test. No suite case or assertion is selected away; the existing endpoint,
+refusal and socket-lifecycle checks remain mandatory. Missing provisioning fails in CI.
+
+This requires the coordinated SDK source pin and the facade's dev-only `test-seal` and
+`target-sockets` features. Source wiring is not evidence that native CI or full 1.5.5
+migration/restore qualification passed; those still require exact coordinator-owned runs.
+
 ## Kept, host-free (`store-postgres/src`)
 
 | Test file | State |
