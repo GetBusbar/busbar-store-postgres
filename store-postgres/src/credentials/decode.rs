@@ -18,7 +18,7 @@ pub(crate) fn well_formed(s: &str) -> bool {
 pub(super) fn decode(s: &str) -> Bytes {
     // Decoding never lengthens: every byte lands in the one exact zeroed allocation, and any
     // growth moves the live bytes into a fresh block and wipes the old one (SecureVec).
-    let mut out = SecureVec::with_capacity(s.len());
+    let mut out = SecureVec::with_capacity(s.len()).expect("credential ingestion allocation");
     for b in percent_decode_str(s) {
         out.extend_from_slice(&[b]);
     }

@@ -6,21 +6,26 @@
 //! The decode of a commit is the SDK's (`plumbing::decode_commit`: slot validation N1, G1, G2), so the store
 //! decodes no control record and knows no writer, epoch or closure (STORE-TRANSACTIONS §2.5).
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::kinds::store::plumbing::{self as slot, CommitErr, CommitSlot, Use};
 use busbar_plugin_abi::records::{tag, Rec, RecErr, Records};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
-use zeroize::Zeroizing;
 
 /// Bytes the store holds of a caller's data: wiped when dropped.
-pub(crate) type Held = Zeroizing<Vec<u8>>;
+pub(crate) type Held = SecureVec;
 
 fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
 }
 
-fn held(bytes: &[u8]) -> Held {
-    Zeroizing::new(bytes.to_vec())
+fn held(bytes: &[u8]) -> Result<Held, Fail> {
+    let mut value =
+        SecureVec::with_capacity(bytes.len()).map_err(|_| Fail::failed(failed::F_LIMIT))?;
+    value
+        .extend(bytes)
+        .map_err(|_| Fail::failed(failed::F_LIMIT))?;
+    Ok(value)
 }
 
 /// The next record, skipping the generic `METRIC` records any request may carry.
@@ -58,7 +63,7 @@ pub(crate) fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
 /// One namespace and key.
 pub(crate) struct Address {
     pub(crate) namespace: [u8; 16],
-    pub(crate) key: Vec<u8>,
+    pub(crate) key: Held,
 }
 
 /// A coherent multi-address read.
@@ -77,9 +82,12 @@ pub(crate) fn decode_read(req: &[u8]) -> Result<ReadReq, Fail> {
             return Err(RecErr::Unknown(rec.tag).into());
         }
         let (address, key) = rec.pod_tail::<wire::AddressRec>()?;
+        addresses
+            .try_reserve(1)
+            .map_err(|_| Fail::failed(failed::F_LIMIT))?;
         addresses.push(Address {
             namespace: address.namespace,
-            key: key.to_vec(),
+            key: held(key)?,
         });
     }
     Ok(ReadReq {
@@ -93,8 +101,8 @@ pub(crate) fn decode_read(req: &[u8]) -> Result<ReadReq, Fail> {
 pub(crate) struct ScanReq {
     pub(crate) dataset: [u8; 16],
     pub(crate) namespace: [u8; 16],
-    pub(crate) prefix: Vec<u8>,
-    pub(crate) after: Option<Vec<u8>>,
+    pub(crate) prefix: Held,
+    pub(crate) after: Option<Held>,
     /// The generation the scan is pinned to (`SCAN_FLAG_GENERATION`).
     pub(crate) pinned: Option<u64>,
     pub(crate) allow_change: bool,
@@ -105,9 +113,9 @@ pub(crate) struct ScanReq {
 pub(crate) fn decode_scan(req: &[u8]) -> Result<ScanReq, Fail> {
     let mut recs = Records::new(req);
     let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
-    let prefix = one(&mut recs, wire::tag::SCAN_PREFIX)?.body.to_vec();
+    let prefix = held(one(&mut recs, wire::tag::SCAN_PREFIX)?.body)?;
     let after = if head.flags & wire::SCAN_FLAG_AFTER != 0 {
-        Some(one(&mut recs, wire::tag::SCAN_AFTER)?.body.to_vec())
+        Some(held(one(&mut recs, wire::tag::SCAN_AFTER)?.body)?)
     } else {
         None
     };
@@ -145,7 +153,7 @@ pub(crate) fn decode_scan(req: &[u8]) -> Result<ScanReq, Fail> {
 pub(crate) struct Cond {
     pub(crate) namespace: [u8; 16],
     pub(crate) tag: u32,
-    pub(crate) key: Vec<u8>,
+    pub(crate) key: Held,
     /// Empty for `PREDICATE_ABSENT`.
     pub(crate) expected: Held,
 }
@@ -154,7 +162,7 @@ pub(crate) struct Cond {
 pub(crate) struct Mutation {
     pub(crate) namespace: [u8; 16],
     pub(crate) tag: u32,
-    pub(crate) key: Vec<u8>,
+    pub(crate) key: Held,
     pub(crate) value: Held,
     pub(crate) exact_length: u64,
 }
@@ -167,60 +175,76 @@ pub(crate) struct CommitReq {
     pub(crate) fences: Vec<Cond>,
     pub(crate) predicates: Vec<Cond>,
     pub(crate) mutations: Vec<Mutation>,
+    pub(crate) namespace_plan: Vec<([u8; 16], bool)>,
 }
 
-fn owned_cond(c: &slot::Cond<'_>) -> Cond {
-    Cond {
-        namespace: c.namespace,
-        tag: c.tag,
-        key: c.key.to_vec(),
-        expected: held(c.expected),
+fn owned_conditions(conditions: &[slot::Cond<'_>]) -> Result<Vec<Cond>, Fail> {
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(conditions.len())
+        .map_err(|_| Fail::failed(failed::F_LIMIT))?;
+    for c in conditions {
+        owned.push(Cond {
+            namespace: c.namespace,
+            tag: c.tag,
+            key: held(c.key)?,
+            expected: held(c.expected)?,
+        });
     }
+    Ok(owned)
 }
 
 pub(crate) fn decode_commit(req: &[u8]) -> Result<CommitReq, Fail> {
-    let c = slot::decode_commit(Records::new(req)).map_err(|e| match e {
-        CommitErr::Fault(e) => Fail::from(e),
-        CommitErr::Refused => invalid(
+    let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
+        slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
+        slot::PrepareErr::Allocation => Fail::failed(failed::F_LIMIT),
+        slot::PrepareErr::Commit(CommitErr::Refused) => invalid(
             "a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced \
              slot with 0",
         ),
     })?;
+    let namespace_plan = slot::try_prelude_order(
+        c.head
+            .fences
+            .iter()
+            .chain(&c.predicates)
+            .map(|c| (&c.namespace, c.key, Use::Condition))
+            .chain(
+                c.mutations
+                    .iter()
+                    .map(|m| (&m.namespace, m.key, Use::Mutation)),
+            ),
+    )
+    .map_err(|_| Fail::failed(failed::F_LIMIT))?;
+    let mut mutations = Vec::new();
+    mutations
+        .try_reserve_exact(c.mutations.len())
+        .map_err(|_| Fail::failed(failed::F_LIMIT))?;
+    for m in &c.mutations {
+        mutations.push(Mutation {
+            namespace: m.namespace,
+            tag: m.tag,
+            key: held(m.key)?,
+            value: held(m.value)?,
+            exact_length: m.exact_length,
+        });
+    }
     Ok(CommitReq {
         id: c.head.id,
         guard: c.head.guard,
         slot: c.head.slot,
-        fences: c.head.fences.iter().map(owned_cond).collect(),
-        predicates: c.predicates.iter().map(owned_cond).collect(),
-        mutations: c
-            .mutations
-            .iter()
-            .map(|m| Mutation {
-                namespace: m.namespace,
-                tag: m.tag,
-                key: m.key.to_vec(),
-                value: held(m.value),
-                exact_length: m.exact_length,
-            })
-            .collect(),
+        fences: owned_conditions(&c.head.fences)?,
+        predicates: owned_conditions(&c.predicates)?,
+        mutations,
+        namespace_plan,
     })
 }
 
 impl CommitReq {
     /// Step 0's lock set and order (N12): every FENCE, PREDICATE and MUTATION address, each namespace
     /// once in byte order, exclusive when mutated (the SDK's `prelude_order`).
-    pub(crate) fn lock_order(&self) -> Vec<([u8; 16], bool)> {
-        slot::prelude_order(
-            self.fences
-                .iter()
-                .chain(&self.predicates)
-                .map(|c| (&c.namespace, c.key.as_slice(), Use::Condition))
-                .chain(
-                    self.mutations
-                        .iter()
-                        .map(|m| (&m.namespace, m.key.as_slice(), Use::Mutation)),
-                ),
-        )
+    pub(crate) fn lock_order(&self) -> &[([u8; 16], bool)] {
+        &self.namespace_plan
     }
 }
 

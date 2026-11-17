@@ -7,6 +7,21 @@ case named, not deleted silently.
 Tests drive the plugin only through `busbar-plugin-test` (the safe test host: no `unsafe`, none of the loader back
 doors R131 scans for). Nothing is compiled locally; GitLab CI builds, lints and tests.
 
+## Native host consumer (source candidate; CI qualification pending)
+
+`tests/native_host.rs` runs the existing ten-case `StoreHarness` suite over this plugin's
+normal host I/O via `FakeNeeds::with_sockets`. The job provisions distinct empty databases
+in `BUSBAR_TEST_POSTGRES_CASES_FILE` (JSON object from exact suite case ids to libpq DSNs)
+and explicit PEM CA roots in `BUSBAR_TEST_POSTGRES_CA_FILE`. Each DSN selects one numeric
+loopback endpoint, TLS, and a certificate-valid server name (`hostaddr` may supply the
+numeric dial address). Missing cases, repeated database identities, missing trust and TLS
+failures fail the test. No suite case or assertion is selected away; the existing endpoint,
+refusal and socket-lifecycle checks remain mandatory. Missing provisioning fails in CI.
+
+This requires the coordinated SDK source pin and the facade's dev-only `test-seal` and
+`target-sockets` features. Source wiring is not evidence that native CI or full 1.5.5
+migration/restore qualification passed; those still require exact coordinator-owned runs.
+
 ## Kept, host-free (`store-postgres/src`)
 
 | Test file | State |
@@ -42,3 +57,23 @@ doors R131 scans for). Nothing is compiled locally; GitLab CI builds, lints and 
 ## Not carried
 
 `declares.json` (inert). `testing/settings/integer_token*.rs` (an orphan helper nothing includes) is left as it was.
+
+## Shared Store custody and preparation
+
+The regression-first request tests retain payload ownership after wiping the encoded input,
+mutation input order, and mutation-only generation targets (including slot closure and excluding
+read-only/generation-condition namespaces). Request/scan key comparisons use borrowed slices because
+the SDK byte owner intentionally has no Eq implementation. The former private byte-owner test retains
+its growth/content/copy assertion; its Debug expectation now names the SDK's length-only rendering.
+Credential equality still compares secret contents through the existing constant-time comparison.
+
+Shared `try_decode_commit`/`try_prelude_order` prepare commit metadata before backend work. Native
+read/scan payloads copy directly from borrowed PostgreSQL columns into the shared byte owner; scan
+budget admission precedes copying. `write_row` preserves RowRec+key||value and Writer Full mapping.
+No SQL, physical format, fingerprint, replay/fence/predicate order, or native suite assertion changes.
+
+This source candidate does not claim blanket custody completion: credential text ingestion still
+uses the existing private SecureString and cold infallible capture/clone APIs; protocol framing and
+receive storage (`pgwire.rs`, `pgwire/receive.rs`, `wire.rs`), migration buffers (`migrate.rs`, `cells.rs`),
+canonical settings, and final SDK Reply/Out custody remain separately named boundaries. Allocation
+failure/cancellation/freed-byte qualification requires CI; formatting is not runtime proof.

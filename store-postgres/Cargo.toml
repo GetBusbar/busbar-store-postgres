@@ -44,4 +44,4 @@ foldhash = { workspace = true }
 [dev-dependencies]
 jsonschema = { workspace = true }
 # The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true }
+busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
