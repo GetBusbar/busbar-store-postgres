@@ -178,19 +178,17 @@ impl<'a> At<'a> {
 
 /// SHA-256 of the namespace then the key, by the host's crypto.
 fn locator(h: &Host, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failure> {
-    thread_local! {
-        /// The digest input, reused by every lookup on this thread.
-        static INPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    INPUT.with_borrow_mut(|bytes| {
-        bytes.clear();
-        bytes.extend_from_slice(namespace);
-        bytes.extend_from_slice(key);
-        let digest = h
-            .digest(Hash::Sha256, bytes)
-            .map_err(|_| Failure::Unavailable)?;
-        <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Failure::Corrupt)
-    })
+    let size = namespace
+        .len()
+        .checked_add(key.len())
+        .ok_or(Failure::Overloaded)?;
+    let mut bytes = Held::with_capacity(size).map_err(|_| Failure::Overloaded)?;
+    bytes.extend(namespace).map_err(|_| Failure::Overloaded)?;
+    bytes.extend(key).map_err(|_| Failure::Overloaded)?;
+    let digest = h
+        .digest(Hash::Sha256, bytes.as_slice())
+        .map_err(|_| Failure::Unavailable)?;
+    <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Failure::Corrupt)
 }
 
 /// The native advisory-lock key of a namespace: 63 bits of its SHA-256. The hash is only the native key,
