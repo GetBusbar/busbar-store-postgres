@@ -24,7 +24,7 @@ use crate::secure::SecureString;
 pub(crate) use crate::settings::dsn::{keywords, target};
 use crate::wire::{why, Dial, Registry, Wire};
 use busbar_plugin_abi::host::Host;
-use zeroize::Zeroizing;
+use busbar_plugin_abi::secure::SecureVec;
 
 mod receive;
 use receive::ReceiveBuffer;
@@ -1020,7 +1020,7 @@ impl Client {
     }
 
     /// A credential-bearing frame: wiped when it drops (the host zeroes its copy of the step).
-    async fn send_sealed(&mut self, message: Zeroizing<Vec<u8>>) -> Result<(), Error> {
+    async fn send_sealed(&mut self, message: SecureVec) -> Result<(), Error> {
         #[cfg(test)]
         SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
