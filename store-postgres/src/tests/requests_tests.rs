@@ -274,3 +274,56 @@ fn a_scan_decodes_its_page_and_pins_a_continuation_to_its_generation() {
     assert!(decode_scan(&scan_head(0, 10, 0, 0)).is_err());
     assert!(decode_scan(&scan_head(0x80, 10, 1000, 0)).is_err());
 }
+
+#[test]
+fn prepared_commit_keeps_owned_payloads_after_the_input_is_wiped() {
+    let mut bytes = candidate(1, 1, |w| {
+        condition(w, wire::tag::FENCE, OTHER, b"fence", Some(b"expected"));
+        mutation(w, NS, wire::MUTATION_PUT, b"key", b"payload", 0);
+    });
+    let c = decode_commit(&bytes).unwrap();
+    bytes.fill(0);
+    assert_eq!(&c.fences[0].key[..], b"fence");
+    assert_eq!(&c.fences[0].expected[..], b"expected");
+    assert_eq!(&c.mutations[0].key[..], b"key");
+    assert_eq!(&c.mutations[0].value[..], b"payload");
+}
+
+#[test]
+fn generation_targets_are_only_mutated_namespaces_including_slot_closure() {
+    let bytes = candidate(1, 1, |w| {
+        condition(w, wire::tag::FENCE, OTHER, b"fence", None);
+        condition(w, wire::tag::PREDICATE, wire::GENERATION_NS, &WRITER, None);
+        mutation(w, NS, wire::MUTATION_PUT, b"second", b"two", 0);
+        mutation(w, NS, wire::MUTATION_PUT, b"first", b"one", 0);
+        mutation(
+            w,
+            wire::SLOT_NS,
+            wire::MUTATION_DELETE_RANGE,
+            &WRITER,
+            b"",
+            20,
+        );
+    });
+    let c = decode_commit(&bytes).unwrap();
+    let plan = c.lock_order();
+    let targets: Vec<_> = plan
+        .iter()
+        .filter_map(|(ns, exclusive)| exclusive.then_some(*ns))
+        .collect();
+    let mut wanted = vec![NS, wire::SLOT_NS];
+    wanted.sort();
+    assert_eq!(targets, wanted);
+    assert!(plan.contains(&(OTHER, false)));
+    assert!(plan.contains(&(WRITER, false)));
+    assert_eq!(&c.mutations[0].key[..], b"second");
+    assert_eq!(&c.mutations[1].key[..], b"first");
+    let no_effects = decode_commit(&candidate(1, 1, |w| {
+        condition(w, wire::tag::PREDICATE, NS, b"read-only", None);
+    }))
+    .unwrap();
+    assert!(no_effects
+        .lock_order()
+        .iter()
+        .all(|(_, exclusive)| !exclusive));
+}
