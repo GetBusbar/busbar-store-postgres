@@ -90,7 +90,7 @@ enum PasswordAt {
 }
 
 /// The password as the operator spelled it and as SASLprep prepared it, both wiped on drop.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Password {
     original: Bytes,
     prepared: Bytes,
@@ -124,7 +124,7 @@ impl Password {
 
 /// The connection string with its password taken out: the public text, the password and the spellings
 /// a server might echo it back in.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct CredUrl {
     public: String,
     password: Option<Password>,
@@ -216,3 +216,28 @@ fn captured(public: String, found: Option<(Bytes, PasswordAt)>, echoes: Vec<Byte
 mod capture_tests;
 #[cfg(test)]
 mod decode_tests;
+
+impl PartialEq for Password {
+    fn eq(&self, other: &Self) -> bool {
+        crate::secure::constant_time_eq(&self.original, &other.original)
+            && crate::secure::constant_time_eq(&self.prepared, &other.prepared)
+            && self.contains_nul == other.contains_nul
+            && self.floor == other.floor
+    }
+}
+impl Eq for Password {}
+
+impl PartialEq for CredUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.public == other.public
+            && self.password == other.password
+            && self.floor == other.floor
+            && self.echoes.len() == other.echoes.len()
+            && self
+                .echoes
+                .iter()
+                .zip(&other.echoes)
+                .all(|(a, b)| crate::secure::constant_time_eq(a, b))
+    }
+}
+impl Eq for CredUrl {}

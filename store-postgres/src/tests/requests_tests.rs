@@ -175,7 +175,8 @@ fn the_lock_order_is_one_entry_per_namespace_in_byte_order_exclusive_when_mutate
         condition(w, wire::tag::PREDICATE, wire::GENERATION_NS, &NS, None);
         mutation(w, NS, wire::MUTATION_PUT, b"k", b"v", 0);
     });
-    let order = decode_commit(&bytes).unwrap().lock_order();
+    let commit = decode_commit(&bytes).unwrap();
+    let order = commit.lock_order();
     assert_eq!(order, [(OTHER, false), (NS, true)]);
 }
 
@@ -202,7 +203,7 @@ fn a_read_decodes_its_addresses_and_locks_them_shared() {
     let r = decode_read(w.as_bytes()).unwrap();
     assert_eq!(r.dataset, DATASET);
     assert_eq!(r.addresses.len(), 3);
-    assert_eq!(r.addresses[1].key, b"b");
+    assert_eq!(&r.addresses[1].key[..], b"b");
     assert_eq!(r.lock_order(), [(OTHER, false), (NS, false)]);
     assert!(permits(&r.guard, 49).unwrap());
     assert!(!permits(&r.guard, 50).unwrap());
@@ -251,7 +252,7 @@ fn a_scan_decodes_its_page_and_pins_a_continuation_to_its_generation() {
     let first = decode_scan(&scan_head(0, 10, 1000, 0)).unwrap();
     assert_eq!((first.max_rows, first.max_bytes), (10, 1000));
     assert!(first.after.is_none() && first.pinned.is_none());
-    assert_eq!(first.prefix, b"pre");
+    assert_eq!(&first.prefix[..], b"pre");
     let next = decode_scan(&scan_head(
         wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION,
         10,

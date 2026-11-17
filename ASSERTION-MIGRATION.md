@@ -57,3 +57,23 @@ migration/restore qualification passed; those still require exact coordinator-ow
 ## Not carried
 
 `declares.json` (inert). `testing/settings/integer_token*.rs` (an orphan helper nothing includes) is left as it was.
+
+## Shared Store custody and preparation
+
+The regression-first request tests retain payload ownership after wiping the encoded input,
+mutation input order, and mutation-only generation targets (including slot closure and excluding
+read-only/generation-condition namespaces). Request/scan key comparisons use borrowed slices because
+the SDK byte owner intentionally has no Eq implementation. The former private byte-owner test retains
+its growth/content/copy assertion; its Debug expectation now names the SDK's length-only rendering.
+Credential equality still compares secret contents through the existing constant-time comparison.
+
+Shared `try_decode_commit`/`try_prelude_order` prepare commit metadata before backend work. Native
+read/scan payloads copy directly from borrowed PostgreSQL columns into the shared byte owner; scan
+budget admission precedes copying. `write_row` preserves RowRec+key||value and Writer Full mapping.
+No SQL, physical format, fingerprint, replay/fence/predicate order, or native suite assertion changes.
+
+This source candidate does not claim blanket custody completion: credential text ingestion still
+uses the existing private SecureString and cold infallible capture/clone APIs; protocol framing and
+receive storage (`pgwire.rs`, `pgwire/receive.rs`, `wire.rs`), migration buffers (`migrate.rs`, `cells.rs`),
+canonical settings, and final SDK Reply/Out custody remain separately named boundaries. Allocation
+failure/cancellation/freed-byte qualification requires CI; formatting is not runtime proof.

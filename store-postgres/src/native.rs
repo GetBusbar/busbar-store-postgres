@@ -14,8 +14,6 @@
 //! each namespace once, exclusive if mutated, else shared. A scan locks its namespace shared; a clock locks
 //! nothing. A scan page is one READ COMMITTED `SELECT`, a consistent statement snapshot.
 
-use std::collections::BTreeMap;
-
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
 use busbar_plugin_abi::kinds::store::plumbing::{
@@ -583,7 +581,7 @@ fn fetched(row: Option<Row>, a: At<'_>) -> Result<Option<Held>, Failure> {
         return Ok(None);
     };
     same_address(&row, a)?;
-    Ok(Some(zeroizing(row.try_get(2).map_err(db)?)))
+    Ok(Some(held(row.try_get(2).map_err(db)?)?))
 }
 
 /// [`fetched`] without keeping the value: only its full address is verified.
@@ -605,8 +603,10 @@ fn same_address(row: &Row, a: At<'_>) -> Result<(), Failure> {
     Ok(())
 }
 
-fn zeroizing(bytes: Vec<u8>) -> Held {
-    zeroize::Zeroizing::new(bytes)
+fn held(bytes: &[u8]) -> Result<Held, Failure> {
+    let mut value = Held::with_capacity(bytes.len()).map_err(|_| Failure::Overloaded)?;
+    value.extend(bytes).map_err(|_| Failure::Overloaded)?;
+    Ok(value)
 }
 
 /// A namespace generation from its record (none is generation 0).
@@ -732,7 +732,7 @@ pub(crate) enum Page {
     Stale { generation: u64 },
     Rows {
         generation: u64,
-        rows: Vec<(Vec<u8>, Held)>,
+        rows: Vec<(Held, Held)>,
         /// More rows follow: continue after the last key.
         more: bool,
     },
@@ -773,13 +773,13 @@ pub(crate) async fn scan(
         return Ok(Page::Stale { generation });
     }
     let (count, _) = next(&mut tx)?;
-    let mut rows: Vec<(Vec<u8>, Held)> = Vec::new();
+    let mut rows: Vec<(Held, Held)> = Vec::new();
     let mut more = false;
     let mut used = 0usize;
     for _ in 0..count {
         let row = tx.row().ok_or(Failure::Unavailable)?;
-        let key: Vec<u8> = row.try_get(0).map_err(db)?;
-        let value = zeroizing(row.try_get(1).map_err(db)?);
+        let key: &[u8] = row.try_get(0).map_err(db)?;
+        let value: &[u8] = row.try_get(1).map_err(db)?;
         let size = key
             .len()
             .checked_add(value.len())
@@ -795,7 +795,7 @@ pub(crate) async fn scan(
         }
         used += size;
         rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-        rows.push((key, value));
+        rows.push((held(key)?, held(value)?));
     }
     tx.commit().await.map_err(db)?;
     Ok(Page::Rows {
@@ -943,7 +943,7 @@ pub(crate) async fn commit(
     };
     let writer = c.id.writer;
     // Step 0: the locks, in `prelude_order`.
-    let plan = plan_of(h, &c.lock_order())?;
+    let plan = plan_of(h, c.lock_order())?;
     let mut tx = begin(s).await?;
     // The locks, the binding and (for a slotted send) the locked slot row: one round trip.
     tx.pipeline(
@@ -1014,17 +1014,22 @@ pub(crate) async fn commit(
     // Step 5: apply. Each touched namespace (the slot namespace included, like any mutated namespace)
     // advances its generation; the namespace-exclusive locks stabilize predicates and ranges, including
     // absence, and protect every affected generation through COMMIT.
-    let mut namespaces: BTreeMap<[u8; 16], u64> = BTreeMap::new();
-    for m in &c.mutations {
-        namespaces.insert(m.namespace, 0);
-    }
-    for (ns, advance) in &mut namespaces {
+    let mut namespaces = Vec::new();
+    namespaces
+        .try_reserve_exact(c.namespace_plan.len())
+        .map_err(|_| Failure::Overloaded)?;
+    for ns in c
+        .namespace_plan
+        .iter()
+        .filter_map(|(ns, exclusive)| exclusive.then_some(ns))
+    {
         let at = At::generation(h, ns)?;
-        *advance = generation_of(get(&mut tx, at).await?)?
+        let advance = generation_of(get(&mut tx, at).await?)?
             .checked_add(1)
             .ok_or(Failure::Invalid(
                 "a namespace's generation counter is exhausted",
             ))?;
+        namespaces.push((*ns, advance));
     }
     let applied = Recorded {
         writer,
@@ -1114,7 +1119,7 @@ async fn write_effects(
     tx: &mut Transaction<'_>,
     h: &'static Host,
     mutations: &[Mutation],
-    advances: &BTreeMap<[u8; 16], u64>,
+    advances: &[([u8; 16], u64)],
     slot: &Recorded,
 ) -> Result<(), Failure> {
     let effects = mutations
