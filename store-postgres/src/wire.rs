@@ -10,6 +10,7 @@ use std::sync::{Mutex, PoisonError};
 
 use busbar_plugin_abi::need::need::{self, Conn, NeedErr, Tls};
 use busbar_plugin_abi::need::{egress, TrustHandle};
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The most pooled connections whose statement state the instance remembers: the template default
 /// (IF §6.1 rule (e)); past it the least recently kept goes, and its server session is reset before reuse.
@@ -39,7 +40,7 @@ pub(crate) struct Wire {
     /// OPEN handed back a pooled connection whose in-band TLS already completed.
     tls_done: bool,
     /// What the last READ appended: the client moves it out.
-    input: Vec<u8>,
+    input: SecureVec,
 }
 
 impl Wire {
@@ -60,7 +61,7 @@ impl Wire {
             pooled: opened.pooled,
             reused: opened.reused,
             tls_done: opened.tls_done,
-            input: Vec::new(),
+            input: SecureVec::new(),
         })
     }
 
@@ -107,7 +108,7 @@ impl Wire {
     }
 
     /// The bytes the last [`Wire::fill`] read, for the caller to take.
-    pub(crate) fn input(&mut self, take: impl FnOnce(&mut Vec<u8>)) {
+    pub(crate) fn input(&mut self, take: impl FnOnce(&mut SecureVec)) {
         take(&mut self.input);
     }
 
