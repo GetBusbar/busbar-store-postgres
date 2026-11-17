@@ -208,17 +208,18 @@ impl Store for PostgresStore {
                         generation,
                     },
                 )?;
+                let mut scratch = busbar_plugin_abi::secure::SecureVec::new();
                 for (key, value) in &rows {
-                    let head = store::RowRec {
-                        key_len: u32::try_from(key.len())
-                            .map_err(|_| Fail::failed(failed::F_LIMIT))?,
-                        _r: 0,
-                    };
-                    let mut tail =
-                        zeroize::Zeroizing::new(Vec::with_capacity(key.len() + value.len()));
-                    tail.extend_from_slice(key);
-                    tail.extend_from_slice(value);
-                    reply.put_pod_tail(store::tag::ROW, &head, &tail)?;
+                    busbar_plugin_abi::kinds::store::plumbing::write_row(
+                        &mut reply,
+                        &mut scratch,
+                        key,
+                        value,
+                    )
+                    .map_err(|e| match e {
+                        busbar_plugin_abi::kinds::store::plumbing::RowErr::Full(e) => Fail::from(e),
+                        _ => Fail::failed(failed::F_LIMIT),
+                    })?;
                 }
                 if more {
                     if let Some((last, _)) = rows.last() {

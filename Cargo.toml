@@ -61,9 +61,9 @@ large_futures = "deny"
 test-only-features = []
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "2da2a578c2b144df92287163bf61ee7156fc3fc3" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "9ae18482ac93e48a374a038d3178684b26a99c9e" }
 # The plugin test facade (SDK-SAFE-TEST-HOST): the members' one busbar test dependency, dev-only.
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "2da2a578c2b144df92287163bf61ee7156fc3fc3" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "9ae18482ac93e48a374a038d3178684b26a99c9e" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -166,7 +166,7 @@ ulid = "1"
 
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "2da2a578c2b144df92287163bf61ee7156fc3fc3" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "9ae18482ac93e48a374a038d3178684b26a99c9e", version = "=1.6.0" }
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c2533b0df330e761dfb752d743282644b994e379 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten

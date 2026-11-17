@@ -3,10 +3,8 @@
 
 //! Wiping text and bytes for what the store holds of a credential or a server's echo of one.
 //!
-//! The MIN-3 plugin SDK keeps no custody types (a plugin gets its settings as plain text from core and
-//! holds what it needs in `zeroize`d buffers), so these two are this crate's own: a [`SecureString`]
-//! and a [`SecureVec`] that grow only by moving into a fresh block and wiping the one they leave, and wipe
-//! what they hold when they drop. `Debug` prints a length, never content.
+//! Byte custody is the shared SDK owner. The existing credential text owner remains local pending
+//! the separately reviewed text-custody surface. `Debug` prints a length, never content.
 
 use std::fmt;
 
@@ -119,75 +117,7 @@ impl Drop for SecureString {
 
 impl zeroize::ZeroizeOnDrop for SecureString {}
 
-/// Secret bytes.
-#[derive(Default)]
-pub(crate) struct SecureVec(Vec<u8>);
-
-impl SecureVec {
-    pub(crate) fn with_capacity(n: usize) -> Self {
-        Self(Vec::with_capacity(n))
-    }
-
-    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
-        let len = self.0.len().saturating_add(bytes.len());
-        if len > self.0.capacity() {
-            let mut next = Vec::with_capacity(len.max(self.0.capacity().saturating_mul(2)));
-            next.extend_from_slice(&self.0);
-            let mut old = std::mem::replace(&mut self.0, next);
-            old.zeroize();
-        }
-        self.0.extend_from_slice(bytes);
-    }
-}
-
-impl From<Vec<u8>> for SecureVec {
-    fn from(mut v: Vec<u8>) -> Self {
-        v.spare_capacity_mut().zeroize();
-        Self(v)
-    }
-}
-
-impl From<&[u8]> for SecureVec {
-    fn from(bytes: &[u8]) -> Self {
-        let mut v = Self::with_capacity(bytes.len());
-        v.extend_from_slice(bytes);
-        v
-    }
-}
-
-impl Clone for SecureVec {
-    fn clone(&self) -> Self {
-        Self::from(self.0.as_slice())
-    }
-}
-
-impl std::ops::Deref for SecureVec {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl PartialEq for SecureVec {
-    fn eq(&self, other: &Self) -> bool {
-        constant_time_eq(&self.0, &other.0)
-    }
-}
-impl Eq for SecureVec {}
-
-impl fmt::Debug for SecureVec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SecureVec({} bytes)", self.0.len())
-    }
-}
-
-impl Drop for SecureVec {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-impl zeroize::ZeroizeOnDrop for SecureVec {}
+pub(crate) use busbar_plugin_abi::secure::SecureVec;
 
 /// Equality that takes the same time wherever the first difference is.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -222,11 +152,11 @@ mod tests {
 
     #[test]
     fn bytes_grow_and_compare() {
-        let mut v = SecureVec::with_capacity(1);
+        let mut v = SecureVec::with_capacity(1).unwrap();
         v.extend_from_slice(b"abc");
         v.extend_from_slice(b"def");
         assert_eq!(&v[..], b"abcdef");
-        assert_eq!(v.clone(), v);
-        assert_eq!(format!("{v:?}"), "SecureVec(6 bytes)");
+        assert_eq!(v.clone().as_slice(), v.as_slice());
+        assert_eq!(format!("{v:?}"), "SecureVec { len: 6 }");
     }
 }
