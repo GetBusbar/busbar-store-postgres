@@ -4,6 +4,8 @@
 //! `requests_tests`.
 use super::*;
 
+mod native_host;
+
 /// A clearly synthetic password generated at test time, so no credential-shaped literal sits in
 /// source: `test-only-<tag>-<random hex>`.
 fn test_secret(tag: &str) -> String {
