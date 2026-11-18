@@ -805,7 +805,6 @@ pub(crate) async fn scan(
 
 /// A locked slot row. A first-use placeholder has `seq == 0` and records nothing.
 struct Locked {
-    seq: u64,
     row: Option<SlotRow>,
 }
 
@@ -817,13 +816,12 @@ fn locked_slot(row: Option<Row>) -> Result<Option<Locked>, Failure> {
     let seq: i64 = row.try_get(0).map_err(db)?;
     let seq = u64::try_from(seq).map_err(|_| Failure::Corrupt)?;
     if seq == 0 {
-        return Ok(Some(Locked { seq, row: None }));
+        return Ok(Some(Locked { row: None }));
     }
     let fp: Vec<u8> = row.try_get(1).map_err(db)?;
     let verdict: i16 = row.try_get(2).map_err(db)?;
     let observed: i64 = row.try_get(3).map_err(db)?;
     Ok(Some(Locked {
-        seq,
         row: Some(SlotRow {
             seq,
             fp: exact(fp)?,
