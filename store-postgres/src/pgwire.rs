@@ -21,7 +21,7 @@ use crate::credentials::pg_scram_nonce;
 use crate::credentials::{CredUrl, PgAuth};
 use crate::secure::SecureString;
 #[cfg(test)]
-pub(crate) use crate::settings::dsn::{keywords, target};
+pub(crate) use crate::settings::dsn::target;
 use crate::wire::{why, Dial, Registry, Wire};
 use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::secure::SecureVec;
@@ -454,7 +454,6 @@ const STATEMENTS_KEPT: usize = 256;
 /// across a rolled-back transaction (a prepared statement is not transactional).
 #[derive(Default)]
 pub(crate) struct Cache {
-    backend_pid: Option<i32>,
     by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
     /// Each cached SQL text by its last use: the least recently run is the first entry.
     by_use: std::collections::BTreeMap<u64, String>,
@@ -973,16 +972,11 @@ impl Client {
         loop {
             match self.read().await? {
                 Message::ReadyForQuery(_) => return Ok(()),
-                Message::BackendKeyData(body) => self.cache().backend_pid = Some(body.process_id()),
                 Message::ErrorResponse(e) => return Err(self.response(&e)),
                 _ => {}
             }
         }
     }
-    pub(crate) fn native_pid(&self) -> Option<i32> {
-        self.cache().backend_pid
-    }
-
     /// An authentication message, a server failure answered as one.
     async fn read_auth(&mut self) -> Result<Message, Error> {
         match self.read().await? {
@@ -1483,14 +1477,6 @@ impl Client {
         s.rows.pop_front()
     }
 
-    /// Forget the last pipeline's answers not yet read.
-    pub(crate) fn forget_answers(&mut self) {
-        let s = &mut self.scratch;
-        s.answers.clear();
-        s.rows.clear();
-        s.owed = 0;
-    }
-
     /// The rows `sql` answers, held by the connection until its next query.
     pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<&[Row], Error> {
         let mut rows = std::mem::take(&mut self.scratch.queried);
@@ -1771,11 +1757,6 @@ impl Transaction<'_> {
         self.client.batch_execute("COMMIT").await
     }
 
-    /// [`Client::batch_execute`] inside the transaction.
-    pub async fn batch_execute(&mut self, sql: &str) -> Result<(), Error> {
-        self.client.batch_execute(sql).await
-    }
-
     /// [`Client::pipeline`] inside the transaction.
     pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: &mut (dyn Iterator<Item = Q> + Send)) {
         self.client.pipeline(stmts).await;
@@ -1789,11 +1770,6 @@ impl Transaction<'_> {
     /// [`Client::row`] inside the transaction.
     pub(crate) fn row(&mut self) -> Option<Row> {
         self.client.row()
-    }
-
-    /// [`Client::forget_answers`] inside the transaction.
-    pub(crate) fn forget_answers(&mut self) {
-        self.client.forget_answers();
     }
 
     /// [`Client::query`] inside the transaction.
