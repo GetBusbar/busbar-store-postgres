@@ -254,7 +254,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 97e137edd4381ce494eb24e5723fc68b8ba88f1e deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0d2f436166480b57575b564ad11d497f9c953413 deny.toml: core and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar",
     "https://github.com/MattJackson/aws-lc-sys",
     # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
