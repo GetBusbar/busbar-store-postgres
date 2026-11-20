@@ -423,8 +423,23 @@ fn a_data_row_short_of_its_columns_is_an_error_not_a_panic() {
 fn a_primitive_transaction_pins_isolation_and_timeouts() {
     assert_eq!(
         begin_sql(),
-        "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; SET LOCAL idle_in_transaction_session_timeout = '60s'"
+        "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; SET LOCAL idle_in_transaction_session_timeout = '60s'; SET LOCAL synchronous_commit = on"
     );
+}
+
+/// Request bytes carry the op's keys and values. What the outgoing buffer gives up (a batch that
+/// was sent, a statement that failed to encode) is wiped in place before its length shrinks; the
+/// bytes before the cut are the batch still to send, untouched. (The wiped room itself cannot be
+/// read back without `unsafe`, which this crate forbids.)
+#[test]
+fn the_outgoing_buffer_keeps_the_batch_before_a_cut() {
+    let mut out = super::Outgoing::default();
+    out.0
+        .extend_from_slice(b"earlier-statement|failed-statement");
+    out.cut(b"earlier-statement|".len());
+    assert_eq!(&out.0[..], b"earlier-statement|");
+    out.cut(0);
+    assert!(out.0.is_empty());
 }
 
 #[test]
@@ -786,5 +801,63 @@ fn url_parts_percent_decode_strictly() {
         "postgres://u@h/d?application_name=%4",
     ] {
         assert!(Config::parse(text).is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn bind_measurement_matches_the_outgoing_encoder_including_every_length_word() {
+    let bytes: &[u8] = b"payload";
+    let number = 19_i64;
+    let text = "18446744073709551615";
+    let params: &[Param<'_>] = &[&bytes, &number, &text];
+    for name in ["s1", "s18446744073709551615"] {
+        let stmt = super::Statement {
+            name: name.into(),
+            types: vec![Type::BYTEA, Type::INT8, Type::TEXT],
+            columns: Arc::new([]),
+        };
+        let mut encoded = BytesMut::new();
+        super::encode_bind(&stmt, params, &mut encoded).unwrap();
+        let length = i32::from_be_bytes(encoded[1..5].try_into().unwrap()) as usize;
+        assert_eq!(
+            super::bind_length(name.len(), &[bytes.len(), 8, text.len()]),
+            Some(length)
+        );
+        assert_eq!(encoded.len(), length + 16, "Bind tag, Execute and Sync");
+    }
+}
+
+#[test]
+fn bind_representation_checks_exact_boundary_one_over_and_overflow_without_allocating() {
+    let limit = i32::MAX as usize;
+    // Empty portal; actual statement s1; four length bytes, counts and result format;
+    // one binary parameter adds a format code and a four-byte length.
+    let framing = 14 + 2 + 6;
+    assert_eq!(super::bind_length(2, &[limit - framing]), Some(limit));
+    assert_eq!(super::bind_length(2, &[limit - framing + 1]), None);
+    assert_eq!(super::bind_length(2, &[limit + 1]), None);
+    assert_eq!(super::bind_length(usize::MAX, &[]), None);
+    assert_eq!(super::bind_length(2, &[usize::MAX]), None);
+    // Receive policy is not a request bound. This is arithmetic proof, not a large native send.
+    assert!(super::bind_length(2, &[super::MAX_MESSAGE_LEN as usize + 1]).is_some());
+    assert!(super::bind_length(2, &vec![0; u16::MAX as usize]).is_some());
+    assert_eq!(super::bind_length(2, &vec![0; u16::MAX as usize + 1]), None);
+}
+
+#[test]
+fn bind_parameter_count_boundary_is_the_actual_frontend_encoder_boundary() {
+    let empty: &[u8] = &[];
+    for count in [u16::MAX as usize, u16::MAX as usize + 1] {
+        let params: Vec<Param<'_>> = std::iter::repeat_n(&empty as Param<'_>, count).collect();
+        let stmt = super::Statement {
+            name: "s1".into(),
+            types: vec![Type::BYTEA; count],
+            columns: Arc::new([]),
+        };
+        let mut encoded = BytesMut::new();
+        assert_eq!(
+            super::encode_bind(&stmt, params.as_slice(), &mut encoded).is_ok(),
+            count == u16::MAX as usize
+        );
     }
 }

@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE COLD SIBLING of the request-path modules (LINT-RULES LR-157): the text a failure keeps (a
-//! cause rendered once, a name copied once), made only when an op or a connection fails, out of
-//! line and outside the request-path marker.
+//! cause rendered once), made only when an op or a connection fails, out of line and outside the
+//! request-path marker.
 
 use std::fmt;
 
@@ -11,21 +11,7 @@ use std::fmt;
 #[cold]
 #[inline(never)]
 pub(crate) fn rendered(cause: &dyn fmt::Display) -> String {
-    cause.to_string()
-}
-
-/// A name a failure keeps, copied once.
-#[cold]
-#[inline(never)]
-pub(crate) fn owned(name: &str) -> String {
-    name.to_owned()
-}
-
-/// One field of a server's ErrorResponse as the failure keeps it, read once.
-#[cold]
-#[inline(never)]
-pub(crate) fn lossy(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    format!("{cause}")
 }
 
 /// The refusal naming every failed endpoint: `text` so far, then `; ` and this endpoint's

@@ -36,6 +36,8 @@ mod requests;
 mod secure;
 // The cold sibling of the marked modules (LR-157): the text a failure keeps, only.
 mod cold;
+// Off the request path: a statement is prepared once per SQL text per connection (pgwire's sibling).
+mod prepared;
 mod settings;
 mod wire;
 
@@ -160,7 +162,6 @@ impl Session {
 /// The header core's loader reads: this store as a linked row, and (through the sibling crate) as the
 /// dropped-in image's one symbol.
 pub use door::PLUGIN;
-pub const NAME: &str = "busbar-store-postgres";
 
 #[cfg(test)]
 mod settings_schema_tests;
