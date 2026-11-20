@@ -6,28 +6,31 @@
 //! primary-key cells; value = the row's cells in the table's fixed column order. A cell is one record, byte
 //! for byte the MIN-3 `CellRec` (the record head: `tag` u16 = `store::tag::CELL`, `_r` u16 = 0, `len` u32;
 //! the cell head: `kind` u32, `_r` u32 = 0; the tail; zero padding to a multiple of 8). INT: the tail is an
-//! `i64` LE; REAL: the `f64` bits LE; TEXT and BLOB: the bytes; NULL: none. Values are what 1.5.5's own read
-//! returns, never raw storage, and counts stay in 1.5.5 whole units.
+//! `i64` LE; REAL: the `f64` bits LE; TEXT and BLOB: the bytes; NULL: none.
+//! A legacy row (`R0_ROW`) carries no meaning of its own: key = the tag, the TEXT table id (the 1.5.5 table's own
+//! name), then the row's primary-key cells; value = the TEXT table id, then every cell of the row in the table's
+//! column order, as stored. Core's migrate gives it meaning; this store converts, clamps and groups nothing.
 
 use busbar_plugin_abi::store as wire;
 
 pub(crate) use wire::IMPORT_NS;
 
-/// The R0 tables, by tag (IF §8.1 `R0_*`).
+/// The R0 tables, by tag (IF §8.1 `R0_*`). This store writes no row under the tags whose column order named plane
+/// meaning (1 key, 5 usage, 6 metering): those tables are legacy rows.
 pub(crate) mod table {
     use super::wire;
     pub(crate) const SUMMARY: u8 = wire::R0_SUMMARY;
-    pub(crate) const KEY: u8 = wire::R0_KEY;
     pub(crate) const CREDENTIAL: u8 = wire::R0_CREDENTIAL;
     pub(crate) const REVISION: u8 = wire::R0_REVISION;
     pub(crate) const DENY: u8 = wire::R0_DENY;
-    pub(crate) const USAGE: u8 = wire::R0_USAGE;
-    pub(crate) const METERING: u8 = wire::R0_METERING;
     pub(crate) const AUDIT: u8 = wire::R0_AUDIT;
+    /// A legacy row: the table id, then the row's cells (E01 `R0_ROW`).
+    pub(crate) const ROW: u8 = wire::R0_ROW;
+    /// The head of one legacy table: its role, its key-cell count and its column names (E01 `R0_HEAD`).
+    pub(crate) const HEAD: u8 = wire::R0_HEAD;
+    /// The last tag.
+    pub(crate) const LAST: u8 = ROW;
 }
-
-/// USAGE flag bit 0: the cell had no head row (what the missing head held reads as zero).
-pub(crate) const HEADLESS: i64 = wire::R0_HEADLESS as i64;
 
 /// One cell, borrowed from what it is made from.
 #[derive(Clone, Copy, PartialEq)]

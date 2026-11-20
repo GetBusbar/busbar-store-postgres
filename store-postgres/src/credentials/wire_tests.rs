@@ -6,6 +6,10 @@ use super::*;
 use busbar_plugin_abi::host::Digest;
 use busbar_plugin_test::wipe_counts;
 
+/// The SCRAM-SHA-256 client-final step: its message and the link to the server signature.
+type ScramMessage =
+    fn(&Password, &Host, &str, &str, &[u8]) -> Result<(SecureVec, ScramLink), Refused>;
+
 /// T1 type pins: every credential message is a `SecureVec`, and the SCRAM link holds the host's
 /// `Digest` (compared with its constant-time `ct_eq`).
 #[test]
@@ -13,8 +17,7 @@ fn credential_messages_and_the_scram_link_are_sdk_owners() {
     let _: fn(&Password) -> Result<SecureVec, Refused> = Password::pg_password_message;
     let _: fn(&Password, &Host, &str, [u8; 4]) -> Result<SecureVec, Refused> =
         Password::pg_md5_message;
-    let _: fn(&Password, &Host, &str, &str, &[u8]) -> Result<(SecureVec, ScramLink), Refused> =
-        Password::pg_scram_sha256_postgres;
+    let _: ScramMessage = Password::pg_scram_sha256_postgres;
     let _: fn(Digest) -> ScramLink = ScramLink;
 }
 

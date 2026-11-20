@@ -112,6 +112,7 @@ impl Config {
             target_session_attrs: SessionAttrs::Any,
         };
         let (mut hosts, mut hostaddrs, mut ports) = (None, None, String::new());
+        let mut sslmode_seen = false;
         for (k, v) in pairs {
             if matches!(
                 k.as_str(),
@@ -134,6 +135,12 @@ impl Config {
                 "application_name" => c.application_name = Some(v),
                 "options" => c.options = Some(v),
                 "sslmode" => {
+                    if std::mem::replace(&mut sslmode_seen, true) {
+                        return Err(config_err(
+                            "option `sslmode` is stated more than once (state it once: the \
+                             accepted values are verify-full, verify-ca and require)",
+                        ));
+                    }
                     c.ssl = match v.as_str() {
                         "disable" => SslMode::Plain,
                         "prefer" | "allow" => {
@@ -141,7 +148,10 @@ impl Config {
                         }
                         "require" | "verify-ca" | "verify-full" => SslMode::Require,
                         _ => {
-                            return Err(config_err("invalid value for option `sslmode`"));
+                            return Err(config_err(
+                                "invalid value for option `sslmode` (the accepted values are \
+                                 verify-full, verify-ca and require)",
+                            ));
                         }
                     }
                 }

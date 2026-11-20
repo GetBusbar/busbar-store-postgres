@@ -53,7 +53,8 @@ pub(crate) fn opportunistic_refused(mode: &str) -> Error {
     // Rendered once, in the cold module: only a refused DSN reaches here.
     config_err(crate::cold::rendered(&format_args!(
         "BUSBAR-3142: sslmode={mode} is opportunistic: it falls back to plaintext without telling \
-         anyone, which busbar never does. Set sslmode=require (busbar verifies the server against \
+         anyone, which busbar never does. The accepted sslmode values are verify-full, verify-ca and \
+         require: set sslmode=require (busbar verifies the server against \
          advanced.tls), or set sslmode=disable and accept plaintext explicitly with \
          insecure_transport: {{ accept: plaintext, reason: \"<why>\" }} on this instance."
     )))
@@ -195,7 +196,9 @@ impl DbError {
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
             // Each field moves into custody as read; a replaced value is wiped as it drops.
-            let v = SecureString::from(crate::cold::lossy(f.value_bytes()));
+            let v = SecureString::from(crate::cold::rendered(&String::from_utf8_lossy(
+                f.value_bytes(),
+            )));
             match f.type_() {
                 b'S' => e.severity = v,
                 b'C' => e.code = SqlState(v.into_string()),
@@ -331,7 +334,7 @@ fn named(text: Option<String>, ep: &Endpoint, e: &Error) -> String {
     crate::cold::named_failure(text, &ep.name, ep.port, &crate::render_pg_error(e))
 }
 
-fn parse_err(e: impl fmt::Display) -> Error {
+pub(crate) fn parse_err(e: impl fmt::Display) -> Error {
     Error::new(Kind_::Parse(crate::cold::rendered(&e)))
 }
 
@@ -351,7 +354,7 @@ fn to_sql_err(i: usize, why: impl fmt::Display) -> Error {
 /// A column that could not be read as asked: its name and why.
 fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
     Error::new(Kind_::FromSql(
-        crate::cold::owned(name),
+        crate::cold::rendered(&name),
         crate::cold::rendered(&why),
     ))
 }
@@ -359,8 +362,8 @@ fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
 /// A result column.
 #[derive(Debug, Clone)]
 pub struct Column {
-    name: String,
-    type_: Type,
+    pub(crate) name: String,
+    pub(crate) type_: Type,
 }
 
 /// What names a column of a [`Row`]: its index or its name.
@@ -437,15 +440,15 @@ impl Row {
 }
 
 /// A statement prepared on the connection: its name there, and what its Describe answered.
-struct Statement {
-    name: String,
-    types: Vec<Type>,
-    columns: Arc<[Column]>,
+pub(crate) struct Statement {
+    pub(crate) name: String,
+    pub(crate) types: Vec<Type>,
+    pub(crate) columns: Arc<[Column]>,
 }
 
 /// How many statements a connection keeps prepared: past it, the least recently run is closed
 /// (the store's variable-arity batches would otherwise prepare one per batch size, without end).
-const STATEMENTS_KEPT: usize = 256;
+pub(crate) const STATEMENTS_KEPT: usize = 256;
 
 /// The connection's prepared statements, by SQL text. Kept WITH the connection (the wire's session:
 /// a kept connection hands it to the next op, a new connection starts empty and a closed one takes
@@ -454,14 +457,14 @@ const STATEMENTS_KEPT: usize = 256;
 /// across a rolled-back transaction (a prepared statement is not transactional).
 #[derive(Default)]
 pub(crate) struct Cache {
-    by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
+    pub(crate) by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
     /// Each cached SQL text by its last use: the least recently run is the first entry.
-    by_use: std::collections::BTreeMap<u64, String>,
+    pub(crate) by_use: std::collections::BTreeMap<u64, String>,
     /// The use clock (least recently run goes first) and the next statement's number.
-    tick: u64,
-    next: u64,
+    pub(crate) tick: u64,
+    pub(crate) next: u64,
     /// Statements dropped from the cache whose Close goes out ahead of the next Parse.
-    closing: Vec<Arc<Statement>>,
+    pub(crate) closing: Vec<Arc<Statement>>,
     /// The connection's answer buffers between ops: each op's client takes them, and gives them
     /// back, emptied, when the connection is kept.
     spare: Scratch,
@@ -513,25 +516,6 @@ impl Cache {
         *used = tick;
         Some(s.clone())
     }
-
-    fn insert(&mut self, sql: &str, stmt: Arc<Statement>) {
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some((_, used)) = self.by_sql.remove(sql) {
-            self.by_use.remove(&used);
-        } else if self.by_sql.len() >= STATEMENTS_KEPT {
-            // The least recently run is the first use entry: O(log n), no sweep.
-            if let Some((_, oldest)) = self.by_use.pop_first() {
-                if let Some((s, _)) = self.by_sql.remove(&oldest) {
-                    self.closing.push(s);
-                }
-            }
-        }
-        // The cache keeps each SQL text once per connection, when it is first prepared (cold).
-        self.by_use.insert(tick, crate::cold::owned(sql));
-        self.by_sql.insert(crate::cold::owned(sql), (stmt, tick));
-    }
-
     fn forget(&mut self, sql: &str) {
         if let Some((s, used)) = self.by_sql.remove(sql) {
             self.by_use.remove(&used);
@@ -669,7 +653,7 @@ fn scram_server_final(bytes: &[u8]) -> Result<&str, Error> {
 pub type Param<'a> = &'a (dyn ToSql + Sync);
 
 impl Client {
-    fn response(&self, body: &ErrorResponseBody) -> Error {
+    pub(crate) fn response(&self, body: &ErrorResponseBody) -> Error {
         let mut error = Error::response(body);
         if let Kind_::Db(db) = &mut *error.0 {
             db.message = SecureString::from(self.credentials.redact_echo(db.message.as_str()));
@@ -871,21 +855,20 @@ impl Client {
     }
 
     async fn startup(&mut self, cfg: &Config) -> Result<(), Error> {
-        let mut params: Vec<(&str, &str)> = vec![("client_encoding", "UTF8"), ("user", &cfg.user)];
-        if let Some(db) = &cfg.dbname {
-            params.push(("database", db));
-        }
-        if let Some(o) = &cfg.options {
-            params.push(("options", o));
-        }
         // Every 1.6.0 connection names itself, so the 1.5.5 data step's live-writer check
         // (`crate::migrate`) never counts one; a url's own application_name is kept as given.
-        params.push((
-            "application_name",
-            cfg.application_name.as_deref().unwrap_or(APPLICATION_NAME),
-        ));
+        let params = [
+            Some(("client_encoding", "UTF8")),
+            Some(("user", cfg.user.as_str())),
+            cfg.dbname.as_deref().map(|db| ("database", db)),
+            cfg.options.as_deref().map(|o| ("options", o)),
+            Some((
+                "application_name",
+                cfg.application_name.as_deref().unwrap_or(APPLICATION_NAME),
+            )),
+        ];
         let mut out = BytesMut::new();
-        frontend::startup_message(params.iter().copied(), &mut out).map_err(parse_err)?;
+        frontend::startup_message(params.iter().flatten().copied(), &mut out).map_err(parse_err)?;
         self.send(&out).await?;
         let password = || {
             cfg.credentials
@@ -1006,17 +989,13 @@ impl Client {
         self.wire.close(self.keep).await;
     }
 
-    async fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        #[cfg(test)]
-        SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) async fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.at_ready = false;
         self.wire.write_all(bytes).await.map_err(|e| io_err(why(e)))
     }
 
     /// A credential-bearing frame: wiped when it drops (the host zeroes its copy of the step).
     async fn send_sealed(&mut self, message: SecureVec) -> Result<(), Error> {
-        #[cfg(test)]
-        SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.at_ready = false;
         self.wire
             .write_all(&message)
@@ -1033,7 +1012,7 @@ impl Client {
         self.wire.input(|i| {
             buf.append(i);
             // What the server sent may echo a credential: wipe the staging buffer, not just empty it.
-            zeroize::Zeroize::zeroize(i);
+            i.clear();
         });
         Ok(())
     }
@@ -1048,7 +1027,7 @@ impl Client {
     }
 
     /// The next message the server sent; asynchronous notices and parameter changes skipped.
-    async fn read(&mut self) -> Result<Message, Error> {
+    pub(crate) async fn read(&mut self) -> Result<Message, Error> {
         loop {
             if let Some(h) = self.buf.get(1..5) {
                 let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
@@ -1077,7 +1056,7 @@ impl Client {
     }
 
     /// Read to `ReadyForQuery`, after a failure.
-    async fn drain(&mut self) -> Result<(), Error> {
+    pub(crate) async fn drain(&mut self) -> Result<(), Error> {
         loop {
             if let Message::ReadyForQuery(_) = self.read().await? {
                 return Ok(());
@@ -1085,9 +1064,10 @@ impl Client {
         }
     }
 
-    /// Roll back a transaction dropped uncommitted.
+    /// Roll back a transaction dropped uncommitted. A session the server last reported idle has none
+    /// open (its `COMMIT` went out behind its statements, [`Transaction::committed`]): nothing is sent.
     async fn settle(&mut self) -> Result<(), Error> {
-        if std::mem::take(&mut self.rollback_pending) {
+        if std::mem::take(&mut self.rollback_pending) && !(self.at_ready && self.status == b'I') {
             self.simple("ROLLBACK").await?;
         }
         Ok(())
@@ -1123,7 +1103,7 @@ impl Client {
         self.simple(sql).await
     }
 
-    fn cache(&self) -> MutexGuard<'_, Cache> {
+    pub(crate) fn cache(&self) -> MutexGuard<'_, Cache> {
         self.statements
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1161,72 +1141,6 @@ impl Client {
         }
     }
 
-    /// Prepare `sql` under a new name (the parameter and column types: one round trip, which also
-    /// closes the statements the cache dropped) and cache it.
-    async fn prepare(&mut self, sql: &str) -> Result<Arc<Statement>, Error> {
-        let next = {
-            let mut c = self.cache();
-            c.next += 1;
-            c.next
-        };
-        // A statement is named once, when its SQL text is first prepared on this connection.
-        let name = crate::cold::rendered(&format_args!("s{next}"));
-        let mut tail = BytesMut::new();
-        frontend::parse(&name, sql, std::iter::empty(), &mut tail).map_err(parse_err)?;
-        frontend::describe(b'S', &name, &mut tail).map_err(parse_err)?;
-        frontend::sync(&mut tail);
-        let mut out = BytesMut::new();
-        for old in std::mem::take(&mut self.cache().closing) {
-            frontend::close(b'S', &old.name, &mut out).map_err(parse_err)?;
-        }
-        out.extend_from_slice(&tail);
-        self.send(&out).await?;
-        // A statement's parameter types and columns are kept once, when its SQL text is first
-        // prepared on this connection: each is the exact collection the statement keeps.
-        let mut types: Vec<Type> = Vec::new();
-        let mut columns: Vec<Column> = Vec::new();
-        loop {
-            match self.read().await? {
-                Message::CloseComplete | Message::ParseComplete | Message::NoData => {}
-                Message::ParameterDescription(p) => {
-                    types = p
-                        .parameters()
-                        .map(|oid| Ok(type_of(oid)))
-                        .collect()
-                        .map_err(parse_err)?;
-                }
-                Message::RowDescription(r) => {
-                    // A column's name is kept once, when its statement is first prepared.
-                    columns = r
-                        .fields()
-                        .map(|f| {
-                            Ok(Column {
-                                name: crate::cold::owned(f.name()),
-                                type_: type_of(f.type_oid()),
-                            })
-                        })
-                        .collect()
-                        .map_err(parse_err)?;
-                }
-                Message::ErrorResponse(e) => {
-                    let err = self.response(&e);
-
-                    let _ = self.drain().await;
-                    return Err(err);
-                }
-                Message::ReadyForQuery(_) => break,
-                _ => return Err(parse_err("unexpected message")),
-            }
-        }
-        let stmt = Arc::new(Statement {
-            name,
-            types,
-            columns: columns.into(),
-        });
-        self.cache().insert(sql, stmt.clone());
-        Ok(stmt)
-    }
-
     /// Run the prepared `stmt` with `params` (one round trip): its rows go to `rows`, and the
     /// rows it affected are returned. A failed run leaves `rows` empty.
     async fn bind_execute<R: Rows, P: Params + ?Sized>(
@@ -1235,10 +1149,44 @@ impl Client {
         params: &P,
         rows: &mut R,
     ) -> Result<u64, Error> {
-        let mut out = BytesMut::new();
-        encode_bind(stmt, params, &mut out)?;
-        self.send(&out).await?;
+        let mut out = Outgoing::default();
+        encode_bind(stmt, params, &mut out.0)?;
+        self.send(&out.0).await?;
         self.read_bound(&stmt.columns, rows).await
+    }
+
+    /// Check native binary parameter lengths before any transaction write. A maximum generated
+    /// name length can prove that a Bind fits; refusal uses this session's actual prepared name.
+    /// Parse/Describe/Sync prepare the statement without executing it. A successful check says
+    /// nothing about later allocation, server, transport or commit errors.
+    pub(crate) async fn bind_representable(
+        &mut self,
+        sql: &str,
+        lengths: &[usize],
+        types: &[Type],
+    ) -> Result<bool, Error> {
+        // `prepare` names statements "s" followed by a decimal u64 (at most 20 digits).
+        if bind_length(21, lengths).is_some() {
+            return Ok(true);
+        }
+        self.settle().await?;
+        let cached = self.cache().get(sql);
+        let stmt = match cached {
+            Some(stmt) => stmt,
+            None => self.prepare(sql).await?,
+        };
+        if stmt.types.len() != lengths.len() {
+            return Err(Error::new(Kind_::Parameters(
+                stmt.types.len(),
+                lengths.len(),
+            )));
+        }
+        if stmt.types != types {
+            return Err(parse_err(
+                "prepared parameter types differ from the native statement",
+            ));
+        }
+        Ok(bind_length(stmt.name.len(), lengths).is_some())
     }
 
     /// A bound statement's answer, everything to its `ReadyForQuery`, the first failure kept: its
@@ -1339,7 +1287,7 @@ impl Client {
             s.answers.push_back(Err(e));
             return;
         }
-        let mut out = BytesMut::new();
+        let mut out = Outgoing::default();
         for stmt in stmts {
             let (sql, prepared) = match stmt.sql() {
                 Sql::Simple(sql) => (sql, None),
@@ -1375,22 +1323,22 @@ impl Client {
                     }
                 }
             };
-            let base = out.len();
+            let base = out.0.len();
             let encoded = match &prepared {
-                None => frontend::query(sql, &mut out).map_err(parse_err),
-                Some(p) => encode_bind(p, &stmt, &mut out),
+                None => frontend::query(sql, &mut out.0).map_err(parse_err),
+                Some(p) => encode_bind(p, &stmt, &mut out.0),
             };
             if let Err(e) = encoded {
-                out.truncate(base);
+                out.cut(base);
                 if self.flush_pipeline(&mut out, s).await {
                     s.answers.push_back(Err(e));
                 }
                 return;
             }
-            if base > 0 && out.len() > PIPELINE_BYTES {
+            if base > 0 && out.0.len() > PIPELINE_BYTES {
                 // Over the bound with this statement: send the batch before it, then start the
                 // next batch with it.
-                let tail = out.split_off(base);
+                let tail = Outgoing(out.0.split_off(base));
                 if !self.flush_pipeline(&mut out, s).await {
                     return;
                 }
@@ -1403,16 +1351,16 @@ impl Client {
 
     /// Send the batch in `out` and read its answers onto `s`. `false`: the connection failed (its
     /// later answers are not read; the session is no longer whole).
-    async fn flush_pipeline(&mut self, out: &mut BytesMut, s: &mut Scratch) -> bool {
+    async fn flush_pipeline(&mut self, out: &mut Outgoing, s: &mut Scratch) -> bool {
         if s.sent.is_empty() {
             return true;
         }
-        if let Err(e) = self.send(&out[..]).await {
+        if let Err(e) = self.send(&out.0[..]).await {
             s.sent.clear();
             s.answers.push_back(Err(e));
             return false;
         }
-        out.clear();
+        out.cut(0);
         for (sql, prepared) in s.sent.drain(..) {
             // Until this answer's `ReadyForQuery`, the session is not at rest: more is owed.
             self.at_ready = false;
@@ -1505,28 +1453,14 @@ impl Client {
         }
     }
 
-    /// The row `sql` answers, if one.
-    pub async fn query_opt(
-        &mut self,
-        sql: &str,
-        params: &[Param<'_>],
-    ) -> Result<Option<Row>, Error> {
-        let mut rows = First::default();
-        self.run(sql, params, &mut rows).await?;
-        match rows.count {
-            0 | 1 => Ok(rows.row),
-            _ => Err(Error::new(Kind_::RowCount)),
-        }
-    }
-
     /// Begin a READ COMMITTED transaction, with `then` pipelined behind the `BEGIN` inside it:
     /// the transaction, whose next answers ([`Transaction::answer`]) are those to `then`. A failed
     /// `BEGIN` is the error, and no transaction is open.
-    pub(crate) async fn transaction_then<'s>(
+    pub(crate) async fn transaction_then<Q: Query + Send>(
         &mut self,
-        then: &mut (dyn Iterator<Item = Stmt<'s>> + Send),
+        then: &mut (dyn Iterator<Item = Q> + Send),
     ) -> Result<Transaction<'_>, Error> {
-        self.pipeline(&mut std::iter::once(Stmt::Simple(begin_sql())).chain(then))
+        self.pipeline(&mut std::iter::once(Led::Begin).chain(then.map(Led::Then)))
             .await;
         self.answer().unwrap_or(Err(Error::new(Kind_::Closed)))?;
         Ok(Transaction {
@@ -1578,37 +1512,71 @@ pub(crate) trait Query: Params {
     fn sql(&self) -> Sql;
 }
 
-/// A statement given by its text and a parameter list.
-#[derive(Clone, Copy)]
-pub(crate) enum Stmt<'a> {
-    /// A simple query ([`Client::batch_execute`]).
-    Simple(&'static str),
-    /// A statement with parameters ([`Client::query`]).
-    Query(&'static str, &'a [Param<'a>]),
+/// A transaction's pipeline: its `BEGIN`, then the caller's statements.
+enum Led<Q> {
+    Begin,
+    Then(Q),
 }
 
-impl Params for Stmt<'_> {
+impl<Q: Query> Params for Led<Q> {
     fn count(&self) -> usize {
         match self {
-            Self::Simple(_) => 0,
-            Self::Query(_, params) => params.len(),
+            Self::Begin => 0,
+            Self::Then(q) => q.count(),
         }
     }
     fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
         match self {
-            Self::Simple(_) => Ok(postgres_types::IsNull::Yes),
-            Self::Query(_, params) => params.put(k, to),
+            Self::Begin => Ok(postgres_types::IsNull::Yes),
+            Self::Then(q) => q.put(k, to),
         }
     }
 }
 
-impl Query for Stmt<'_> {
+impl<Q: Query> Query for Led<Q> {
     fn sql(&self) -> Sql {
         match self {
-            Self::Simple(sql) => Sql::Simple(sql),
-            Self::Query(sql, _) => Sql::Bound(sql),
+            Self::Begin => Sql::Simple(begin_sql()),
+            Self::Then(q) => q.sql(),
         }
     }
+}
+
+/// Request bytes on their way out. They carry the op's keys and values, which the store holds
+/// only in wiping storage, so what is cut from this buffer, and what is left in it when it
+/// drops, is wiped first.
+#[derive(Default)]
+struct Outgoing(BytesMut);
+
+impl Outgoing {
+    /// Wipe and drop everything from `at` on.
+    fn cut(&mut self, at: usize) {
+        zeroize::Zeroize::zeroize(&mut self.0[at..]);
+        self.0.truncate(at);
+    }
+}
+
+impl Drop for Outgoing {
+    fn drop(&mut self) {
+        self.cut(0);
+    }
+}
+
+/// The exact declared Bind length used by `frontend::bind` in `encode_bind`: four length
+/// bytes, empty portal terminator, statement terminator, three u16 counts, one binary
+/// result format, and one binary format plus i32 length for each non-null parameter.
+/// Native statements use no null parameters. Both parameter lengths and the complete
+/// declared frame must fit signed i32; the format/parameter counts must fit u16.
+/// This is the frontend representation, independent of the receive-message policy.
+pub(crate) fn bind_length(name: usize, lengths: &[usize]) -> Option<usize> {
+    u16::try_from(lengths.len()).ok()?;
+    let mut length = 14usize.checked_add(name)?;
+    for &bytes in lengths {
+        i32::try_from(bytes).ok()?;
+        length = length.checked_add(6)?.checked_add(bytes)?;
+    }
+    i32::try_from(length).ok()?;
+    Some(length)
 }
 
 /// Bind `params` to the prepared `stmt` and execute it, onto `out`: Bind, Execute, Sync.
@@ -1651,7 +1619,7 @@ fn encode_bind<P: Params + ?Sized>(
     Ok(())
 }
 
-fn type_of(oid: u32) -> Type {
+pub(crate) fn type_of(oid: u32) -> Type {
     if let Some(ty) = Type::from_oid(oid) {
         return ty;
     }
@@ -1722,14 +1690,11 @@ impl Rows for First {
     }
 }
 
-/// Test-only: frontend writes, one per round trip's request half (a pipelined batch is one write).
-#[cfg(test)]
-pub(crate) static SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Begin with an explicit isolation level and operation timeouts, independent of DSN defaults.
+/// Begin with an explicit isolation level, operation timeouts and synchronous commit, independent
+/// of DSN and server defaults: one simple query.
 #[must_use]
 fn begin_sql() -> &'static str {
-    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; SET LOCAL idle_in_transaction_session_timeout = '60s'"
+    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; SET LOCAL idle_in_transaction_session_timeout = '60s'; SET LOCAL synchronous_commit = on"
 }
 
 /// A transaction; rolled back unless committed.
@@ -1757,6 +1722,21 @@ impl Transaction<'_> {
         self.client.batch_execute("COMMIT").await
     }
 
+    /// The transaction's `COMMIT` went out as the last statement of its pipeline: its answer,
+    /// which is the pipeline's last (answers not read before it are dropped). Only a transaction
+    /// that wrote nothing commits this way: the server has committed before the caller judged
+    /// any answer. A pipeline that stopped early ends in its failure, and the transaction stays
+    /// open to be rolled back.
+    pub(crate) fn committed(mut self) -> Result<(), Error> {
+        let mut last = None;
+        while let Some(answer) = self.client.answer() {
+            last = Some(answer);
+        }
+        last.unwrap_or(Err(Error::new(Kind_::Closed)))?;
+        self.done = true;
+        Ok(())
+    }
+
     /// [`Client::pipeline`] inside the transaction.
     pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: &mut (dyn Iterator<Item = Q> + Send)) {
         self.client.pipeline(stmts).await;
@@ -1780,20 +1760,6 @@ impl Transaction<'_> {
     /// [`Client::execute`] inside the transaction.
     pub async fn execute(&mut self, sql: &str, params: &[Param<'_>]) -> Result<u64, Error> {
         self.client.execute(sql, params).await
-    }
-
-    /// [`Client::query_one`] inside the transaction.
-    pub async fn query_one(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Row, Error> {
-        self.client.query_one(sql, params).await
-    }
-
-    /// [`Client::query_opt`] inside the transaction.
-    pub async fn query_opt(
-        &mut self,
-        sql: &str,
-        params: &[Param<'_>],
-    ) -> Result<Option<Row>, Error> {
-        self.client.query_opt(sql, params).await
     }
 }
 

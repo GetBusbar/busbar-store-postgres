@@ -5,14 +5,19 @@
 //! clock over PostgreSQL. A store is a driver: it runs M1 and reports facts. It decodes no control record and
 //! knows no writer, epoch or closure; core fences, judges and retries.
 //!
-//! Physical format (`physical_version` 3): records keyed by a SHA-256 point locator (the full address is
+//! Physical format (`physical_version` 4): records keyed by a SHA-256 point locator (the full address is
 //! verified on every read and write, so a digest collision is refused, never overwritten), one row per
-//! (writer, slot) for the slot record (G1), and one generation record per mutated namespace in
-//! `GENERATION_NS` (G2, written only here).
+//! (writer, slot) for the slot record (G1), one generation record per mutated namespace in
+//! `GENERATION_NS` (G2, written only here), and the index a scan page and a range delete walk
+//! ([`INDEX`]; format 3 had none, so each read the whole table: `crate::migrate` adds it at open).
 //!
 //! The advisory locks a request takes are the SDK's `prelude_order` over its addresses and nothing else (N12):
 //! each namespace once, exclusive if mutated, else shared. A scan locks its namespace shared; a clock locks
 //! nothing. A scan page is one READ COMMITTED `SELECT`, a consistent statement snapshot.
+//!
+//! Round trips: a read, a scan page and a clock are one each (their `COMMIT` rides behind their
+//! statements: they write nothing). A commit is three: the locks, the slot row and every check; the
+//! effects; `COMMIT` (a first use of a slot adds one).
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
@@ -21,13 +26,23 @@ use busbar_plugin_abi::kinds::store::plumbing::{
 };
 use busbar_plugin_abi::store as wire;
 
-use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Stmt, Transaction};
+use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Transaction};
 use crate::requests::{self, CommitReq, Held, Mutation, ReadReq, ScanReq};
 use crate::Session;
 
-/// The store's physical format (STORE-TRANSACTIONS r39): records plus one row per (writer, slot), no epoch
-/// rows. A dataset of any lower version is refused at open (M4).
-pub(crate) const PHYSICAL_VERSION: u32 = 3;
+/// The store's physical format: STORE-TRANSACTIONS r39's records plus one row per (writer, slot), no
+/// epoch rows (format 3), and the scan index (format 4). Format 3 is brought to 4 at open
+/// (`crate::migrate`); a receipt-era dataset is refused there (M4).
+pub(crate) const PHYSICAL_VERSION: u32 = 4;
+/// The format this build indexes in place.
+pub(crate) const UNINDEXED_VERSION: u32 = 3;
+
+/// How much of a key the scan index holds: well inside a B-tree entry's limit whatever the key's
+/// length, and longer than any key core writes today, so the index orders them exactly.
+const KEY_HEAD: usize = 1024;
+
+/// The scan index: a namespace's keys in key order, by their first [`KEY_HEAD`] bytes.
+pub(crate) const INDEX: &str = "CREATE INDEX records_by_key ON busbar_persistence_v4.records (namespace, substr(key, 1, 1024))";
 
 pub(crate) const SCHEMA: &str = "CREATE SCHEMA busbar_persistence_v4;
 CREATE TABLE busbar_persistence_v4.metadata (singleton boolean PRIMARY KEY CHECK(singleton), facts bytea NOT NULL, source_schema text NOT NULL);
@@ -213,22 +228,40 @@ fn queried(a: At<'_>) -> bool {
 // The statements every op runs; one text each, so each is prepared once per connection.
 const LOCK_EXCLUSIVE: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1)";
 const LOCK_SHARED: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)";
-// `begin_sql` already sets READ COMMITTED; setting it again here was a second, idle statement.
-const SET_DURABLE: &str = "SET LOCAL synchronous_commit = on";
+// The transaction's `BEGIN` already set READ COMMITTED and synchronous commit (`pgwire`).
 const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
 const BIND: &str = "SELECT singleton,facts FROM busbar_persistence_v4.metadata";
 const NOW: &str = "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint";
+const BOUND_CLOCK: &str = "SELECT singleton,facts,floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint FROM busbar_persistence_v4.metadata";
 const GET: &str = "SELECT namespace,key,value FROM busbar_persistence_v4.records WHERE locator=$1";
+// The address a locator holds, without its value: a delete's collision check reads nothing more.
+const ADDRESS: &str = "SELECT namespace,key FROM busbar_persistence_v4.records WHERE locator=$1";
 const SLOT_ROW: &str = "SELECT seq,fp,verdict,observed FROM busbar_persistence_v4.slots WHERE writer=$1 AND slot=$2 FOR UPDATE";
 const SLOT_PLACEHOLDER: &str =
     "INSERT INTO busbar_persistence_v4.slots VALUES($1,$2,0,'\\x',0,0) ON CONFLICT DO NOTHING";
+// The upsert never overwrites a digest collision: it changes a row only at the same full address,
+// so a collision changes no row, which its caller refuses as corrupt.
 const PUT: &str = "INSERT INTO busbar_persistence_v4.records(locator,namespace,key,value) VALUES($1,$2,$3,$4) ON CONFLICT(locator) DO UPDATE SET value=EXCLUDED.value WHERE records.namespace=EXCLUDED.namespace AND records.key=EXCLUDED.key";
 const DELETE: &str =
     "DELETE FROM busbar_persistence_v4.records WHERE locator=$1 AND namespace=$2 AND key=$3";
-const DELETE_RANGE: &str = "DELETE FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND octet_length(key)::numeric=$3::text::numeric";
+// A prefix's keys are one range of the scan index: from the prefix's head ($2) to that head filled
+// out with 0xff ($3). The exact prefix ($4) and the rest of each condition are judged on that range.
+const DELETE_RANGE: &str = "DELETE FROM busbar_persistence_v4.records WHERE namespace=$1 AND substr(key, 1, 1024)>=$2 AND substr(key, 1, 1024)<=$3 AND substring(key FROM 1 FOR octet_length($4::bytea))=$4 AND octet_length(key)::numeric=$5::text::numeric";
 const RECORD: &str = "UPDATE busbar_persistence_v4.slots SET seq=$3,fp=$4,verdict=$5,observed=$6 WHERE writer=$1 AND slot=$2";
 const CLOSE_SLOTS: &str = "DELETE FROM busbar_persistence_v4.slots WHERE writer=$1";
-const SCAN: &str = "SELECT key,value FROM busbar_persistence_v4.records WHERE namespace=$1 AND substring(key FROM 1 FOR octet_length($2::bytea))=$2 AND ($3::bool=false OR key>$4) ORDER BY key LIMIT $5";
+// A page starts at the head of the key it continues after ($2, else the prefix's) and reads the
+// index in order; ordering by head then key is key order, and a head is its whole key up to 1024 bytes.
+const SCAN: &str = "SELECT key,value FROM busbar_persistence_v4.records WHERE namespace=$1 AND substr(key, 1, 1024)>=$2 AND substr(key, 1, 1024)<=$3 AND substring(key FROM 1 FOR octet_length($4::bytea))=$4 AND ($5::bool=false OR key>$6) ORDER BY substr(key, 1, 1024), key LIMIT $7";
+const COMMIT: &str = "COMMIT";
+
+/// The scan index's bounds of `prefix`'s keys: the prefix's head, and that head filled out with
+/// 0xff. Every key with the prefix has a head between them, and no other key has.
+fn head_bounds(prefix: &[u8]) -> (&[u8], [u8; KEY_HEAD]) {
+    let head = &prefix[..prefix.len().min(KEY_HEAD)];
+    let mut upper = [0xff; KEY_HEAD];
+    upper[..head.len()].copy_from_slice(head);
+    (head, upper)
+}
 
 /// The next answer of the op's last pipeline ([`crate::pgwire::Client::pipeline`]), as
 /// `Transaction::query`/`execute` would have returned it: how many rows it carries (taken with
@@ -257,6 +290,8 @@ fn opt(tx: &mut Transaction<'_>) -> Result<Option<Row>, Failure> {
 /// One statement an op pipelines. Its parameters are the op's own data, borrowed.
 #[derive(Clone, Copy)]
 enum Q<'a> {
+    /// Whether the server keeps a commit ([`DURABLE`]).
+    Durable,
     /// An advisory transaction lock: exclusive or shared, and its key.
     Lock(bool, i64),
     /// The dataset binding ([`BIND`]).
@@ -265,11 +300,17 @@ enum Q<'a> {
     Now,
     /// The record at an address ([`GET`]).
     Get(At<'a>),
+    /// The address a locator holds ([`ADDRESS`]).
+    Address(At<'a>),
     /// A writer's slot row, locked ([`SLOT_ROW`]).
     SlotRow([u8; 16], i32),
-    /// One page of a namespace ([`SCAN`]).
+    /// A writer's first use of a slot ([`SLOT_PLACEHOLDER`]).
+    Placeholder([u8; 16], i32),
+    /// One page of a namespace ([`SCAN`]): the index range's lower bound (the head of the key it
+    /// continues after, else the prefix's), then the request.
     Scan {
         namespace: &'a [u8],
+        lower: &'a [u8],
         prefix: &'a [u8],
         resume: bool,
         after: &'a [u8],
@@ -284,6 +325,8 @@ enum Q<'a> {
     Delete(At<'a>),
     /// The removal of a key range ([`DELETE_RANGE`]): namespace, prefix, exact key length.
     DeleteRange(&'a [u8; 16], &'a [u8], u64),
+    /// The end of a transaction that wrote nothing, behind its statements ([`COMMIT`]).
+    Commit,
     /// The evaluated verdict in the locked slot row ([`RECORD`]).
     Record {
         writer: &'a [u8; 16],
@@ -300,21 +343,26 @@ enum Q<'a> {
 impl Params for Q<'_> {
     fn count(&self) -> usize {
         match self {
-            Self::Bind | Self::Now => 0,
-            Self::Lock(..) | Self::Get(..) | Self::CloseSlots(_) => 1,
-            Self::SlotRow(..) => 2,
-            Self::Delete(_) | Self::DeleteRange(..) => 3,
+            Self::Durable | Self::Bind | Self::Now | Self::Commit => 0,
+            Self::Lock(..) | Self::Get(..) | Self::Address(..) | Self::CloseSlots(_) => 1,
+            Self::SlotRow(..) | Self::Placeholder(..) => 2,
+            Self::Delete(_) => 3,
             Self::Put(..) | Self::Advance(..) => 4,
-            Self::Scan { .. } => 5,
+            Self::DeleteRange(..) => 5,
             Self::Record { .. } => 6,
+            Self::Scan { .. } => 7,
         }
     }
     fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
         match (*self, k) {
-            (Self::Bind | Self::Now, _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Durable | Self::Bind | Self::Now | Self::Commit, _) => {
+                Ok(postgres_types::IsNull::Yes)
+            }
             (Self::Lock(_, key), _) => to(&key),
-            (Self::Get(at) | Self::Put(at, _) | Self::Delete(at), 0) => to(&&at.locator[..]),
-            (Self::Get(..), _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Get(at) | Self::Address(at) | Self::Put(at, _) | Self::Delete(at), 0) => {
+                to(&&at.locator[..])
+            }
+            (Self::Get(..) | Self::Address(..), _) => Ok(postgres_types::IsNull::Yes),
             (Self::Put(at, _) | Self::Delete(at), 1) => to(&&at.namespace[..]),
             (Self::Put(at, _) | Self::Delete(at), 2) => to(&at.key),
             (Self::Put(_, value), _) => to(&value),
@@ -323,15 +371,19 @@ impl Params for Q<'_> {
             (Self::Advance(..), 1) => to(&&wire::GENERATION_NS[..]),
             (Self::Advance(_, ns, _), 2) => to(&&ns[..]),
             (Self::Advance(_, _, generation), _) => to(&&generation[..]),
-            (Self::SlotRow(writer, _), 0) => to(&&writer[..]),
-            (Self::SlotRow(_, slot), _) => to(&slot),
+            (Self::SlotRow(writer, _) | Self::Placeholder(writer, _), 0) => to(&&writer[..]),
+            (Self::SlotRow(_, slot) | Self::Placeholder(_, slot), _) => to(&slot),
             (Self::Scan { namespace, .. }, 0) => to(&namespace),
-            (Self::Scan { prefix, .. }, 1) => to(&prefix),
-            (Self::Scan { resume, .. }, 2) => to(&resume),
-            (Self::Scan { after, .. }, 3) => to(&after),
+            (Self::Scan { lower, .. }, 1) => to(&lower),
+            (Self::Scan { prefix, .. }, 2) => to(&&head_bounds(prefix).1[..]),
+            (Self::Scan { prefix, .. }, 3) => to(&prefix),
+            (Self::Scan { resume, .. }, 4) => to(&resume),
+            (Self::Scan { after, .. }, 5) => to(&after),
             (Self::Scan { limit, .. }, _) => to(&limit),
             (Self::DeleteRange(namespace, _, _), 0) => to(&&namespace[..]),
-            (Self::DeleteRange(_, prefix, _), 1) => to(&prefix),
+            (Self::DeleteRange(_, prefix, _), 1) => to(&head_bounds(prefix).0),
+            (Self::DeleteRange(_, prefix, _), 2) => to(&&head_bounds(prefix).1[..]),
+            (Self::DeleteRange(_, prefix, _), 3) => to(&prefix),
             (Self::DeleteRange(_, _, length), _) => {
                 let (text, n) = length_text(&length)?;
                 to(&std::str::from_utf8(&text[..n])?)
@@ -350,12 +402,16 @@ impl Params for Q<'_> {
 impl Query for Q<'_> {
     fn sql(&self) -> Sql {
         Sql::Bound(match self {
+            Self::Commit => return Sql::Simple(COMMIT),
+            Self::Durable => DURABLE,
             Self::Lock(true, _) => LOCK_EXCLUSIVE,
             Self::Lock(false, _) => LOCK_SHARED,
             Self::Bind => BIND,
             Self::Now => NOW,
             Self::Get(_) => GET,
+            Self::Address(_) => ADDRESS,
             Self::SlotRow(..) => SLOT_ROW,
+            Self::Placeholder(..) => SLOT_PLACEHOLDER,
             Self::Scan { .. } => SCAN,
             Self::Put(..) | Self::Advance(..) => PUT,
             Self::Delete(_) => DELETE,
@@ -383,6 +439,11 @@ fn lock_stmts(plan: &[(i64, bool)]) -> impl Iterator<Item = Q<'_>> + Send + '_ {
     plan.iter().map(|&(key, exclusive)| Q::Lock(exclusive, key))
 }
 
+/// The reads of `ats` that ask the server, in order.
+fn gets<'a, 'b>(ats: &'b [At<'a>]) -> impl Iterator<Item = Q<'a>> + Send + 'b {
+    ats.iter().copied().filter(|a| queried(*a)).map(Q::Get)
+}
+
 /// The plan's native keys: the SDK's order, each namespace's hash as its key.
 fn plan_of(h: &Host, order: &[([u8; 16], bool)]) -> Result<Vec<(i64, bool)>, Failure> {
     order
@@ -399,15 +460,17 @@ fn locked(tx: &mut Transaction<'_>, plan: &[(i64, bool)]) -> Result<(), Failure>
     Ok(())
 }
 
-/// Begin, pin the transaction's durability, and refuse a server that would not keep a commit:
-/// the three statements in one round trip.
-async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
+/// Begin, refuse a server that would not keep a commit, and run the op's `first` statements
+/// behind them: one round trip. `first` is locks and reads, which a refusal rolls back or ignores.
+async fn begin<'s>(
+    s: &'s mut Session,
+    first: &mut (dyn Iterator<Item = Q<'_>> + Send),
+) -> Result<Transaction<'s>, Failure> {
     let mut tx = s
         .client()
-        .transaction_then(&mut [Stmt::Simple(SET_DURABLE), Stmt::Query(DURABLE, &[])].into_iter())
+        .transaction_then(&mut std::iter::once(Q::Durable).chain(first))
         .await
         .map_err(db)?;
-    next(&mut tx)?;
     if !one(&mut tx)?.try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Invalid(
             "the postgres server would not keep a commit durably (fsync, full_page_writes, \
@@ -421,7 +484,7 @@ async fn begin(s: &mut Session) -> Result<Transaction<'_>, Failure> {
 /// current and bound to this deployment's schema: the native metadata and schema checked. Other
 /// applications' relations in the database are not this store's concern.
 pub(crate) async fn open(s: &mut Session) -> Result<Info, Failure> {
-    let mut tx = begin(s).await?;
+    let mut tx = begin(s, &mut std::iter::empty()).await?;
     let info = admitted(&mut tx).await?;
     tx.commit().await.map_err(db)?;
     Ok(info)
@@ -435,6 +498,7 @@ pub(crate) async fn create(
     source_schema: &str,
 ) -> Result<Info, Failure> {
     c.batch_execute(SCHEMA).await.map_err(db)?;
+    c.batch_execute(INDEX).await.map_err(db)?;
     let row = c.query_one("SELECT uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid()), uuid_send(gen_random_uuid())", &[]).await.map_err(db)?;
     let info = Info {
         dataset: exact(row.try_get(0).map_err(db)?)?,
@@ -531,7 +595,9 @@ pub(crate) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
     if !safe {
         return Err(Failure::Corrupt);
     }
-    let indexes: bool = tx.query_one("SELECT count(*)=3 AND bool_and(i.indisprimary AND i.indisunique AND i.indisvalid AND i.indisready) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4'", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
+    // The three primary keys and the scan index (two columns of `records`, whole, not unique), each
+    // valid and ready. The index only speeds a scan: what it holds is not judged.
+    let indexes: bool = tx.query_one("SELECT count(*)=4 AND bool_and(i.indisvalid AND i.indisready) AND count(*) FILTER (WHERE i.indisprimary AND i.indisunique)=3 AND count(*) FILTER (WHERE NOT i.indisprimary AND NOT i.indisunique AND i.indpred IS NULL AND i.indnatts=2 AND x.relname='records_by_key' AND c.relname='records')=1 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indrelid JOIN pg_catalog.pg_class x ON x.oid=i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4'", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
     let defaults: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_class c ON c.oid=d.adrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4')", &[]).await.map_err(db)?.try_get(0).map_err(db)?;
     if !indexes || defaults {
         return Err(Failure::Corrupt);
@@ -545,6 +611,10 @@ fn bound(tx: &mut Transaction<'_>, info: Info) -> Result<(), Failure> {
         return Err(Failure::Corrupt);
     }
     let row = tx.row().ok_or(Failure::Unavailable)?;
+    bound_row(&row, info)
+}
+
+fn bound_row(row: &Row, info: Info) -> Result<(), Failure> {
     if !row.try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Corrupt);
     }
@@ -555,40 +625,41 @@ fn bound(tx: &mut Transaction<'_>, info: Info) -> Result<(), Failure> {
     }
 }
 
+/// Observe this opened dataset and its server clock in one read-only statement. In
+/// particular this does not call `begin`, create a slot placeholder or take write locks.
+async fn capacity_observation(s: &mut Session, info: Info) -> Result<u64, Failure> {
+    let row = s.client().query_one(BOUND_CLOCK, &[]).await.map_err(db)?;
+    bound_row(&row, info)?;
+    let now: i64 = row.try_get(2).map_err(db)?;
+    u64::try_from(now).map_err(|_| Failure::Corrupt)
+}
+
 /// The clock the server answered, in Unix seconds.
 fn observed(row: &Row) -> Result<u64, Failure> {
     let now: i64 = row.try_get(0).map_err(db)?;
     u64::try_from(now).map_err(|_| Failure::Corrupt)
 }
 
-async fn observation(tx: &mut Transaction<'_>) -> Result<u64, Failure> {
-    observed(&tx.query_one(NOW, &[]).await.map_err(db)?)
-}
-
-/// The record at `a`, with its full address verified (a digest collision is corrupt, never a value).
-async fn get(tx: &mut Transaction<'_>, a: At<'_>) -> Result<Option<Held>, Failure> {
+/// The record the server answered for `a` (the next answer), with its full address verified: a
+/// digest collision is corrupt, never a value. An address that names nothing asked no server.
+fn fetched(tx: &mut Transaction<'_>, a: At<'_>) -> Result<Option<Held>, Failure> {
     if !queried(a) {
         return Ok(None);
     }
-    fetched(tx.query_opt(GET, &[&&a.locator[..]]).await.map_err(db)?, a)
-}
-
-/// [`get`]'s judgement of the row the server answered for `a`.
-fn fetched(row: Option<Row>, a: At<'_>) -> Result<Option<Held>, Failure> {
-    let Some(row) = row else {
+    let Some(row) = opt(tx)? else {
         return Ok(None);
     };
     same_address(&row, a)?;
     Ok(Some(held(row.try_get(2).map_err(db)?)?))
 }
 
-/// [`fetched`] without keeping the value: only its full address is verified.
-fn verified(row: Option<Row>, a: At<'_>) -> Result<(), Failure> {
-    let Some(row) = row else {
-        return Ok(());
-    };
-    same_address(&row, a)?;
-    row.try_get::<_, &[u8]>(2).map_err(db)?;
+/// Pass over the answers to the reads of `ats`, unjudged.
+fn skip(tx: &mut Transaction<'_>, ats: &[At<'_>]) -> Result<(), Failure> {
+    for a in ats {
+        if queried(*a) {
+            next(tx)?;
+        }
+    }
     Ok(())
 }
 
@@ -642,12 +713,11 @@ pub(crate) async fn clock(
             "request names a dataset this instance did not open",
         ));
     }
-    let mut tx = begin(s).await?;
-    // The binding and the clock: one round trip, no lock.
-    tx.pipeline(&mut [Q::Bind, Q::Now].into_iter()).await;
+    // The binding and the clock, no lock: one round trip.
+    let mut tx = begin(s, &mut [Q::Bind, Q::Now, Q::Commit].into_iter()).await?;
     bound(&mut tx, info)?;
     let now = observed(&one(&mut tx)?)?;
-    tx.commit().await.map_err(db)?;
+    tx.committed().map_err(db)?;
     Ok(wire::ClockRec {
         observed_at: now,
         authority: info.authority,
@@ -682,17 +752,16 @@ pub(crate) async fn read(
         .iter()
         .map(|a| At::new(h, a.namespace, &a.key))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut tx = begin(s).await?;
-    // The locks, the binding, the clock and (with no time guard to judge first) every value: one
-    // round trip. The reads take no lock, so one sent ahead of a refusal changes nothing.
-    let guarded = r.guard.flags != 0;
-    let gets = || ats.iter().copied().filter(|a| queried(*a)).map(Q::Get);
-    tx.pipeline(
+    // The locks, the binding, the clock and every value: one round trip. The values are read
+    // behind the clock a time guard is judged at; a failed guard answers none of them.
+    let mut tx = begin(
+        s,
         &mut lock_stmts(&plan)
             .chain([Q::Bind, Q::Now])
-            .chain(gets().filter(|_| !guarded)),
+            .chain(gets(&ats))
+            .chain([Q::Commit]),
     )
-    .await;
+    .await?;
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
     let now = observed(&one(&mut tx)?)?;
@@ -701,26 +770,19 @@ pub(crate) async fn read(
     {
         Read::GuardFailed { observed_at: now }
     } else {
-        if guarded {
-            tx.pipeline(&mut gets()).await;
-        }
         let mut values = Vec::new();
         values
             .try_reserve_exact(ats.len())
             .map_err(|_| Failure::Overloaded)?;
         for a in &ats {
-            values.push(if queried(*a) {
-                fetched(opt(&mut tx)?, *a)?
-            } else {
-                None
-            });
+            values.push(fetched(&mut tx, *a)?);
         }
         Read::Values {
             observed_at: now,
             values,
         }
     };
-    tx.commit().await.map_err(db)?;
+    tx.committed().map_err(db)?;
     Ok(answer)
 }
 
@@ -751,22 +813,26 @@ pub(crate) async fn scan(
     // changes (G2), so the page's statements cannot disagree.
     let plan = plan_of(h, &[(r.namespace, false)])?;
     let generation_at = At::generation(h, &r.namespace)?;
-    let mut tx = begin(s).await?;
     // The lock, the binding, the generation and the page: one round trip. The page is a read that
     // takes no lock, so one sent ahead of a stale answer changes nothing.
-    // Raw bytea ordering, independent of the fixed-width indexed point locator.
+    // Raw bytea ordering, on the scan index: the page starts at the key it continues after.
+    let after = r.after.as_deref().unwrap_or_default();
     let page_query = Q::Scan {
         namespace: &r.namespace[..],
+        lower: head_bounds(after.max(&r.prefix[..])).0,
         prefix: &r.prefix[..],
         resume: r.after.is_some(),
-        after: r.after.as_deref().unwrap_or_default(),
+        after,
         limit: i64::try_from(r.max_rows.saturating_add(1)).unwrap_or(i64::MAX),
     };
-    tx.pipeline(&mut lock_stmts(&plan).chain([Q::Bind, Q::Get(generation_at), page_query]))
-        .await;
+    let mut tx = begin(
+        s,
+        &mut lock_stmts(&plan).chain([Q::Bind, Q::Get(generation_at), page_query, Q::Commit]),
+    )
+    .await?;
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
-    let generation = generation_of(fetched(opt(&mut tx)?, generation_at)?)?;
+    let generation = generation_of(fetched(&mut tx, generation_at)?)?;
     if !r.allow_change && r.pinned.is_some_and(|g| g != generation) {
         return Ok(Page::Stale { generation });
     }
@@ -795,7 +861,7 @@ pub(crate) async fn scan(
         rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
         rows.push((held(key)?, held(value)?));
     }
-    tx.commit().await.map_err(db)?;
+    tx.committed().map_err(db)?;
     Ok(Page::Rows {
         generation,
         rows,
@@ -830,19 +896,6 @@ fn locked_slot(row: Option<Row>) -> Result<Option<Locked>, Failure> {
             observed: u64::try_from(observed).map_err(|_| Failure::Corrupt)?,
         }),
     }))
-}
-
-/// The slot row, read and locked.
-async fn slot_row(
-    tx: &mut Transaction<'_>,
-    writer: [u8; 16],
-    slot: i32,
-) -> Result<Option<Locked>, Failure> {
-    locked_slot(
-        tx.query_opt(SLOT_ROW, &[&&writer[..], &slot])
-            .await
-            .map_err(db)?,
-    )
 }
 
 /// A recorded verdict's columns, as [`RECORD`] binds them after the writer and slot.
@@ -898,19 +951,72 @@ async fn evaluated(
     Ok(committed(verdict.code(), observed_at, info))
 }
 
-/// Whether a FENCE or PREDICATE holds against the records now.
-async fn holds(
-    tx: &mut Transaction<'_>,
-    h: &'static Host,
-    c: &requests::Cond,
-) -> Result<bool, Failure> {
-    let at = At::new(h, c.namespace, &c.key)?;
-    let value = get(tx, at).await?;
+/// The addresses of a commit's FENCEs or PREDICATEs, in their order.
+fn ats_of<'a>(h: &Host, conds: &'a [requests::Cond]) -> Result<Vec<At<'a>>, Failure> {
+    conds
+        .iter()
+        .map(|c| At::new(h, c.namespace, &c.key))
+        .collect()
+}
+
+/// Whether a FENCE or PREDICATE holds against the record the server answered for it (the next
+/// answer).
+fn holds(tx: &mut Transaction<'_>, c: &requests::Cond, at: At<'_>) -> Result<bool, Failure> {
+    let value = fetched(tx, at)?;
     Ok(slot::holds(
         c.tag,
         &c.expected,
         value.as_ref().map(|v| v.as_slice()),
     ))
+}
+
+/// Exact binary parameter lengths of the statements that carry candidate-sized data.
+/// Point conditions bind only their fixed SHA-256 locator; expected values are compared
+/// locally. Locks, metadata, clocks, slots and generation advances use fixed-width
+/// parameters (at most six, with at most 32 bytes each), so their Bind frames fit even
+/// the longest generated statement name. SQL texts and the other frontend frames are
+/// fixed and representable. A transaction is a sequence of frames, not one sized frame.
+fn mutation_bind(m: &Mutation) -> Result<(&'static str, [usize; 4], usize), Failure> {
+    Ok(match m.tag {
+        wire::MUTATION_PUT => (PUT, [32, 16, m.key.len(), m.value.len()], 4),
+        wire::MUTATION_DELETE => (DELETE, [32, 16, m.key.len(), 0], 3),
+        _ if m.namespace == wire::SLOT_NS => (CLOSE_SLOTS, [16, 0, 0, 0], 1),
+        wire::MUTATION_DELETE_RANGE => {
+            let (_, length) = length_text(&m.exact_length).map_err(|_| Failure::Unavailable)?;
+            (DELETE_RANGE, [16, m.key.len(), length, 0], 3)
+        }
+        _ => return Err(Failure::Invalid("unknown mutation")),
+    })
+}
+
+/// A refusal is specific to this immutable candidate's outgoing representation. Nothing
+/// has begun and no mutation, slot, or generation work has been sent. Passing this check
+/// must never reclassify errors from the later transaction as permanent capacity.
+async fn candidate_representable(s: &mut Session, c: &CommitReq) -> Result<bool, Failure> {
+    use postgres_types::Type;
+
+    for m in &c.mutations {
+        let (sql, lengths, count) = mutation_bind(m)?;
+        let types = [
+            Type::BYTEA,
+            Type::BYTEA,
+            if sql == DELETE_RANGE {
+                Type::TEXT
+            } else {
+                Type::BYTEA
+            },
+            Type::BYTEA,
+        ];
+        if !s
+            .client()
+            .bind_representable(sql, &lengths[..count], &types[..count])
+            .await
+            .map_err(db)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The commit rule (STORE-TRANSACTIONS §2.5 M1) in one READ COMMITTED transaction. STALE, replay,
@@ -937,95 +1043,115 @@ pub(crate) async fn commit(
         )),
         CommitSlot::SelfFenced => None,
     };
+    if !candidate_representable(s, &c).await? {
+        let observed_at = capacity_observation(s, info).await?;
+        return Ok(committed(wire::COMMIT_CAPACITY_REFUSED, observed_at, &info));
+    }
     let writer = c.id.writer;
     // Step 0: the locks, in `prelude_order`.
     let plan = plan_of(h, c.lock_order())?;
-    let mut tx = begin(s).await?;
-    // The locks, the binding and (for a slotted send) the locked slot row: one round trip.
-    tx.pipeline(
+    // Every record the checks read, each address made once: the fences, the predicates, and the
+    // generation of each namespace the candidate mutates.
+    let fences = ats_of(h, &c.fences)?;
+    let predicates = ats_of(h, &c.predicates)?;
+    let generations = c
+        .namespace_plan
+        .iter()
+        .filter_map(|(ns, exclusive)| exclusive.then_some(ns))
+        .map(|ns| Ok((At::generation(h, ns)?, ns)))
+        .collect::<Result<Vec<_>, Failure>>()?;
+    // The checks, in the order the rule judges them: the fences, the clock, the predicates, the
+    // generations. They are reads under the locks already taken; one sent ahead of a refusal
+    // changes nothing.
+    let checks = || {
+        gets(&fences)
+            .chain([Q::Now])
+            .chain(gets(&predicates))
+            .chain(generations.iter().map(|(at, _)| Q::Get(*at)))
+    };
+    // The locks, the binding, the locked slot row (a slotted send) and the checks: one round trip.
+    let mut tx = begin(
+        s,
         &mut lock_stmts(&plan)
             .chain([Q::Bind])
-            .chain(row.map(|(index, _)| Q::SlotRow(writer, index))),
+            .chain(row.map(|(index, _)| Q::SlotRow(writer, index)))
+            .chain(checks()),
     )
-    .await;
+    .await?;
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
-    let current = if row.is_some() {
-        locked_slot(opt(&mut tx)?)?
-    } else {
-        None
-    };
     // Step 2: the slot record. A missing row counts as seq 0.
     if let (Some((index, _)), CommitSlot::Slotted { seq, .. }) = (row, c.slot) {
-        let current = match current {
+        let current = match locked_slot(opt(&mut tx)?)? {
             Some(current) => current,
             None => {
-                // A concurrent first use blocks here on the in-progress tuple; the
-                // re-select (a new statement snapshot) then sees its committed row.
-                tx.execute(SLOT_PLACEHOLDER, &[&&writer[..], &index])
-                    .await
-                    .map_err(db)?;
-                slot_row(&mut tx, writer, index)
-                    .await?
-                    .ok_or(Failure::Corrupt)?
+                // A concurrent first use blocks here on the in-progress tuple; the re-select (a new
+                // statement snapshot) then sees its committed row. The checks are read again behind
+                // it: their first answers are from before that wait.
+                tx.pipeline(
+                    &mut [Q::Placeholder(writer, index), Q::SlotRow(writer, index)]
+                        .into_iter()
+                        .chain(checks()),
+                )
+                .await;
+                next(&mut tx)?;
+                locked_slot(opt(&mut tx)?)?.ok_or(Failure::Corrupt)?
             }
         };
         // A placeholder (seq 0) has no recorded evaluation (`row` is none): any sequence is later than it.
-        match slot::judge(current.row.as_ref(), seq, &fp) {
-            Judgement::Fresh => {}
-            Judgement::Stale => {
-                let observed_at = observation(&mut tx).await?;
-                return Ok(committed(wire::COMMIT_STALE, observed_at, &info));
-            }
-            Judgement::OpIdConflict => {
-                let observed_at = observation(&mut tx).await?;
-                return Ok(committed(wire::COMMIT_OPID_CONFLICT, observed_at, &info));
-            }
+        let refusal = match slot::judge(current.row.as_ref(), seq, &fp) {
+            Judgement::Fresh => None,
+            Judgement::Stale => Some(wire::COMMIT_STALE),
+            Judgement::OpIdConflict => Some(wire::COMMIT_OPID_CONFLICT),
             Judgement::Replay => {
                 // The in-doubt op's own retry replays its recorded verdict and observation.
                 let recorded = current.row.ok_or(Failure::Corrupt)?;
                 return Ok(recorded.replay(info.authority));
             }
+        };
+        if let Some(code) = refusal {
+            skip(&mut tx, &fences)?;
+            return Ok(committed(code, observed(&one(&mut tx)?)?, &info));
         }
     }
     // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
-    for fence in &c.fences {
-        if !holds(&mut tx, h, fence).await? {
-            let observed_at = observation(&mut tx).await?;
-            return Ok(committed(wire::COMMIT_FENCED, observed_at, &info));
+    let mut fenced = false;
+    for (k, fence) in c.fences.iter().enumerate() {
+        if !holds(&mut tx, fence, fences[k])? {
+            skip(&mut tx, &fences[k + 1..])?;
+            fenced = true;
+            break;
         }
     }
     // Step 4: the time guard, then the predicates, are the verdict; every evaluated verdict is recorded.
-    let observed_at = observation(&mut tx).await?;
+    let observed_at = observed(&one(&mut tx)?)?;
+    if fenced {
+        return Ok(committed(wire::COMMIT_FENCED, observed_at, &info));
+    }
     let guard_ok = requests::permits(&c.guard, observed_at)
         .map_err(|_| Failure::Invalid("a time guard carries a flag outside the two bounds"))?;
     if !guard_ok {
         return evaluated(tx, writer, row, &fp, Verdict::TimeGuard, observed_at, &info).await;
     }
-    for p in &c.predicates {
-        if !holds(&mut tx, h, p).await? {
+    for (p, at) in c.predicates.iter().zip(&predicates) {
+        if !holds(&mut tx, p, *at)? {
             return evaluated(tx, writer, row, &fp, Verdict::Conflict, observed_at, &info).await;
         }
     }
     // Step 5: apply. Each touched namespace (the slot namespace included, like any mutated namespace)
     // advances its generation; the namespace-exclusive locks stabilize predicates and ranges, including
     // absence, and protect every affected generation through COMMIT.
-    let mut namespaces = Vec::new();
-    namespaces
-        .try_reserve_exact(c.namespace_plan.len())
+    let mut advances = Vec::new();
+    advances
+        .try_reserve_exact(generations.len())
         .map_err(|_| Failure::Overloaded)?;
-    for ns in c
-        .namespace_plan
-        .iter()
-        .filter_map(|(ns, exclusive)| exclusive.then_some(ns))
-    {
-        let at = At::generation(h, ns)?;
-        let advance = generation_of(get(&mut tx, at).await?)?
+    for (at, ns) in &generations {
+        let advance = generation_of(fetched(&mut tx, *at)?)?
             .checked_add(1)
             .ok_or(Failure::Invalid(
                 "a namespace's generation counter is exhausted",
             ))?;
-        namespaces.push((*ns, advance));
+        advances.push((*at, *ns, advance));
     }
     let applied = Recorded {
         writer,
@@ -1033,7 +1159,7 @@ pub(crate) async fn commit(
         fp,
         observed_at,
     };
-    write_effects(&mut tx, h, &c.mutations, &namespaces, &applied).await?;
+    write_effects(&mut tx, h, &c.mutations, &advances, &applied).await?;
     tx.commit().await.map_err(|_| Failure::Unavailable)?;
     Ok(committed(wire::COMMIT_APPLIED, observed_at, &info))
 }
@@ -1053,9 +1179,9 @@ struct Effect<'a> {
     at: Option<At<'a>>,
 }
 
-/// The statements [`write_effects`] pipelines, in its order: each effect (a put or delete after its
-/// address check, a range, or G1's per-writer slot delete), each generation advance (likewise), then
-/// the slot row's Applied verdict.
+/// The statements [`write_effects`] pipelines, in its order: each effect (a put, a delete after its
+/// address check, a range, or G1's per-writer slot delete), each generation advance, then the slot
+/// row's Applied verdict.
 fn effect_stmts<'a>(
     effects: &'a [Effect<'a>],
     advances: &'a [(At<'a>, &'a [u8; 16], u64)],
@@ -1063,7 +1189,7 @@ fn effect_stmts<'a>(
 ) -> impl Iterator<Item = Q<'a>> + Send + 'a {
     let writes = effects.iter().flat_map(|e| {
         let (check, effect) = match (e.m.tag, e.at) {
-            (wire::MUTATION_PUT, Some(at)) => (Some(at), Q::Put(at, e.m.value.as_slice())),
+            (wire::MUTATION_PUT, Some(at)) => (None, Q::Put(at, e.m.value.as_slice())),
             (wire::MUTATION_DELETE, Some(at)) => (Some(at), Q::Delete(at)),
             _ if e.m.namespace == wire::SLOT_NS => (
                 None,
@@ -1077,29 +1203,19 @@ fn effect_stmts<'a>(
         };
         check
             .filter(|a| queried(*a))
-            .map(Q::Get)
+            .map(Q::Address)
             .into_iter()
             .chain(std::iter::once(effect))
     });
-    let generations = advances.iter().flat_map(|(at, ns, generation)| {
-        queried(*at)
-            .then_some(Q::Get(*at))
-            .into_iter()
-            .chain(std::iter::once(Q::Advance(
-                *at,
-                *ns,
-                generation.to_le_bytes(),
-            )))
-    });
+    let generations = advances
+        .iter()
+        .map(|(at, ns, generation)| Q::Advance(*at, *ns, generation.to_le_bytes()));
     writes.chain(generations).chain(record)
 }
 
-/// A put's answers: the full address the server holds, then the one row the upsert wrote.
-fn put_answered(tx: &mut Transaction<'_>, a: At<'_>) -> Result<(), Failure> {
-    // Verify full address even for a digest conflict: never overwrite a collision.
-    if queried(a) {
-        verified(opt(tx)?, a)?;
-    }
+/// A put's answer: the one row the upsert wrote. It wrote none at a digest collision ([`PUT`]),
+/// which is corrupt and never overwritten.
+fn put_answered(tx: &mut Transaction<'_>) -> Result<(), Failure> {
     if next(tx)?.1 != 1 {
         return Err(Failure::Corrupt);
     }
@@ -1108,14 +1224,14 @@ fn put_answered(tx: &mut Transaction<'_>, a: At<'_>) -> Result<(), Failure> {
 
 /// Every effect of an admitted candidate, in the order the candidate lists them, then the generation
 /// advances and the slot row's Applied verdict: one round trip (per [`crate::pgwire::Client::pipeline`]
-/// bound). Each put and delete still verifies the full address the server holds first, and is judged in
-/// order; the transaction commits only when every one passed, so a statement sent ahead of a refusal is
-/// rolled back with it, and an upsert never overwrites a collision.
+/// bound). Each is judged in order: a put by the row its guarded upsert wrote, a delete after the
+/// full address the server holds. The transaction commits only when every one passed, so a
+/// statement sent ahead of a refusal is rolled back with it.
 async fn write_effects(
     tx: &mut Transaction<'_>,
     h: &'static Host,
     mutations: &[Mutation],
-    advances: &[([u8; 16], u64)],
+    advances: &[(At<'_>, &[u8; 16], u64)],
     slot: &Recorded,
 ) -> Result<(), Failure> {
     let effects = mutations
@@ -1129,10 +1245,6 @@ async fn write_effects(
             };
             Ok(Effect { m, at })
         })
-        .collect::<Result<Vec<_>, Failure>>()?;
-    let advance_ats = advances
-        .iter()
-        .map(|(ns, generation)| Ok((At::generation(h, ns)?, ns, *generation)))
         .collect::<Result<Vec<_>, Failure>>()?;
     let record = match slot.row {
         Some((index, seq)) => {
@@ -1148,15 +1260,17 @@ async fn write_effects(
         }
         None => None,
     };
-    tx.pipeline(&mut effect_stmts(&effects, &advance_ats, record))
+    tx.pipeline(&mut effect_stmts(&effects, advances, record))
         .await;
     // Judge every answer in the order running each statement in turn would have.
     for e in &effects {
         match e.at {
-            Some(at) if e.m.tag == wire::MUTATION_PUT => put_answered(tx, at)?,
+            Some(_) if e.m.tag == wire::MUTATION_PUT => put_answered(tx)?,
             Some(at) => {
                 if queried(at) {
-                    verified(opt(tx)?, at)?;
+                    if let Some(row) = opt(tx)? {
+                        same_address(&row, at)?;
+                    }
                 }
                 next(tx)?;
             }
@@ -1165,8 +1279,8 @@ async fn write_effects(
             }
         }
     }
-    for (at, _, _) in &advance_ats {
-        put_answered(tx, *at)?;
+    for _ in advances {
+        put_answered(tx)?;
     }
     if slot.row.is_some() && next(tx)?.1 != 1 {
         return Err(Failure::Corrupt);

@@ -21,7 +21,10 @@ fn the_metadata_round_trips_and_names_the_store_format() {
     let facts = metadata::decode(&bytes).expect("what encode wrote");
     assert_eq!(facts.info, info());
     assert_eq!(facts.physical_version, PHYSICAL_VERSION);
-    assert_eq!(PHYSICAL_VERSION, 3, "STORE-TRANSACTIONS r39");
+    assert_eq!(
+        PHYSICAL_VERSION, 4,
+        "STORE-TRANSACTIONS r39 plus the scan index"
+    );
     assert!(facts.local);
 }
 
@@ -52,7 +55,7 @@ fn info_answers_durable_local_facts_with_the_same_three_identities() {
         (rec.dataset, rec.atomic_domain, rec.clock_authority),
         ([1; 16], [2; 16], [3; 16])
     );
-    assert_eq!(rec.physical_version, 3);
+    assert_eq!(rec.physical_version, 4);
     assert_eq!(rec.durability, wire::DUR_LOCAL);
 }
 
@@ -96,25 +99,30 @@ fn every_statement_binds_the_parameters_its_text_takes() {
     let writer = [2u8; 16];
     let fp = [4u8; 32];
     for (q, n) in [
+        (Q::Durable, 0),
+        (Q::Commit, 0),
         (Q::Lock(true, 1), 1),
         (Q::Bind, 0),
         (Q::Now, 0),
         (Q::Get(at), 1),
+        (Q::Address(at), 1),
         (Q::SlotRow(writer, 1), 2),
+        (Q::Placeholder(writer, 1), 2),
         (
             Q::Scan {
                 namespace: &ns,
+                lower: b"",
                 prefix: b"",
                 resume: false,
                 after: b"",
                 limit: 5,
             },
-            5,
+            7,
         ),
         (Q::Put(at, b"v"), 4),
         (Q::Advance(at, &ns, [1; 8]), 4),
         (Q::Delete(at), 3),
-        (Q::DeleteRange(&ns, b"p", 3), 3),
+        (Q::DeleteRange(&ns, b"p", 3), 5),
         (
             Q::Record {
                 writer: &writer,
@@ -135,6 +143,50 @@ fn every_statement_binds_the_parameters_its_text_takes() {
         let highest = (1..=9).rev().find(|k| sql.contains(&format!("${k}")));
         assert_eq!(highest.unwrap_or(0), n, "{sql}");
     }
+}
+
+/// The scan index holds a key's first 1,024 bytes: a prefix's keys are exactly the keys whose head
+/// lies between the two bounds, whatever the prefix's and the key's lengths.
+#[test]
+fn a_prefixs_index_bounds_hold_every_key_with_it_and_no_other() {
+    let head = |key: &[u8]| key[..key.len().min(KEY_HEAD)].to_vec();
+    let long = [7u8; KEY_HEAD + 9];
+    let prefixes: [&[u8]; 6] = [b"", b"a", b"ab", &[0xff], &[0xff, 0xff], &long];
+    let mut keys: Vec<Vec<u8>> = vec![
+        vec![],
+        b"a".to_vec(),
+        b"a\0".to_vec(),
+        b"ab".to_vec(),
+        b"ab\xff\xff".to_vec(),
+        b"ac".to_vec(),
+        b"b".to_vec(),
+        b"`".to_vec(),
+        vec![0xff],
+        vec![0xff, 0xff, 0],
+        vec![0xfe, 0xff],
+        long.to_vec(),
+        [&long[..], b"tail"].concat(),
+        long[..KEY_HEAD].to_vec(),
+    ];
+    keys.push([b"a".as_slice(), &[0xff; KEY_HEAD + 3]].concat());
+    for prefix in prefixes {
+        let (lower, upper) = head_bounds(prefix);
+        for key in &keys {
+            let inside = lower <= &head(key)[..] && head(key)[..] <= upper[..];
+            assert!(
+                inside || !key.starts_with(prefix),
+                "a key with the prefix is outside its bounds: {prefix:?} {key:?}"
+            );
+            if prefix.len() <= KEY_HEAD {
+                assert_eq!(inside, key.starts_with(prefix), "{prefix:?} {key:?}");
+            }
+        }
+    }
+    // Ordering by head, then key, is key order: a page reads the index in the order core asked for.
+    let mut by_key = keys.clone();
+    by_key.sort();
+    keys.sort_by(|a, b| (head(a), a).cmp(&(head(b), b)));
+    assert_eq!(keys, by_key);
 }
 
 #[test]
@@ -166,3 +218,60 @@ fn the_slot_row_a_replay_answers_is_the_recorded_verdict_at_its_original_time() 
     assert_eq!(slot::judge(Some(&row), 4, &[9; 32]), Judgement::Stale);
     assert_eq!(slot::judge(None, 1, &[9; 32]), Judgement::Fresh);
 }
+
+#[test]
+fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
+    use bytes::BytesMut;
+    use postgres_types::Type;
+
+    let namespace = [5; 16];
+    let key = b"a-key";
+    let value = b"a-value";
+    for (tag, ns, length) in [
+        (wire::MUTATION_PUT, namespace, 0),
+        (wire::MUTATION_DELETE, namespace, 0),
+        (wire::MUTATION_DELETE_RANGE, namespace, u64::MAX),
+        (wire::MUTATION_DELETE_RANGE, wire::SLOT_NS, 16),
+    ] {
+        let key: &[u8] = if ns == wire::SLOT_NS { &[7; 16] } else { key };
+        let mutation = Mutation {
+            namespace: ns,
+            tag,
+            key: held(key).unwrap(),
+            value: held(value).unwrap(),
+            exact_length: length,
+        };
+        let at = At {
+            namespace: ns,
+            key,
+            locator: [9; 32],
+        };
+        let query = match tag {
+            wire::MUTATION_PUT => Q::Put(at, value),
+            wire::MUTATION_DELETE => Q::Delete(at),
+            _ if ns == wire::SLOT_NS => Q::CloseSlots([7; 16]),
+            _ => Q::DeleteRange(&ns, key, length),
+        };
+        let (sql, lengths, count) = mutation_bind(&mutation).unwrap();
+        assert_eq!(count, query.count());
+        let Sql::Bound(actual_sql) = query.sql() else {
+            panic!("bound mutation")
+        };
+        assert_eq!(sql, actual_sql);
+        for (k, expected) in lengths[..count].iter().enumerate() {
+            let mut bytes = BytesMut::new();
+            let ty = if sql == DELETE_RANGE && k == 2 {
+                Type::TEXT
+            } else {
+                Type::BYTEA
+            };
+            query
+                .put(k, &mut |p| p.to_sql_checked(&ty, &mut bytes))
+                .unwrap();
+            assert_eq!(*expected, bytes.len(), "{sql} parameter {k}");
+        }
+    }
+}
+
+#[path = "capacity_trace.rs"]
+mod capacity_trace;

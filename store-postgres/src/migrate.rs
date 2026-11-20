@@ -17,12 +17,13 @@
 //! Migrate, in that transaction: the live-writer check (every session on the database that is not a
 //! 1.6.0 connection; `pg_stat_clear_snapshot()` before each read, since PostgreSQL loads backend
 //! status once per transaction); `LOCK` of the nine 1.5.5 relations; the recoverable gate; the
-//! native DDL (the open's own `create`); the R0 rows into IMPORT, keyset-paged; the verify (source
-//! counts, head sums, and every IMPORT row read back); SUMMARY; the nine renames to `busbar155_*`
+//! native DDL (the open's own `create`); the R0 rows into IMPORT, keyset-paged (every table no core-kind
+//! tag reads as opaque legacy rows, cell for cell); the verify (source counts per tag and per legacy table, and
+//! every IMPORT row read back); SUMMARY; the nine renames to `busbar155_*`
 //! and the `busbar_schema` stub that makes 1.5.5's own open fail; the live-writer check again; COMMIT.
 
-use crate::cells::{self, table, Cell, HEADLESS, IMPORT_NS};
-use crate::native::{metadata, PHYSICAL_VERSION};
+use crate::cells::{self, table, Cell, IMPORT_NS};
+use crate::native::{metadata, PHYSICAL_VERSION, UNINDEXED_VERSION};
 use crate::pgwire::{Client, Error as PgError, Param};
 use crate::Session;
 use busbar_plugin_abi::fail::{failed, refused, Fail};
@@ -50,8 +51,8 @@ const RELATIONS: [(&str, &str); 9] = [
 ];
 /// The pre-1.5.0 names 1.5.5's drop predicate tests (`max(version)` < 5 and any of these → DROP).
 const LEGACY: [&str; 3] = ["usage_counters", "virtual_keys", "aws_credentials"];
-/// The R0 table names, by tag.
-const NAMES: [&str; 8] = [
+/// The R0 table names, by tag (1, 5 and 6 are retired tags this store never writes).
+const NAMES: [&str; TAGS] = [
     "SUMMARY",
     "KEY",
     "CREDENTIAL",
@@ -60,6 +61,7 @@ const NAMES: [&str; 8] = [
     "USAGE",
     "METERING",
     "AUDIT",
+    "ROW",
 ];
 
 /// How a data step stopped.
@@ -139,8 +141,9 @@ fn fail_of(text: String) -> Fail {
 
 async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
     let (schema, db) = match detect(c).await? {
-        None => return Ok(()),
-        Some(at) => at,
+        Marker::Current => return Ok(()),
+        Marker::Unindexed => return index(c, h).await,
+        Marker::Absent(schema, db) => (schema, db),
     };
     let fresh = match arm(c, &schema, &db).await? {
         Arm::Native => return Err(Stop::Raced),
@@ -176,9 +179,67 @@ async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
     }
 }
 
-/// Detect's one statement and the marker verdict: `None` when the store is current, else the
-/// schema and database of the marker-absent arm.
-async fn detect(c: &mut Client) -> Result<Option<(String, String)>, Stop> {
+/// Store format 3 to 4, in place: the scan index, then the marker, in one transaction under the
+/// migration key (a peer that got there first leaves nothing to do). Format 3 read the whole
+/// records table for every scan page and range delete; its rows are unchanged.
+async fn index(c: &mut Client, h: &Host) -> Result<(), Stop> {
+    c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on")
+        .await?;
+    let done = async {
+        take_key(c).await?;
+        let facts: Vec<u8> = c
+            .query_one(
+                "SELECT facts FROM busbar_persistence_v4.metadata FOR UPDATE",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        // Anything else is a peer's finished step, or a marker the admission judges.
+        let Some(facts) = metadata::decode(&facts)
+            .filter(|f| f.local && f.physical_version == UNINDEXED_VERSION)
+            .and_then(|f| metadata::encode(&f.info))
+        else {
+            return Ok(false);
+        };
+        c.batch_execute(crate::native::INDEX).await?;
+        c.execute(
+            "UPDATE busbar_persistence_v4.metadata SET facts=$1",
+            &[&&facts[..]],
+        )
+        .await?;
+        Ok::<bool, Stop>(true)
+    }
+    .await;
+    match done {
+        Ok(indexed) => {
+            c.batch_execute("COMMIT").await?;
+            if indexed {
+                h.log(
+                    level::INFO,
+                    "postgres store: added the scan index (store format 3 to 4)",
+                );
+            }
+            Ok(())
+        }
+        Err(stop) => {
+            let _ = c.batch_execute("ROLLBACK").await;
+            Err(stop)
+        }
+    }
+}
+
+/// What detect found of the native marker.
+enum Marker {
+    /// The store is native and current.
+    Current,
+    /// The store is native, of the format before the scan index.
+    Unindexed,
+    /// No marker: the schema and database of the marker-absent arm.
+    Absent(String, String),
+}
+
+/// Detect's one statement and the marker verdict.
+async fn detect(c: &mut Client) -> Result<Marker, Stop> {
     const MARKER: &str = "SELECT facts, source_schema, current_schema()::text, \
                           current_database()::text FROM busbar_persistence_v4.metadata";
     let read = match c.query(MARKER, &[]).await {
@@ -209,7 +270,7 @@ async fn detect(c: &mut Client) -> Result<Option<(String, String)>, Stop> {
             .await?;
         let (schema, db): (Option<String>, String) = (row.try_get(0)?, row.try_get(1)?);
         return match schema {
-            Some(schema) => Ok(Some((schema, db))),
+            Some(schema) => Ok(Marker::Absent(schema, db)),
             None => refuse(format!(
                 "CONFIG: database `{db}`: the url's search_path names no existing schema \
                  (current_schema() is NULL), so busbar 1.5.5 cannot have created its store there; \
@@ -241,7 +302,8 @@ async fn detect(c: &mut Client) -> Result<Option<(String, String)>, Stop> {
     };
     let (n, p) = (info.physical_version, PHYSICAL_VERSION);
     match n.cmp(&p) {
-        std::cmp::Ordering::Equal => Ok(None),
+        std::cmp::Ordering::Equal => Ok(Marker::Current),
+        std::cmp::Ordering::Less if n == UNINDEXED_VERSION => Ok(Marker::Unindexed),
         std::cmp::Ordering::Greater => refuse(format!(
             "NEWER: this store was written by a newer busbar (store format {n}, this build reads \
              {p}); start that busbar, or restore the backup taken before it"
@@ -475,6 +537,7 @@ enum V {
     Null,
     I(i64),
     T(String),
+    B(Vec<u8>),
 }
 
 static NULL: Option<i64> = None;
@@ -485,6 +548,7 @@ impl V {
             Self::Null => Cell::Null,
             Self::I(v) => Cell::Int(*v),
             Self::T(t) => Cell::Text(t),
+            Self::B(b) => Cell::Blob(b),
         }
     }
     fn param(&self) -> Param<'_> {
@@ -492,11 +556,12 @@ impl V {
             Self::Null => &NULL,
             Self::I(v) => v,
             Self::T(t) => t,
+            Self::B(b) => b,
         }
     }
 }
 
-/// The rows of one page, each column read by its kind (`i` bigint, `t` text; NULL kept).
+/// The rows of one page, each column read by its kind (`i` bigint, `t` text, `b` bytea; NULL kept).
 fn owned(rows: &[crate::pgwire::Row], kinds: &[u8]) -> Result<Vec<Vec<V>>, PgError> {
     rows.iter()
         .map(|r| {
@@ -504,10 +569,10 @@ fn owned(rows: &[crate::pgwire::Row], kinds: &[u8]) -> Result<Vec<Vec<V>>, PgErr
                 .iter()
                 .enumerate()
                 .map(|(i, kind)| {
-                    Ok(if *kind == b'i' {
-                        r.try_get::<_, Option<i64>>(i)?.map_or(V::Null, V::I)
-                    } else {
-                        r.try_get::<_, Option<String>>(i)?.map_or(V::Null, V::T)
+                    Ok(match kind {
+                        b'i' => r.try_get::<_, Option<i64>>(i)?.map_or(V::Null, V::I),
+                        b'b' => r.try_get::<_, Option<Vec<u8>>>(i)?.map_or(V::Null, V::B),
+                        _ => r.try_get::<_, Option<String>>(i)?.map_or(V::Null, V::T),
                     })
                 })
                 .collect()
@@ -515,10 +580,18 @@ fn owned(rows: &[crate::pgwire::Row], kinds: &[u8]) -> Result<Vec<Vec<V>>, PgErr
         .collect()
 }
 
-/// One R0 table read straight from one 1.5.5 table: `cols` are the value's cells in R0 order
-/// (1.5.5's read semantics in SQL: counters clamped at 0, `enabled` 0/1, postgres's bigint metering
-/// bucket as its decimal text, `updated_at` = `created_at` where 1.5.5 kept none), then the primary
-/// key's columns for the keyset; `kinds` covers both; `key` indexes the value cells of the R0 key.
+/// The SQL type a cursor parameter of `kind` is cast to.
+fn cast(kind: u8) -> &'static str {
+    match kind {
+        b'i' => "bigint",
+        b'b' => "bytea",
+        _ => "text",
+    }
+}
+
+/// One core-kind R0 table read straight from one 1.5.5 table: `cols` are the value's cells in R0 order
+/// (1.5.5's read semantics in SQL: `enabled` 0/1, `updated_at` = `created_at` where 1.5.5 kept none), then the
+/// primary key's columns for the keyset; `kinds` covers both; `key` indexes the value cells of the R0 key.
 struct Spec {
     tag: u8,
     from: &'static str,
@@ -528,39 +601,188 @@ struct Spec {
     pk: &'static [&'static str],
 }
 
-const SPECS: [Spec; 6] = [
-    Spec { tag: table::KEY, from: "keys", cols: "id, name, key_group, allowed_pools, labels, \
-        enabled::int4::int8, generation_hash, created_at, created_at, expires_at, deleted_at, \
-        revision, id", kinds: b"tttttitiiiiit", key: &[0], pk: &["id"] },
-    Spec { tag: table::CREDENTIAL, from: "credentials", cols: "id, key_id, kind, slot::int8, \
+const SPECS: [Spec; 4] = [
+    Spec {
+        tag: table::CREDENTIAL,
+        from: "credentials",
+        cols: "id, key_id, kind, slot::int8, \
         public_id, secret, secret_form, created_at, updated_at, expires_at, revoked_at, \
-        revoke_reason, revision, id", kinds: b"tttitttiiiitit", key: &[0], pk: &["id"] },
-    Spec { tag: table::REVISION, from: "store_revision", cols: "revision, only_row::int4::int8",
-        kinds: b"ii", key: &[], pk: &["only_row::int4::int8"] },
-    Spec { tag: table::DENY, from: "denylist", cols: "sub, reason, created_at, sub",
-        kinds: b"ttit", key: &[0], pk: &["sub"] },
-    Spec { tag: table::METERING, from: "usage_metering", cols: "bucket::text, key_id, provider, \
-        model, key_group_at_use, pricing_version, greatest(requests, 0), greatest(billable_requests, \
-        0), greatest(tokens_input, 0), greatest(tokens_output, 0), greatest(tokens_cache_read, 0), \
-        greatest(tokens_cache_write, 0), key_id, bucket, model, provider",
-        kinds: b"ttttttiiiiiititt", key: &[0, 1, 2, 3], pk: &["key_id", "bucket", "model", "provider"] },
-    Spec { tag: table::AUDIT, from: "audit_log", cols: "seq, ts, action, resource, outcome, \
-        principal, prev_hash, hash, seq", kinds: b"iitttttti", key: &[0], pk: &["seq"] },
+        revoke_reason, revision, id",
+        kinds: b"tttitttiiiitit",
+        key: &[0],
+        pk: &["id"],
+    },
+    Spec {
+        tag: table::REVISION,
+        from: "store_revision",
+        cols: "revision, only_row::int4::int8",
+        kinds: b"ii",
+        key: &[],
+        pk: &["only_row::int4::int8"],
+    },
+    Spec {
+        tag: table::DENY,
+        from: "denylist",
+        cols: "sub, reason, created_at, sub",
+        kinds: b"ttit",
+        key: &[0],
+        pk: &["sub"],
+    },
+    Spec {
+        tag: table::AUDIT,
+        from: "audit_log",
+        cols: "seq, ts, action, resource, outcome, \
+        principal, prev_hash, hash, seq",
+        kinds: b"iitttttti",
+        key: &[0],
+        pk: &["seq"],
+    },
 ];
+
+/// The 1.5.5 relation that holds only the store's own schema version (its bookkeeping): renamed, copied to nobody.
+const BOOKKEEPING: &str = "busbar_schema";
+
+/// One 1.5.5 table copied as legacy rows, as the catalog describes it: its name, each column's read expression
+/// (integers as bigint, bytea as bytes, every other type as its own text) with its kind, and the primary key's
+/// positions among the columns, in key order. The store gives no column a meaning.
+struct Legacy {
+    name: &'static str,
+    /// The retired tag the table's records held in 1.5.5 (its `R0_HEAD` role).
+    role: u8,
+    /// The column names in table order: the 1.5.5 reference names (this store's columns carry them).
+    names: Vec<String>,
+    cols: Vec<String>,
+    kinds: Vec<u8>,
+    pk: Vec<usize>,
+}
+
+impl Legacy {
+    /// One row's legacy row (`R0_ROW`): key = the tag, the table id and the primary-key cells; value = the table id,
+    /// then every column's cell as read, in table order. Nothing is clamped, grouped or dropped.
+    fn encode(&self, row: &[V]) -> (Vec<u8>, Vec<u8>) {
+        let mut key = vec![Cell::Text(self.name)];
+        key.extend(self.pk.iter().map(|i| row[*i].cell()));
+        let mut value = vec![Cell::Text(self.name)];
+        value.extend(row.iter().map(V::cell));
+        (cells::key(table::ROW, &key), cells::value(&value))
+    }
+}
+
+/// The 1.5.5 relations copied as legacy rows: every relation no core-kind spec reads, other than the bookkeeping.
+pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
+    RELATIONS
+        .iter()
+        .map(|(t, _)| *t)
+        .filter(|t| *t != BOOKKEEPING && SPECS.iter().all(|s| s.from != *t))
+}
+
+/// The role of each legacy table (DESIGN-REFINE R2): the retired R0 tag its records held in 1.5.5 (`usage_ledger`
+/// and `usage_windows` both held usage). The store states which of its own tables held which records; what a column
+/// means stays core's.
+pub(crate) fn role_of(name: &str) -> Option<u8> {
+    use busbar_plugin_abi::store::{R0_KEY, R0_METERING, R0_USAGE};
+    [
+        ("keys", R0_KEY),
+        ("usage_ledger", R0_USAGE),
+        ("usage_windows", R0_USAGE),
+        ("usage_metering", R0_METERING),
+    ]
+    .iter()
+    .find(|r| r.0 == name)
+    .map(|r| r.1)
+}
+
+/// One legacy table's `R0_HEAD`: key = the tag and the TEXT table id; value = the TEXT table id, INT role, INT
+/// `pk_cells`, then the name of every cell that follows the table id in each of its rows.
+pub(crate) fn head_row(
+    name: &str,
+    role: u8,
+    pk_cells: usize,
+    names: &[&str],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut value = vec![
+        Cell::Text(name),
+        Cell::Int(i64::from(role)),
+        Cell::Int(i64::try_from(pk_cells).unwrap_or(i64::MAX)),
+    ];
+    value.extend(names.iter().map(|n| Cell::Text(n)));
+    (
+        cells::key(table::HEAD, &[Cell::Text(name)]),
+        cells::value(&value),
+    )
+}
+
+/// The legacy tables in S: every 1.5.5 relation no core-kind spec reads, other than the bookkeeping. A table
+/// without a primary key has no stable row identity and is refused.
+async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
+    let sql = "SELECT a.attname::text, t.typname::text, coalesce(array_position(i.indkey::int2[], \
+               a.attnum), 0)::int8 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = \
+               a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t \
+               ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary \
+               WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.attisdropped \
+               ORDER BY a.attnum";
+    let mut out = Vec::new();
+    for name in legacy_names() {
+        let Some(role) = role_of(name) else {
+            return refuse(format!(
+                "UNKNOWN: `{schema}.{name}` has no legacy role; nothing was written"
+            ));
+        };
+        let rows = c.query(sql, &[&schema, &name]).await?;
+        let mut table = Legacy {
+            name,
+            role,
+            names: Vec::new(),
+            cols: Vec::new(),
+            kinds: Vec::new(),
+            pk: Vec::new(),
+        };
+        let mut keyed: Vec<(i64, usize)> = Vec::new();
+        for row in rows.iter() {
+            let (col, ty, at): (String, String, i64) =
+                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+            let (expr, kind) = match ty.as_str() {
+                "int2" | "int4" | "int8" => (format!("{}::int8", ident(&col)), b'i'),
+                "bytea" => (ident(&col), b'b'),
+                _ => (format!("{}::text", ident(&col)), b't'),
+            };
+            if at > 0 {
+                keyed.push((at, table.cols.len()));
+            }
+            table.names.push(col);
+            table.cols.push(expr);
+            table.kinds.push(kind);
+        }
+        keyed.sort_unstable();
+        table.pk = keyed.into_iter().map(|(_, i)| i).collect();
+        if table.cols.is_empty() || table.pk.is_empty() {
+            return refuse(format!(
+                "UNKNOWN: `{schema}.{name}` has no columns or no primary key; nothing was written"
+            ));
+        }
+        out.push(table);
+    }
+    Ok(out)
+}
+
+/// The R0 tags SUMMARY counts, 0 (SUMMARY itself) through [`table::LAST`].
+const TAGS: usize = table::LAST as usize + 1;
+
+/// The rows a copy batches before one INSERT: three columns of byte strings.
+type Batch = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 /// What the convert wrote, counted as it wrote it.
 struct Tally {
     /// The host, for the SHA-256 of every row.
     h: &'static Host,
     /// IMPORT rows per tag.
-    rows: [i64; 8],
-    /// Σ fold per tag (a usage cell: its head, if read, plus its model entries; else 1).
-    fold: [i64; 8],
-    /// Σ head requests, billable_requests over the usage cells.
-    heads: [u128; 2],
-    headless: i64,
+    rows: [i64; TAGS],
+    /// Legacy rows per legacy table (the order of [`legacy`]).
+    per_table: Vec<i64>,
+    /// Legacy heads written (`R0_HEAD`, one per legacy table; SUMMARY never counts them).
+    heads: i64,
     digest: [u64; 4],
-    batch: (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>),
+    batch: Batch,
 }
 
 /// The order-independent digest of a set of rows: the wrapping sum of each row's sha256.
@@ -569,10 +791,8 @@ fn add(h: &Host, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), 
     bytes.extend_from_slice(key);
     bytes.extend_from_slice(value);
     let sum = sha256(h, &bytes)?;
-    for (limb, chunk) in digest.iter_mut().zip(sum.chunks_exact(8)) {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(chunk);
-        *limb = limb.wrapping_add(u64::from_le_bytes(word));
+    for (limb, word) in digest.iter_mut().zip(sum.as_chunks::<8>().0) {
+        *limb = limb.wrapping_add(u64::from_le_bytes(*word));
     }
     Ok(())
 }
@@ -601,21 +821,21 @@ const INSERT: &str = "INSERT INTO busbar_persistence_v4.records(locator, namespa
     SELECT l, $2::bytea, k, v FROM unnest($1::bytea[], $3::bytea[], $4::bytea[]) AS t(l, k, v)";
 
 impl Tally {
-    fn new(h: &'static Host) -> Self {
+    fn new(h: &'static Host, tables: usize) -> Self {
         Self {
             h,
-            rows: [0; 8],
-            fold: [0; 8],
-            heads: [0; 2],
-            headless: 0,
+            rows: [0; TAGS],
+            per_table: vec![0; tables],
+            heads: 0,
             digest: [0; 4],
             batch: (Vec::new(), Vec::new(), Vec::new()),
         }
     }
-    fn push(&mut self, tag: u8, key: Vec<u8>, value: Vec<u8>, fold: i64) -> Result<(), Stop> {
-        let t = usize::from(tag);
-        self.rows[t] += 1;
-        self.fold[t] += fold;
+    fn push(&mut self, tag: u8, key: Vec<u8>, value: Vec<u8>) -> Result<(), Stop> {
+        match self.rows.get_mut(usize::from(tag)) {
+            Some(n) => *n += 1,
+            None => self.heads += 1,
+        }
         add(self.h, &mut self.digest, &key, &value)?;
         self.batch.0.push(locator(self.h, &key)?);
         self.batch.1.push(key);
@@ -633,10 +853,9 @@ impl Tally {
     }
 }
 
-/// Copy one 1.5.5 table to its R0 rows, keyset page by keyset page.
-async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(), Stop> {
-    let pk_kinds = &spec.kinds[spec.kinds.len() - spec.pk.len()..];
-    let order = spec.pk.iter().zip(pk_kinds).map(|(col, kind)| {
+/// The keyset order and the cursor filter over `pk` (read expressions with their kinds).
+fn keyset(pk: &[(&str, u8)]) -> (String, String) {
+    let order = pk.iter().map(|(col, kind)| {
         if *kind == b't' {
             format!("{col} COLLATE \"C\"")
         } else {
@@ -644,17 +863,27 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
         }
     });
     let order = order.collect::<Vec<_>>().join(", ");
-    let marks = pk_kinds.iter().enumerate().map(|(i, kind)| {
-        format!(
-            "${}::{}",
-            i + 1,
-            if *kind == b't' { "text" } else { "bigint" }
-        )
-    });
+    let marks = pk
+        .iter()
+        .enumerate()
+        .map(|(i, (_, kind))| format!("${}::{}", i + 1, cast(*kind)));
     let after = format!(
         " WHERE ({order}) > ({})",
         marks.collect::<Vec<_>>().join(", ")
     );
+    (order, after)
+}
+
+/// Copy one 1.5.5 table to its R0 rows, keyset page by keyset page.
+async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(), Stop> {
+    let pk_kinds = &spec.kinds[spec.kinds.len() - spec.pk.len()..];
+    let pk: Vec<(&str, u8)> = spec
+        .pk
+        .iter()
+        .copied()
+        .zip(pk_kinds.iter().copied())
+        .collect();
+    let (order, after) = keyset(&pk);
     let mut cursor: Option<Vec<V>> = None;
     loop {
         let rows = {
@@ -671,12 +900,7 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
             let value = &row[..row.len() - spec.pk.len()];
             let key: Vec<Cell<'_>> = spec.key.iter().map(|i| value[*i].cell()).collect();
             let cells: Vec<Cell<'_>> = value.iter().map(V::cell).collect();
-            out.push(
-                spec.tag,
-                cells::key(spec.tag, &key),
-                cells::value(&cells),
-                1,
-            )?;
+            out.push(spec.tag, cells::key(spec.tag, &key), cells::value(&cells))?;
         }
         out.flush(c).await?;
         if rows.len() < PAGE {
@@ -686,122 +910,77 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
     }
 }
 
-/// USAGE: one cell per 1.5.5 read key `(bucket_id, window_start)`, its head the `usage_windows`
-/// row (none: HEADLESS, zero head) and its models the `usage_ledger` rows, merge-joined in key order.
-async fn usage(c: &mut Client, s: &str, out: &mut Tally) -> Result<(), Stop> {
-    let keys_sql = |after: bool| {
-        format!(
-            "SELECT k.bucket_id, k.window_start, greatest(w.requests, 0), \
-             greatest(w.billable_requests, 0) FROM (SELECT bucket_id, window_start FROM \
-             {s}.usage_windows UNION SELECT bucket_id, window_start FROM {s}.usage_ledger) k LEFT \
-             JOIN {s}.usage_windows w ON w.bucket_id = k.bucket_id AND w.window_start = \
-             k.window_start{} ORDER BY k.bucket_id COLLATE \"C\", k.window_start LIMIT {PAGE}",
-            if after {
-                " WHERE (k.bucket_id COLLATE \"C\", k.window_start) > ($1::text, $2::bigint)"
-            } else {
-                ""
-            }
-        )
-    };
-    let models_sql = format!(
-        "SELECT bucket_id, window_start, model, greatest(tokens_input, 0), \
-         greatest(tokens_output, 0), greatest(tokens_cache_read, 0), \
-         greatest(tokens_cache_write, 0) FROM {s}.usage_ledger WHERE (bucket_id COLLATE \"C\", \
-         window_start) >= ($1::text, $2::bigint) AND (bucket_id COLLATE \"C\", window_start) <= \
-         ($3::text, $4::bigint) ORDER BY bucket_id COLLATE \"C\", window_start, model COLLATE \"C\""
-    );
+/// Copy one legacy table, every row as one legacy row (the table id, then its cells as stored), keyset page by
+/// keyset page over its primary key.
+async fn copy_legacy(
+    c: &mut Client,
+    s: &str,
+    at: usize,
+    table: &Legacy,
+    out: &mut Tally,
+) -> Result<(), Stop> {
+    let pk: Vec<(&str, u8)> = table
+        .pk
+        .iter()
+        .map(|i| (table.cols[*i].as_str(), table.kinds[*i]))
+        .collect();
+    let names: Vec<&str> = table.names.iter().map(String::as_str).collect();
+    let (key, value) = head_row(table.name, table.role, table.pk.len(), &names);
+    out.push(table::HEAD, key, value)?;
+    let (order, after) = keyset(&pk);
     let mut cursor: Option<Vec<V>> = None;
     loop {
-        let keys = {
+        let rows = {
+            let filter = if cursor.is_some() { after.as_str() } else { "" };
+            let sql = format!(
+                "SELECT {} FROM {s}.{}{filter} ORDER BY {order} LIMIT {PAGE}",
+                table.cols.join(", "),
+                ident(table.name)
+            );
             let params: Vec<Param<'_>> = cursor.iter().flatten().map(V::param).collect();
-            owned(
-                c.query(&keys_sql(cursor.is_some()), &params).await?,
-                b"tiii",
-            )?
+            owned(c.query(&sql, &params).await?, &table.kinds)?
         };
-        let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
-            return Ok(());
-        };
-        let models = {
-            let params = [
-                first[0].param(),
-                first[1].param(),
-                last[0].param(),
-                last[1].param(),
-            ];
-            owned(c.query(&models_sql, &params).await?, b"titiiii")?
-        };
-        let mut j = 0;
-        for k in &keys {
-            let headless = matches!(k[2], V::Null);
-            let mut cells = vec![
-                Cell::Int(if headless { HEADLESS } else { 0 }),
-                k[0].cell(),
-                k[1].cell(),
-            ];
-            for i in [2, 3] {
-                let v = if let V::I(v) = k[i] { v } else { 0 };
-                out.heads[i - 2] += u128::from(v.unsigned_abs());
-                cells.push(Cell::Int(v));
-            }
-            let mut fold = i64::from(!headless);
-            while let Some(m) = models.get(j) {
-                if !(same(&m[0], &k[0]) && same(&m[1], &k[1])) {
-                    break;
-                }
-                cells.extend([m[2].cell(), Cell::Int(0), Cell::Int(0)]);
-                cells.extend(m[3..7].iter().map(V::cell));
-                fold += 1;
-                j += 1;
-            }
-            out.headless += i64::from(headless);
-            let key = cells::key(table::USAGE, &[k[0].cell(), k[1].cell()]);
-            out.push(table::USAGE, key, cells::value(&cells), fold)?;
+        for row in &rows {
+            let (key, value) = table.encode(row);
+            out.per_table[at] += 1;
+            out.push(table::ROW, key, value)?;
         }
         out.flush(c).await?;
-        if keys.len() < PAGE {
+        if rows.len() < PAGE {
             return Ok(());
         }
-        cursor = Some(last[..2].to_vec());
+        cursor = rows
+            .last()
+            .map(|r| table.pk.iter().map(|i| r[*i].clone()).collect());
     }
 }
 
-fn same(a: &V, b: &V) -> bool {
-    match (a, b) {
-        (V::I(x), V::I(y)) => x == y,
-        (V::T(x), V::T(y)) => x == y,
-        _ => false,
+/// Verify, both directions: per tag, the IMPORT rows written equal the source rows counted independently, and
+/// per legacy table its legacy rows equal its row count; every IMPORT row read back equals what was converted
+/// (count per tag and the row digest), so nothing was dropped or invented. Answers the source counts.
+async fn verify(
+    c: &mut Client,
+    s: &str,
+    tables: &[Legacy],
+    out: &Tally,
+) -> Result<[i64; TAGS], Stop> {
+    let count = |t: &str| format!("SELECT count(*) FROM {s}.{}", ident(t));
+    let mut source = [0i64; TAGS];
+    for spec in &SPECS {
+        source[usize::from(spec.tag)] = c.query_one(&count(spec.from), &[]).await?.try_get(0)?;
     }
-}
-
-/// Verify, both directions: per tag, Σ fold equals the source rows counted independently, and the
-/// usage head sums equal the source's; every IMPORT row read back equals what was converted (count
-/// per tag and the row digest), so nothing was dropped or invented. Answers the source counts.
-async fn verify(c: &mut Client, s: &str, out: &Tally) -> Result<[i64; 8], Stop> {
-    let n = |t: &str| format!("(SELECT count(*) FROM {s}.{})", ident(t));
-    let sum = |col: &str| {
-        format!("(SELECT coalesce(sum(greatest({col}, 0)), 0)::text FROM {s}.usage_windows)")
-    };
-    let sql = format!(
-        "SELECT {}, {}, {}, {}, {} + {}, {}, {}, {}, {}",
-        n("keys"),
-        n("credentials"),
-        n("store_revision"),
-        n("denylist"),
-        n("usage_windows"),
-        n("usage_ledger"),
-        n("usage_metering"),
-        n("audit_log"),
-        sum("requests"),
-        sum("billable_requests")
-    );
-    let row = c.query_one(&sql, &[]).await?;
-    let mut source = [0i64; 8];
-    for (t, slot) in source.iter_mut().enumerate().skip(1) {
-        *slot = row.try_get(t - 1)?;
+    for (table, held) in tables.iter().zip(&out.per_table) {
+        let rows: i64 = c.query_one(&count(table.name), &[]).await?.try_get(0)?;
+        if rows != *held {
+            return refuse(format!(
+                "VERIFY: `{}`: {rows} source rows, {held} copied as legacy rows; rolled back, nothing was \
+                 written",
+                table.name
+            ));
+        }
+        source[usize::from(table::ROW)] += rows;
     }
-    let heads: [String; 2] = [row.try_get(7)?, row.try_get(8)?];
-    let mut back = ([0i64; 8], [0u64; 4]);
+    let (mut back, mut heads) = (([0i64; TAGS], [0u64; 4]), 0i64);
     let mut after: Vec<u8> = Vec::new();
     loop {
         let page = c
@@ -818,8 +997,11 @@ async fn verify(c: &mut Client, s: &str, out: &Tally) -> Result<[i64; 8], Stop> 
             .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, PgError>>()?;
         for (key, value) in &page {
             let t = usize::from(cells::tag_of(key).unwrap_or(0));
-            let n = if t < 8 { t } else { 0 };
-            back.0[n] += 1;
+            if t == usize::from(table::HEAD) {
+                heads += 1;
+            } else {
+                back.0[if t < TAGS { t } else { 0 }] += 1;
+            }
             add(out.h, &mut back.1, key, value)?;
         }
         match page.last() {
@@ -828,13 +1010,21 @@ async fn verify(c: &mut Client, s: &str, out: &Tally) -> Result<[i64; 8], Stop> 
         }
     }
     for (t, name) in NAMES.iter().enumerate().skip(1) {
-        if source[t] != out.fold[t] || back.0[t] != out.rows[t] {
+        if source[t] != out.rows[t] || back.0[t] != out.rows[t] {
             return refuse(format!(
-                "VERIFY: R0 table {}: {} source rows, {} converted, {} IMPORT rows written, {} \
-                 read back; rolled back, nothing was written",
-                name, source[t], out.fold[t], out.rows[t], back.0[t]
+                "VERIFY: R0 table {}: {} source rows, {} IMPORT rows written, {} read back; rolled back, \
+                 nothing was written",
+                name, source[t], out.rows[t], back.0[t]
             ));
         }
+    }
+    if heads != out.heads || usize::try_from(heads) != Ok(tables.len()) {
+        return refuse(format!(
+            "VERIFY: {heads} legacy heads read back, {} written, for {} legacy tables; rolled back, nothing \
+             was written",
+            out.heads,
+            tables.len()
+        ));
     }
     if back.0[0] != 0 || back.1 != out.digest {
         return refuse(
@@ -842,13 +1032,6 @@ async fn verify(c: &mut Client, s: &str, out: &Tally) -> Result<[i64; 8], Stop> 
             back, nothing was written"
                 .into(),
         );
-    }
-    if heads != [out.heads[0].to_string(), out.heads[1].to_string()] {
-        return refuse(format!(
-            "VERIFY: USAGE: the usage_windows head sums ({}, {}) differ from the converted ({}, \
-             {}); rolled back, nothing was written",
-            heads[0], heads[1], out.heads[0], out.heads[1]
-        ));
     }
     Ok(source)
 }
@@ -868,22 +1051,27 @@ async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Re
     ))
     .await?;
     gate(c, h, &s).await?;
+    let tables = legacy(c, schema).await?;
     crate::native::create(c, schema)
         .await
         .map_err(native_failed)?;
-    let mut out = Tally::new(h);
+    let mut out = Tally::new(h, tables.len());
     for spec in &SPECS {
         copy(c, &s, spec, &mut out).await?;
     }
-    usage(c, &s, &mut out).await?;
-    let source = verify(c, &s, &out).await?;
-    let to = i64::try_from(PHYSICAL_VERSION).unwrap_or(i64::MAX);
+    for (at, table) in tables.iter().enumerate() {
+        copy_legacy(c, &s, at, table, &mut out).await?;
+    }
+    let source = verify(c, &s, &tables, &out).await?;
+    let to = i64::from(PHYSICAL_VERSION);
+    // SUMMARY: the versions, then per tag 1..=LAST `source_rows`, `emitted`, `consumed` (0); the headless cells
+    // (none: the store groups nothing), `ignored` (0) and the digest.
     let mut summary = vec![Cell::Int(6), Cell::Int(to)];
     for (src, rows) in source.iter().zip(&out.rows).skip(1) {
         summary.extend([Cell::Int(*src), Cell::Int(*rows), Cell::Int(0)]);
     }
     let digest: Vec<u8> = out.digest.iter().flat_map(|l| l.to_le_bytes()).collect();
-    summary.extend([Cell::Int(out.headless), Cell::Int(0), Cell::Blob(&digest)]);
+    summary.extend([Cell::Int(0), Cell::Int(0), Cell::Blob(&digest)]);
     let key = cells::key(table::SUMMARY, &[]);
     let value = cells::value(&summary);
     let sql = "INSERT INTO busbar_persistence_v4.records(locator, namespace, key, value) VALUES \
@@ -904,14 +1092,25 @@ async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Re
     live(c, db, 1).await?;
     let mut report =
         format!("postgres store: migrated the 1.5.5 data, arm migrate, schema `{schema}`:");
-    for ((name, src), rows) in NAMES.iter().zip(&source).zip(&out.rows).skip(1) {
-        let _ = write!(report, " {name} {src}/{rows},");
+    let written = [
+        table::CREDENTIAL,
+        table::REVISION,
+        table::DENY,
+        table::AUDIT,
+        table::ROW,
+    ];
+    for tag in written {
+        let t = usize::from(tag);
+        let _ = write!(report, " {} {}/{},", NAMES[t], source[t], out.rows[t]);
     }
     let _ = write!(
         report,
-        " (source rows/IMPORT rows); {} headless usage cells, 0 ignored; the 1.5.5 tables are kept \
-         as `busbar155_*` in `{schema}` for rollback",
-        out.headless
+        " (source rows/IMPORT rows); 0 ignored; the 1.5.5 tables are kept as `busbar155_*` in `{schema}` \
+         for rollback"
     );
     Ok(report)
 }
+
+#[cfg(test)]
+#[path = "tests/r0_rows.rs"]
+mod r0_rows;
