@@ -23,17 +23,17 @@ durable governance store, exported over the store C ABI. Drop the built
 `.so`/`.dylib`/`.dll` into the engine's plugins folder and set
 `store: { module: postgres, settings: { url: "postgres://..." } }`; the
 engine loads it in-process at boot.
-One Postgres behind a fleet of busbar nodes means virtual keys,
-budgets, and usage are shared across the cluster instead of siloed per
-node.
+One Postgres behind a fleet of busbar nodes means every record core
+commits through the store kind is shared across the cluster instead of
+siloed per node.
 
 ### Versioning
 
 This plugin is versioned **independently of busbar** — `v1.6.0` here says
 nothing about which busbar release it is. Compatibility with busbar is
 stated separately: **requires busbar 1.6.0+** (the release whose store
-interface this crate implements: the kind-tagged plane-record verbs, the
-name-keyed usage ledger and the dated metering rows). Pin both versions
+kind this crate implements: opaque `read`, `scan`, `commit`, `clock` and
+`info`). Pin both versions
 explicitly in production; do not assume they move together.
 
 ### Upgrading an existing database
@@ -52,102 +52,18 @@ must resolve that requirement before upgrading. This validation happens before
 connecting or changing the database. Supported TLS modes, explicit connection
 timeouts, and multi-host failover remain available.
 
-The first connect of this build upgrades an existing database **in place**
-(schema v6/v7/v8 → v9, inside one transaction, under the same advisory lock every
-node's migration takes). The compatibility refusals below leave the migration
-transaction unchanged; accepted upgrades preserve existing row meanings while
-converting quantity representations and applying the revoked-secret erasure
-described below. The v7 changes remain part of an upgrade from v6:
+The first open of this build converts a busbar 1.5.5 database in place, in
+one transaction (see [The 1.5.5 data step](#the-155-data-step) below). A
+database this build already converted costs one marker read. A marker from a
+newer build is refused, and so is a pre-release 1.6 format (physical version 1
+or 2). Tables owned by other applications are left untouched.
 
-- `keys` gains `idp_subject`, `binding_mode`, `minted_by`, `idp_provider` (NULL for existing
-  keys) and `allowed_scopes_by_kind`, which holds non-pool scope grants
-  (`mcp_server`, `agent`, …). Pool grants stay in `allowed_pools` exactly as
-  1.5.x wrote them.
-- `usage_metering` gains `priced_from_ms` (existing rows read `0`, the opening
-  rate card) and participates in the row identity, so a rate-card change mid-day opens
-  a second row for that day.
-- New tables: `usage_ledger_units` and `usage_metering_units` (unit classes
-  other than the four reserved token classes), and `plane_records`,
-  `plane_chain`, `plane_tokens` (busbar's durable A2A tasks, MCP call log,
-  upstream demotions, push-callback capabilities and single-use approvals),
-  plus the store v3 tables `store_ops` and `store_records` (op-id dedupe and
-  the kernel's records). The store keeps ledger counts, not money: busbar
-  derives money from the counts and its rate card.
-- The released v6 upgrade preserves tables owned by other applications. Unreleased development
-  schema markers above v9 are refused without deleting tables or operation records.
-- The v7 upgrade adds `plane_chain.has_parent`: new parentless appends are stored
-  under their own ID and are not listed as parents. Earlier schemas stored
-  both `parent=None` and `parent=Some(id)` as `parent=id`, losing the presence
-  bit. This build refuses a released-v6 upgrade containing any such row, leaving
-  its rows, schema and revision unchanged. Repair requires authoritative
-  envelope provenance or a verified backup; neither kind, opaque body nor ID
-  equality can establish the original relationship. Rows with `parent!=id`
-  migrate as parented without changing their envelopes. This build refuses
-  a database stamped with a newer schema at open.
-  Unreleased development layouts are not production upgrade baselines. Relationship repair
-  requires authoritative provenance; this build never guesses lost relationships.
-- The v7 upgrade erases retained secret bytes from already-revoked credentials
-  and sets their secret form to `none`, preserving the revocation metadata.
-  Scrubbed rows receive one shared new revision; a database with no dirty
-  revoked credentials keeps its revision unchanged.
-- The v7 upgrade preserves all `u64` credential timestamps as bit patterns in the
-  existing BIGINT columns. Existing nonnegative values keep their meaning,
-  including old values saturated at `i64::MAX`; their original input cannot be
-  recovered. Negative timestamps in a released-v6 database are refused because
-  their encoding is unknown. Counters and revisions keep their existing rules.
-- The v7 upgrade preserves every `u64` usage-window and metering-bucket key as its
-  complete bit pattern in the existing BIGINT columns. Equality and usage
-  retention compare the original unsigned values; retention still preserves
-  window zero and the exact cutoff. Existing nonnegative keys remain unchanged.
-  Previously clamped keys remain at `i64::MAX`: their original identities cannot
-  be recovered without authoritative external records. Negative usage keys in a
-  released-v6 database are refused because their encoding is unknown.
-
-- The v7 upgrade includes `key_group_at_use` and `pricing_version` in metering identities,
-  including each row's open units. Only the old identity fields remain indexed; a
-  transaction advisory lock serializes writes for that old identity, and every update
-  compares both complete historical values. History TEXT fields retain their former
-  size range. The migration copies the attribution recorded on
-  each legacy parent, preserving empty unknown values. Orphan units refuse migration;
-  already-collapsed historical attribution cannot be reconstructed from these rows.
-- Schema v9 stores quantity mantissas as `NUMERIC(39,0)`, with the exact
-  nonnegative range `0..=i128::MAX` (170,141,183,460,469,231,731,687,303,715,884,105,727
-  micro-units). The ABI advertises `busbar.store.count-scale=6` and
-  `busbar.store.count-range=i128`. All new quantity writes use scale 6.
-  Usage and metering token quantities and open-unit quantities from v6/v7
-  are widened **before** multiplication by 1,000,000. Existing schema-v8
-  micro-units are widened without rescaling. Migration locks every quantity
-  table, rejects negative/out-of-range data, and commits the conversion and
-  schema-v9 stamp together; refusal leaves the prior schema and rows unchanged.
-- Request and billable-request counters are separate, unscaled `u64` values.
-  Both usage and metering counters use `NUMERIC(20,0)` and saturating `u64`
-  accrual. Earlier PostgreSQL metering writes saturated at `i64::MAX`; v9
-  preserves stored historical values and removes that narrower limit for
-  future accrual. Values already lost to historical saturation cannot be recovered.
-- Quantity accrual refuses positive overflow atomically. Ordinary signed usage
-  refunds floor at zero, including the full signed-i128 delta range; exact
-  correction replacements must remain nonnegative and within `i128::MAX`.
-  No quantity is rounded, narrowed through a 64-bit column, or silently
-  saturated at an upper bound. Atomic usage corrections compare the live key, the full key/day metering
-  selection and every affected canonical usage row under the same first revision
-  lock as ordinary usage, metering, purge and key writers. All replacements and
-  the operation receipt commit together. A condition conflict writes nothing;
-  an unknown commit outcome requires replaying the exact operation id and body.
-  Fresh unconditional writes to reserved usage adjustment buckets are refused;
-  already-applied current-digest receipts remain replayable. Retired Debug-format
-  operation receipts are preserved but conflict for both identical and changed
-  inputs; rejection applies no mutation and does not replace the receipt.
-
-Drain and stop older store processes before the v9 upgrade, then reopen every
-node with this build. A newer-schema check cannot fence an already-open process.
-The published v1.0.6 plugin used by busbar 1.5.5 has no newer-schema check.
+Drain and stop older store processes before the upgrade, then reopen every
+node with this build. A newer-format check cannot fence an already-open process.
+The published v1.0.6 plugin used by busbar 1.5.5 has no newer-format check.
 Do not reconnect older binaries to the upgraded database or run mixed-version
 store writers. Rollback requires a pre-upgrade backup and the corresponding
 older build, not reopening the upgraded database with an older binary.
-
-Unreleased development databases are not supported upgrade sources. Markers
-above v9 are refused; a database stamped v7, v8 or v9 must already have the corresponding
-layout. Legacy application tables are left untouched.
 
 ## How it is built
 
@@ -168,23 +84,11 @@ the `dropped-in` feature, exports the header as `busbar_plugin` through
 `export!`.
 
 
-- **A shared, multi-node governance store.** `store: sqlite` is
-  per-node; `store: postgres` puts virtual keys, budgets, and usage
-  behind one database so a fleet of busbar nodes agrees on state.
-- **Interchangeable with the SQLite backend for everything busbar
-  itself does**: the same keys, credentials, tombstone and revision
-  semantics, and the same JSON encoding of `allowed_pools`. Two caveats
-  worth knowing before you write anything against it directly.
-- **The physical tables differ.** Postgres keeps per-model token
-  counters in their own `usage_ledger` table, where SQLite folds them
-  into `usage_windows` with `model` in the primary key. Write reporting
-  queries and ETL against the backend you are actually running, never
-  against the assumption that the two are byte-identical.
-- **Unknown credential IDs are errors.** Revoking an ID that names no row
-  returns an error, as required by the shared store contract. Repeating a
-  revoke for an existing, already-revoked credential succeeds without changing
-  its revocation metadata. A no-op revoke or delete may consume a global
-  revision without changing a row; revision numbers need not be contiguous.
+- **A shared, multi-node store.** One database behind a fleet of busbar
+  nodes, so the fleet agrees on every record core commits.
+- **Opaque records.** The store keeps namespaces of opaque keys and values
+  and never decodes one; what a record means is core's. Do not write
+  reporting queries or ETL against the native tables: read through busbar.
 
 ### Known limitations (documented honestly, not papered over)
 
@@ -339,18 +243,11 @@ runs the IF §14 suites that need no server through the safe test host, and
 (the store suite, C-STORE-COMMIT, C-POOL-STATE (b)) run in QA; see
 [ASSERTION-MIGRATION.md](ASSERTION-MIGRATION.md) for what moved and why.
 
-## Replay tokens and tickets
+## The store clock
 
-Replay-token expiry uses the shared database server's Unix clock. `expires_at` remains an
-absolute Unix-seconds deadline; the caller clock argument does not expire or reclaim tokens.
-An expired presentation returns false before mutation, equality with the sampled server second
-remains live, and duplicate presentations preserve the winner's expiry. For reserved kind `ticket`, `plane_token_live` checks a persisted Terminal record with an
-exact matching expiry against that same database clock without spending it. Missing, pruned,
-expired or mismatched receipts return false. Other kinds keep their Active/caller-clock contract. Clock read failures propagate as errors.
-
-Built-in `ticket` records store their absolute expiry in `ts`. Their retention cutoff is
-capped at the database clock, preserving still-live receipts even when a caller requests
-a future cutoff. Equal deadlines are retained; other record kinds keep their existing rules.
+The store's `clock` is the shared database server's clock
+(`clock_timestamp()`): every node of a fleet reads the same authoritative
+time, and a commit's time guard is judged against it inside the commit.
 
 ## License
 
@@ -361,17 +258,12 @@ Licensed **Apache-2.0** ([LICENSE](LICENSE)). Contributions welcome — see
 
 ## Differences from 1.5.5
 
-The released external Postgres plugin supported key, credential and usage storage.
-For those existing paths, server diagnostics now redact passwords throughout the
-connection and escape control characters. Diagnostics retain at most 4096 source
-characters before escaping, plus a truncation suffix when needed; escaping can
-expand the final rendered length. Pre-authentication
-and protocol-control messages are limited to 30,000 bytes; authenticated data rows
-retain the Postgres value ceiling. Corrupt stored labels and unknown credential
-secret forms are refused instead of being silently interpreted as empty values.
+Server diagnostics redact passwords throughout the connection and escape
+control characters. Diagnostics retain at most 4096 source characters before
+escaping, plus a truncation suffix when needed; escaping can expand the final
+rendered length. Pre-authentication and protocol-control messages are limited
+to 30,000 bytes; authenticated data rows retain the Postgres value ceiling.
 
-The plane-record, replay-token, conditional-record and usage-correction behavior
-described above belongs to the new 1.6 interfaces, not a changed 1.5.5 contract.
 
 ## The physical format
 
@@ -420,8 +312,11 @@ refused before any read.
 `open` converts a busbar 1.5.5 store in place, in one transaction under the
 advisory key 1.5.5's own migrate took (so a 1.5.5 booting beside it waits): the
 live-writer check, the recoverable-credentials gate (`h.migrate_admit`, asked
-before the first data, DDL or marker write), the native DDL, the R0 rows into
-the import namespace, the both-directions verify, the renames of the 1.5.5
+before the first data, DDL or marker write), the native DDL, every row of every
+1.5.5 relation copied cell for cell, with no meaning attached, as an opaque
+legacy row (table, then cells) into the import namespace, each table headed by one
+row naming its role, its key cells and every column (core's migration reads the rows by name and
+gives them their meaning), the both-directions verify, the renames of the 1.5.5
 tables to `busbar155_*` and a stub that makes 1.5.5's own open fail. A current
 store costs one marker read and no write. The settings bag keeps exactly `url`;
 any other key is dropped, reported once, and the canonical bag is stated back.

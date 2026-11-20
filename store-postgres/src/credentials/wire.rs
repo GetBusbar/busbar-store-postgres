@@ -127,9 +127,8 @@ fn message(body: &[u8]) -> SecureVec {
 fn hex_lower(bytes: &[u8]) -> SecureVec {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = SecureVec::zeroed(bytes.len() * 2);
-    for (pair, b) in out.chunks_exact_mut(2).zip(bytes) {
-        pair[0] = DIGITS[usize::from(b >> 4)];
-        pair[1] = DIGITS[usize::from(b & 15)];
+    for (pair, b) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *pair = [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]];
     }
     out
 }
