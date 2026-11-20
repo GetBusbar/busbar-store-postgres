@@ -1551,7 +1551,9 @@ struct Outgoing(BytesMut);
 impl Outgoing {
     /// Wipe and drop everything from `at` on.
     fn cut(&mut self, at: usize) {
-        zeroize::Zeroize::zeroize(&mut self.0[at..]);
+        let tail = &mut self.0[at..];
+        tail.fill(0);
+        std::hint::black_box(&*tail);
         self.0.truncate(at);
     }
 }

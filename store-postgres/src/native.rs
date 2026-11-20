@@ -1209,7 +1209,7 @@ fn effect_stmts<'a>(
     });
     let generations = advances
         .iter()
-        .map(|(at, ns, generation)| Q::Advance(*at, *ns, generation.to_le_bytes()));
+        .map(|(at, ns, generation)| Q::Advance(*at, ns, generation.to_le_bytes()));
     writes.chain(generations).chain(record)
 }
 
