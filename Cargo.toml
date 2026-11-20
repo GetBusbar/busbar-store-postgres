@@ -197,6 +197,3 @@ olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65
 # Preserve caller-owned wiping allocations in PostgreSQL backend message slices: postgres-protocol
 # 0.6.12 plus Message::parse_owned(Bytes) (DEPENDENCY-LADDER F10), upstream PR pending.
 postgres-protocol = { git = "https://github.com/MattJackson/rust-postgres", rev = "247b38d60748e6b6157cdd3a8d9ee271fed6b16c" }
-# SASLprep into a caller buffer that wipes every intermediate (DEPENDENCY-LADDER F13), on top of the
-# X.520 mapping fix busbar's root builds stringprep with; upstream PR pending.
-stringprep = { git = "https://github.com/MattJackson/rust-stringprep", rev = "e81fc4b8a718e5a80bbdf87e5d183565dd5e66cf" }
