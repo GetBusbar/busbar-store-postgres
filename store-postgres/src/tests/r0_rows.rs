@@ -14,7 +14,7 @@ use busbar_plugin_abi::store::{R0_HEAD, R0_KEY, R0_METERING, R0_USAGE};
 fn r0_rows_head_names_every_cell() {
     assert_eq!(table::HEAD, R0_HEAD);
     let mut names: Vec<&str> = super::legacy_names().collect();
-    names.sort_unstable();
+    names.sort();
     assert_eq!(
         names,
         ["keys", "usage_ledger", "usage_metering", "usage_windows"]

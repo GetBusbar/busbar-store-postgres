@@ -753,7 +753,7 @@ async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
             table.cols.push(expr);
             table.kinds.push(kind);
         }
-        keyed.sort_unstable();
+        keyed.sort();
         table.pk = keyed.into_iter().map(|(_, i)| i).collect();
         if table.cols.is_empty() || table.pk.is_empty() {
             return refuse(format!(
