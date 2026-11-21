@@ -5,13 +5,13 @@
 //! avoid a multi-GiB allocation here; this is not a native database no-effect boundary test.
 
 use super::*;
+use crate::pgwire::frontend;
 use busbar_plugin_abi::need::{egress, need_flag, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{Out, Reply, Writer};
 use busbar_plugin_test::store::{Accept, StoreCase, StoreHarness};
 use busbar_plugin_test::{ConnScript, FakeNeeds};
 use bytes::BytesMut;
-use postgres_protocol::message::frontend;
 
 struct Observe;
 
@@ -31,10 +31,10 @@ impl Open for Observe {
                 PUT,
                 &[32, 16, 1, i32::MAX as usize],
                 &[
-                    postgres_types::Type::BYTEA,
-                    postgres_types::Type::BYTEA,
-                    postgres_types::Type::BYTEA,
-                    postgres_types::Type::BYTEA,
+                    crate::pgtypes::Type::BYTEA,
+                    crate::pgtypes::Type::BYTEA,
+                    crate::pgtypes::Type::BYTEA,
+                    crate::pgtypes::Type::BYTEA,
                 ],
             )
             .await
@@ -149,7 +149,7 @@ fn script(facts: &[u8], now: i64, types: &[u32]) -> ConnScript {
         "s2",
         std::iter::empty::<i16>(),
         std::iter::empty::<()>(),
-        |(), _| Ok(postgres_protocol::IsNull::No),
+        |(), _| Ok(crate::pgtypes::IsNull::No),
         std::iter::once(1_i16),
         &mut bind,
     )

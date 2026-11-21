@@ -22,7 +22,6 @@
 # runtime SDK revision in `.busbar-ref`; repinning the SDK does not regenerate these tables.
 [workspace]
 resolver = "2"
-exclude = ["vendor/postgres-protocol"]
 members = [
     "store-postgres",
     "store-postgres-plugin",
@@ -190,6 +189,3 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # (awslabs/tough). busbar's workspace row turns its default (serde_json) off and takes the sonic-rs formatter.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
 # END RENDERED by `busbar-release plugin heal`
-# Preserve caller-owned wiping allocations in PostgreSQL backend message slices: postgres-protocol
-# 0.6.12 plus Message::parse_owned(Bytes) (DEPENDENCY-LADDER F10), upstream PR pending.
-postgres-protocol = { git = "https://github.com/MattJackson/rust-postgres", rev = "247b38d60748e6b6157cdd3a8d9ee271fed6b16c" }
