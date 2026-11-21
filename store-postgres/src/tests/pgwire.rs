@@ -393,10 +393,10 @@ fn a_socket_path_host_beside_a_hostaddr_is_dialled_by_address() {
 /// than the RowDescription named columns is an error on the missing column, not a panic.
 #[test]
 fn a_data_row_short_of_its_columns_is_an_error_not_a_panic() {
+    use crate::pgtypes::Type;
+    use crate::pgwire::backend::Message;
     use bytes::BytesMut;
     use fallible_iterator::FallibleIterator;
-    use postgres_protocol::message::backend::Message;
-    use postgres_types::Type;
     use std::sync::Arc;
 
     let mut raw = BytesMut::from(&b"D\0\0\0\x0c\0\x01\0\0\0\x02ab"[..]);

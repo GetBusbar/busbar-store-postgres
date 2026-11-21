@@ -10,12 +10,10 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::pgtypes::{FromSql, IsNull, ToSql, Type};
+use backend::{DataRowBody, ErrorResponseBody, Message};
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
-use postgres_protocol::authentication::sasl;
-use postgres_protocol::message::backend::{DataRowBody, ErrorResponseBody, Message};
-use postgres_protocol::message::frontend;
-use postgres_types::{FromSql, Kind, ToSql, Type};
 
 use crate::credentials::pg_scram_nonce;
 use crate::credentials::{CredUrl, PgAuth};
@@ -26,6 +24,10 @@ use crate::wire::{why, Dial, Registry, Wire};
 use busbar_plugin_abi::host::Host;
 use busbar_plugin_abi::secure::SecureVec;
 
+// The protocol codec: the messages this store reads and writes, and nothing of authentication
+// (the host holds that crypto).
+pub(crate) mod backend;
+pub(crate) mod frontend;
 mod receive;
 use receive::ReceiveBuffer;
 
@@ -435,7 +437,7 @@ impl Row {
             ));
         };
         let raw = range.map(|r| &self.body.buffer()[r]);
-        T::from_sql_nullable(ty, raw).map_err(|e| from_sql_err(name, e))
+        T::from_sql_nullable(raw).map_err(|e| from_sql_err(name, e))
     }
 }
 
@@ -648,6 +650,9 @@ fn scram_server_final(bytes: &[u8]) -> Result<&str, Error> {
     }
     Err(auth_err("malformed SCRAM server-final message"))
 }
+
+/// The one SASL mechanism the store speaks.
+const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 
 /// A parameter.
 pub type Param<'a> = &'a (dyn ToSql + Sync);
@@ -902,7 +907,7 @@ impl Client {
                     let mut scram = false;
                     let mut mechs = b.mechanisms();
                     while let Some(m) = mechs.next().map_err(parse_err)? {
-                        scram |= m == sasl::SCRAM_SHA_256;
+                        scram |= m == SCRAM_SHA_256;
                     }
                     if !scram {
                         return Err(auth_err("unsupported SASL mechanism"));
@@ -921,12 +926,8 @@ impl Client {
                         .map_err(|_| auth_err("malformed SCRAM nonce"))?;
                     let first_bare = &first[3..];
                     let mut out = BytesMut::new();
-                    frontend::sasl_initial_response(
-                        sasl::SCRAM_SHA_256,
-                        first.as_bytes(),
-                        &mut out,
-                    )
-                    .map_err(parse_err)?;
+                    frontend::sasl_initial_response(SCRAM_SHA_256, first.as_bytes(), &mut out)
+                        .map_err(parse_err)?;
                     self.send(&out).await?;
                     let Message::AuthenticationSaslContinue(cont) = self.read_auth().await? else {
                         return Err(parse_err("unexpected message during SASL"));
@@ -946,7 +947,7 @@ impl Client {
                     authenticated = true;
                 }
                 Message::ErrorResponse(e) => return Err(self.response(&e)),
-                Message::NoticeResponse(_) => {}
+                Message::NoticeResponse => {}
                 _ => {
                     return Err(auth_err("unsupported authentication method"));
                 }
@@ -1039,9 +1040,9 @@ impl Client {
             }
             match self.buf.message().map_err(parse_err)? {
                 Some(
-                    Message::ParameterStatus(_)
-                    | Message::NoticeResponse(_)
-                    | Message::NotificationResponse(_),
+                    Message::ParameterStatus
+                    | Message::NoticeResponse
+                    | Message::NotificationResponse,
                 ) => {}
                 Some(m) => {
                     if let Message::ReadyForQuery(b) = &m {
@@ -1476,8 +1477,7 @@ impl Client {
 const PIPELINE_BYTES: usize = 8 * 1024;
 
 /// What a parameter's conversion answers ([`ToSql::to_sql_checked`]).
-pub(crate) type Converted =
-    Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>>;
+pub(crate) type Converted = Result<IsNull, crate::pgtypes::BoxError>;
 
 /// A statement's parameters, handed to the encoder one at a time: a parameter can be made from
 /// the caller's own data at that moment (a digest, a number) instead of living in a list.
@@ -1527,7 +1527,7 @@ impl<Q: Query> Params for Led<Q> {
     }
     fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
         match self {
-            Self::Begin => Ok(postgres_types::IsNull::Yes),
+            Self::Begin => Ok(IsNull::Yes),
             Self::Then(q) => q.put(k, to),
         }
     }
@@ -1599,13 +1599,10 @@ fn encode_bind<P: Params + ?Sized>(
         &stmt.name,
         std::iter::repeat_n(1_i16, count),
         types.iter().enumerate(),
-        |(k, ty), buf| match params.put(k, &mut |p| p.to_sql_checked(ty, buf)) {
-            Ok(postgres_types::IsNull::No) => Ok(postgres_protocol::IsNull::No),
-            Ok(postgres_types::IsNull::Yes) => Ok(postgres_protocol::IsNull::Yes),
-            Err(e) => {
-                failed = Some(k);
-                Err(e)
-            }
+        |(k, ty), buf| {
+            params
+                .put(k, &mut |p| p.to_sql_checked(ty, buf))
+                .inspect_err(|_| failed = Some(k))
         },
         std::iter::once(1_i16),
         out,
@@ -1619,18 +1616,6 @@ fn encode_bind<P: Params + ?Sized>(
     frontend::execute("", 0, out).map_err(parse_err)?;
     frontend::sync(out);
     Ok(())
-}
-
-pub(crate) fn type_of(oid: u32) -> Type {
-    if let Some(ty) = Type::from_oid(oid) {
-        return ty;
-    }
-    Type::new(
-        crate::cold::rendered(&oid),
-        oid,
-        Kind::Simple,
-        String::new(),
-    )
 }
 
 /// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
