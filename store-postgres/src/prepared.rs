@@ -8,13 +8,12 @@
 
 use std::sync::Arc;
 
+use crate::pgtypes::Type;
+use crate::pgwire::backend::Message;
+use crate::pgwire::frontend;
+use crate::pgwire::{parse_err, Cache, Client, Column, Error, Statement, STATEMENTS_KEPT};
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
-use postgres_protocol::message::backend::Message;
-use postgres_protocol::message::frontend;
-use postgres_types::Type;
-
-use crate::pgwire::{parse_err, type_of, Cache, Client, Column, Error, Statement, STATEMENTS_KEPT};
 
 impl Cache {
     /// Keep `stmt` for `sql`, closing the least recently run statement when the cache is full.
@@ -68,7 +67,7 @@ impl Client {
                 Message::ParameterDescription(p) => {
                     types = p
                         .parameters()
-                        .map(|oid| Ok(type_of(oid)))
+                        .map(|oid| Ok(Type::from_oid(oid)))
                         .collect()
                         .map_err(parse_err)?;
                 }
@@ -79,7 +78,7 @@ impl Client {
                         .map(|f| {
                             Ok(Column {
                                 name: f.name().to_owned(),
-                                type_: type_of(f.type_oid()),
+                                type_: Type::from_oid(f.type_oid()),
                             })
                         })
                         .collect()

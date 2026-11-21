@@ -55,6 +55,14 @@ deny = [
     { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
     { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
+    # THE CRYPTO SEAM (core #289, busbar-store-postgres#11): the store hashes, MACs and draws random
+    # numbers only through the host (busbar-crypto). SHA-2 and HMAC have no place in the shipped graph;
+    # MD5 only as busbar-crypto-backend's Q9a legacy exception, `rand` only under its DTLS stack.
+    # tests/crypto_seam.rs (busbar-store-postgres-plugin) holds the same over the whole lock.
+    { crate = "sha2", reason = "SHA-2 goes through busbar-crypto (core #289)" },
+    { crate = "hmac", reason = "HMAC goes through busbar-crypto (core #289)" },
+    { crate = "md-5", wrappers = ["busbar-crypto-backend"], reason = "MD5 only as busbar-crypto-backend's Q9a legacy exception (core #289)" },
+    { crate = "rand", wrappers = ["dimpl"], reason = "randomness goes through busbar-crypto (core #289); rand only under its DTLS stack" },
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -278,5 +286,4 @@ allow-git = [
     "https://github.com/MattJackson/sonic-rs",
     "https://github.com/MattJackson/olpc-cjson",
     # END RENDERED by `busbar-release plugin heal`
-    "https://github.com/MattJackson/rust-postgres",
 ]

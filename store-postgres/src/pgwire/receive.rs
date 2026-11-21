@@ -6,8 +6,8 @@
 use std::io;
 use std::ops::Deref;
 
+use super::backend::Message;
 use bytes::Bytes;
-use postgres_protocol::message::backend::Message;
 
 /// Wipe bytes this buffer still owns: one fill (a memset, not a byte-by-byte volatile loop), kept
 /// observable so the optimiser cannot drop it as a dead store, as the wiping secure types do.
