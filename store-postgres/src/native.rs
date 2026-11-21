@@ -26,6 +26,7 @@ use busbar_plugin_abi::kinds::store::plumbing::{
 };
 use busbar_plugin_abi::store as wire;
 
+use crate::pgtypes::IsNull;
 use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Transaction};
 use crate::requests::{self, CommitReq, Held, Mutation, ReadReq, ScanReq};
 use crate::Session;
@@ -355,18 +356,16 @@ impl Params for Q<'_> {
     }
     fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
         match (*self, k) {
-            (Self::Durable | Self::Bind | Self::Now | Self::Commit, _) => {
-                Ok(postgres_types::IsNull::Yes)
-            }
+            (Self::Durable | Self::Bind | Self::Now | Self::Commit, _) => Ok(IsNull::Yes),
             (Self::Lock(_, key), _) => to(&key),
             (Self::Get(at) | Self::Address(at) | Self::Put(at, _) | Self::Delete(at), 0) => {
                 to(&&at.locator[..])
             }
-            (Self::Get(..) | Self::Address(..), _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Get(..) | Self::Address(..), _) => Ok(IsNull::Yes),
             (Self::Put(at, _) | Self::Delete(at), 1) => to(&&at.namespace[..]),
             (Self::Put(at, _) | Self::Delete(at), 2) => to(&at.key),
             (Self::Put(_, value), _) => to(&value),
-            (Self::Delete(_), _) => Ok(postgres_types::IsNull::Yes),
+            (Self::Delete(_), _) => Ok(IsNull::Yes),
             (Self::Advance(at, _, _), 0) => to(&&at.locator[..]),
             (Self::Advance(..), 1) => to(&&wire::GENERATION_NS[..]),
             (Self::Advance(_, ns, _), 2) => to(&&ns[..]),
@@ -993,7 +992,7 @@ fn mutation_bind(m: &Mutation) -> Result<(&'static str, [usize; 4], usize), Fail
 /// has begun and no mutation, slot, or generation work has been sent. Passing this check
 /// must never reclassify errors from the later transaction as permanent capacity.
 async fn candidate_representable(s: &mut Session, c: &CommitReq) -> Result<bool, Failure> {
-    use postgres_types::Type;
+    use crate::pgtypes::Type;
 
     for m in &c.mutations {
         let (sql, lengths, count) = mutation_bind(m)?;

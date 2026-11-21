@@ -31,10 +31,10 @@ serde_json = { workspace = true }
 # Credentials and what a peer echoes of them are wiped when dropped.
 zeroize = { workspace = true }
 # The Postgres frontend protocol WITHOUT a socket (busbar THE DESIGN: the store reaches its server only
-# through the host's Need steps): the message codec and the binary value encodings, the same two crates
-# the 1.5.5 `postgres` driver encoded and decoded with, so every parameter and column reads as before.
-postgres-protocol = { workspace = true }
-postgres-types = { workspace = true }
+# through the host's Need steps) is the store's own (`pgwire::{backend, frontend}`, `pgtypes`): the
+# message codec and binary value encodings the 1.5.5 driver used (postgres-protocol / postgres-types),
+# without their SCRAM, MD5 and RNG crates. The store hashes and draws randomness only through the host's
+# busbar-crypto facade (core #289); nothing here links a crypto crate of its own.
 bytes = { workspace = true }
 fallible-iterator = { workspace = true }
 # Percent-decoding of DSN text and captured credential spellings (DEPENDENCY-LADDER S19).

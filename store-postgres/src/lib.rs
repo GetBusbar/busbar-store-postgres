@@ -15,6 +15,8 @@ mod door;
 // MIGRATE-ON-BOOT §A5, round 31: the settings the bag rule keeps and the 1.5.5 data step, both run by `open`.
 mod migrate;
 mod native;
+// Value conversions (parameters and columns) and the built-in type table: pgwire's sibling.
+mod pgtypes;
 // busbar:request-path
 #[cfg_attr(
     not(test),

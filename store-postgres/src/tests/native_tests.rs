@@ -221,8 +221,8 @@ fn the_slot_row_a_replay_answers_is_the_recorded_verdict_at_its_original_time() 
 
 #[test]
 fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
+    use crate::pgtypes::Type;
     use bytes::BytesMut;
-    use postgres_types::Type;
 
     let namespace = [5; 16];
     let key = b"a-key";
