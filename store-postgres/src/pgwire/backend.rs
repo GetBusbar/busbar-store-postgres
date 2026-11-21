@@ -358,7 +358,8 @@ impl CommandCompleteBody {
     }
 }
 
-/// `DataRow`: the fields, each a length word and its bytes (`-1`: NULL).
+/// `DataRow`: the fields, each a length word and its bytes (`-1`: NULL). A clone shares the frame.
+#[derive(Clone)]
 pub(crate) struct DataRowBody {
     storage: Bytes,
     len: u16,
@@ -374,6 +375,12 @@ impl DataRowBody {
     }
 
     pub(crate) fn buffer(&self) -> &[u8] {
+        &self.storage
+    }
+
+    /// The frame the fields are slices of (tests check that slices keep its owner).
+    #[cfg(test)]
+    pub(crate) fn buffer_bytes(&self) -> &Bytes {
         &self.storage
     }
 }
