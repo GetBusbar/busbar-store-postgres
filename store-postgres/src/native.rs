@@ -976,14 +976,19 @@ fn holds(tx: &mut Transaction<'_>, c: &requests::Cond, at: At<'_>) -> Result<boo
 /// parameters (at most six, with at most 32 bytes each), so their Bind frames fit even
 /// the longest generated statement name. SQL texts and the other frontend frames are
 /// fixed and representable. A transaction is a sequence of frames, not one sized frame.
-fn mutation_bind(m: &Mutation) -> Result<(&'static str, [usize; 4], usize), Failure> {
+fn mutation_bind(m: &Mutation) -> Result<(&'static str, [usize; 5], usize), Failure> {
     Ok(match m.tag {
-        wire::MUTATION_PUT => (PUT, [32, 16, m.key.len(), m.value.len()], 4),
-        wire::MUTATION_DELETE => (DELETE, [32, 16, m.key.len(), 0], 3),
-        _ if m.namespace == wire::SLOT_NS => (CLOSE_SLOTS, [16, 0, 0, 0], 1),
+        wire::MUTATION_PUT => (PUT, [32, 16, m.key.len(), m.value.len(), 0], 4),
+        wire::MUTATION_DELETE => (DELETE, [32, 16, m.key.len(), 0, 0], 3),
+        _ if m.namespace == wire::SLOT_NS => (CLOSE_SLOTS, [16, 0, 0, 0, 0], 1),
         wire::MUTATION_DELETE_RANGE => {
             let (_, length) = length_text(&m.exact_length).map_err(|_| Failure::Unavailable)?;
-            (DELETE_RANGE, [16, m.key.len(), length, 0], 3)
+            let head = head_bounds(m.key.as_slice());
+            (
+                DELETE_RANGE,
+                [16, head.0.len(), head.1.len(), m.key.len(), length],
+                5,
+            )
         }
         _ => return Err(Failure::Invalid("unknown mutation")),
     })
@@ -1000,12 +1005,13 @@ async fn candidate_representable(s: &mut Session, c: &CommitReq) -> Result<bool,
         let types = [
             Type::BYTEA,
             Type::BYTEA,
+            Type::BYTEA,
+            Type::BYTEA,
             if sql == DELETE_RANGE {
                 Type::TEXT
             } else {
                 Type::BYTEA
             },
-            Type::BYTEA,
         ];
         if !s
             .client()
