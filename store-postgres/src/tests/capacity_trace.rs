@@ -194,7 +194,7 @@ fn capacity_preflight_and_bound_clock_emit_no_begin_or_mutation() {
         let facts = metadata::encode(&metadata_info).unwrap();
         let mut needs = FakeNeeds::new();
         needs.conn("capacity.test:5432", script(&facts, now, &[17; 4]));
-        let host = StoreHarness::admit(PLUGIN.plugin(), needs).unwrap();
+        let host = StoreHarness::admit(&PLUGIN, needs).unwrap();
         let mut case = StoreCase::new("capacity-observation", b"{}".to_vec());
         case.limits.accept = Accept(Accept::PLAINTEXT);
         assert_eq!(host.open(&case).is_ok(), succeeds);
@@ -208,7 +208,7 @@ fn capacity_preflight_does_not_classify_a_changed_native_parameter_type() {
     let mut needs = FakeNeeds::new();
     // The locator is no longer bytea. This is a statement/schema error, not capacity.
     needs.conn("capacity.test:5432", script(&facts, 123, &[20, 17, 17, 17]));
-    let host = StoreHarness::admit(PLUGIN.plugin(), needs).unwrap();
+    let host = StoreHarness::admit(&PLUGIN, needs).unwrap();
     let mut case = StoreCase::new("capacity-type-mismatch", b"{}".to_vec());
     case.limits.accept = Accept(Accept::PLAINTEXT);
     assert!(host.open(&case).is_err());
