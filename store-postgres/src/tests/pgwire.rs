@@ -130,9 +130,10 @@ fn sslmode_prefer_and_allow_are_refused() {
             assert!(
                 e.contains(&format!(
                     "BUSBAR-3142: sslmode={mode} is opportunistic: it falls back to plaintext \
-                     without telling anyone, which busbar never does. Set sslmode=require \
-                     (busbar verifies the server against advanced.tls), or set sslmode=disable \
-                     and accept plaintext explicitly with insecure_transport: \
+                     without telling anyone, which busbar never does. The accepted sslmode values are verify-full, \
+                     verify-ca and require: set sslmode=require (busbar verifies the server \
+                     against advanced.tls), or set sslmode=disable and accept plaintext \
+                     explicitly with insecure_transport: \
                      {{ accept: plaintext, reason: \"<why>\" }} on this instance."
                 )),
                 "{dsn}: {e}"

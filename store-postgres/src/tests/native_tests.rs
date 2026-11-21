@@ -260,7 +260,7 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
         assert_eq!(sql, actual_sql);
         for (k, expected) in lengths[..count].iter().enumerate() {
             let mut bytes = BytesMut::new();
-            let ty = if sql == DELETE_RANGE && k == 2 {
+            let ty = if sql == DELETE_RANGE && k == 4 {
                 Type::TEXT
             } else {
                 Type::BYTEA
