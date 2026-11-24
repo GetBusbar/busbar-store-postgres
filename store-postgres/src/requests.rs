@@ -15,6 +15,10 @@ use busbar_plugin_abi::store as wire;
 /// Bytes the store holds of a caller's data: wiped when dropped.
 pub(crate) type Held = SecureVec;
 
+/// The most bytes of one request the store decodes (the same ceiling as the store's reply, `OUT_MAX`).
+#[allow(dead_code)]
+pub(crate) const REQUEST_MAX: usize = 16 << 20;
+
 fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
 }
