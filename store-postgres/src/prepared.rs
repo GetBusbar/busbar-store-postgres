@@ -3,7 +3,7 @@
 
 //! STATEMENT PREPARATION, the sibling of the request-path `pgwire` module and outside its marker: a statement is
 //! prepared once per SQL text per connection, and what it keeps (its name on the connection, its parameter types,
-//! its columns and the cache's copies of its SQL text) is allocated then, never per op. A later run of the same
+//! its columns and the cached SQL text) is allocated then, never per op. A later run of the same
 //! text finds it in the cache (`pgwire::Cache::get`) and comes nowhere near this module.
 
 use std::sync::Arc;
@@ -31,8 +31,9 @@ impl Cache {
             }
         }
         // The cache keeps each SQL text once per connection, when it is first prepared (off the request path).
-        self.by_use.insert(tick, sql.to_owned());
-        self.by_sql.insert(sql.to_owned(), (stmt, tick));
+        let sql = Arc::<str>::from(sql);
+        self.by_use.insert(tick, Arc::clone(&sql));
+        self.by_sql.insert(sql, (stmt, tick));
     }
 }
 

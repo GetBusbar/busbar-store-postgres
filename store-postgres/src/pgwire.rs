@@ -459,9 +459,9 @@ pub(crate) const STATEMENTS_KEPT: usize = 256;
 /// across a rolled-back transaction (a prepared statement is not transactional).
 #[derive(Default)]
 pub(crate) struct Cache {
-    pub(crate) by_sql: foldhash::HashMap<String, (Arc<Statement>, u64)>,
+    pub(crate) by_sql: foldhash::HashMap<Arc<str>, (Arc<Statement>, u64)>,
     /// Each cached SQL text by its last use: the least recently run is the first entry.
-    pub(crate) by_use: std::collections::BTreeMap<u64, String>,
+    pub(crate) by_use: std::collections::BTreeMap<u64, Arc<str>>,
     /// The use clock (least recently run goes first) and the next statement's number.
     pub(crate) tick: u64,
     pub(crate) next: u64,
@@ -508,14 +508,15 @@ pub(crate) type Statements = Arc<Mutex<Cache>>;
 
 impl Cache {
     fn get(&mut self, sql: &str) -> Option<Arc<Statement>> {
-        self.tick += 1;
-        let tick = self.tick;
         let (s, used) = self.by_sql.get_mut(sql)?;
-        // The text moves to its new use position; nothing is copied.
-        if let Some(text) = self.by_use.remove(&*used) {
-            self.by_use.insert(tick, text);
+        // Consecutive uses of the same statement already have the right LRU order.
+        if *used != self.tick {
+            self.tick += 1;
+            if let Some(text) = self.by_use.remove(&*used) {
+                self.by_use.insert(self.tick, text);
+            }
+            *used = self.tick;
         }
-        *used = tick;
         Some(s.clone())
     }
     fn forget(&mut self, sql: &str) {

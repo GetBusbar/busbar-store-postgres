@@ -86,7 +86,7 @@ fn db(_: crate::pgwire::Error) -> Failure {
     Failure::Unavailable
 }
 
-fn exact<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], Failure> {
+fn exact<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Failure> {
     bytes.try_into().map_err(|_| Failure::Corrupt)
 }
 
@@ -529,8 +529,8 @@ async fn admitted(tx: &mut Transaction<'_>) -> Result<Info, Failure> {
     if rows.len() != 1 || !rows[0].try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Corrupt);
     }
-    let bytes: Vec<u8> = rows[0].try_get(1).map_err(db)?;
-    let facts = metadata::decode(&bytes).ok_or(Failure::Corrupt)?;
+    let bytes: &[u8] = rows[0].try_get(1).map_err(db)?;
+    let facts = metadata::decode(bytes).ok_or(Failure::Corrupt)?;
     if facts.physical_version < PHYSICAL_VERSION {
         return Err(Failure::Version(slot::RECEIPT_ERA_REFUSAL));
     }
@@ -564,9 +564,9 @@ pub(crate) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
         return Err(Failure::Corrupt);
     }
     for (r, (table, column, ty)) in rows.iter().zip(expected) {
-        if r.try_get::<_, String>(0).map_err(db)? != table
-            || r.try_get::<_, String>(1).map_err(db)? != column
-            || r.try_get::<_, String>(2).map_err(db)? != ty
+        if r.try_get::<_, &str>(0).map_err(db)? != table
+            || r.try_get::<_, &str>(1).map_err(db)? != column
+            || r.try_get::<_, &str>(2).map_err(db)? != ty
             || !r.try_get::<_, bool>(3).map_err(db)?
         {
             return Err(Failure::Corrupt);
@@ -584,8 +584,8 @@ pub(crate) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
         return Err(Failure::Corrupt);
     }
     for (r, (table, def)) in constraints.iter().zip(expected) {
-        if r.try_get::<_, String>(0).map_err(db)? != table
-            || r.try_get::<_, String>(1).map_err(db)? != def
+        if r.try_get::<_, &str>(0).map_err(db)? != table
+            || r.try_get::<_, &str>(1).map_err(db)? != def
         {
             return Err(Failure::Corrupt);
         }
@@ -641,15 +641,19 @@ fn observed(row: &Row) -> Result<u64, Failure> {
 
 /// The record the server answered for `a` (the next answer), with its full address verified: a
 /// digest collision is corrupt, never a value. An address that names nothing asked no server.
-fn fetched(tx: &mut Transaction<'_>, a: At<'_>) -> Result<Option<Held>, Failure> {
+fn fetched<T>(
+    tx: &mut Transaction<'_>,
+    a: At<'_>,
+    decode: impl FnOnce(Option<&[u8]>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     if !queried(a) {
-        return Ok(None);
+        return decode(None);
     }
     let Some(row) = opt(tx)? else {
-        return Ok(None);
+        return decode(None);
     };
     same_address(&row, a)?;
-    Ok(Some(held(row.try_get(2).map_err(db)?)?))
+    decode(Some(row.try_get(2).map_err(db)?))
 }
 
 /// Pass over the answers to the reads of `ats`, unjudged.
@@ -678,11 +682,11 @@ fn held(bytes: &[u8]) -> Result<Held, Failure> {
 }
 
 /// A namespace generation from its record (none is generation 0).
-fn generation_of(value: Option<Held>) -> Result<u64, Failure> {
+fn generation_of(value: Option<&[u8]>) -> Result<u64, Failure> {
     match value {
         None => Ok(0),
         Some(v) => {
-            let n = u64::from_le_bytes(v.as_slice().try_into().map_err(|_| Failure::Corrupt)?);
+            let n = u64::from_le_bytes(v.try_into().map_err(|_| Failure::Corrupt)?);
             if n == 0 {
                 Err(Failure::Corrupt)
             } else {
@@ -774,7 +778,7 @@ pub(crate) async fn read(
             .try_reserve_exact(ats.len())
             .map_err(|_| Failure::Overloaded)?;
         for a in &ats {
-            values.push(fetched(&mut tx, *a)?);
+            values.push(fetched(&mut tx, *a, |v| v.map(held).transpose())?);
         }
         Read::Values {
             observed_at: now,
@@ -831,7 +835,7 @@ pub(crate) async fn scan(
     .await?;
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
-    let generation = generation_of(fetched(&mut tx, generation_at)?)?;
+    let generation = fetched(&mut tx, generation_at, generation_of)?;
     if !r.allow_change && r.pinned.is_some_and(|g| g != generation) {
         return Ok(Page::Stale { generation });
     }
@@ -883,7 +887,7 @@ fn locked_slot(row: Option<Row>) -> Result<Option<Locked>, Failure> {
     if seq == 0 {
         return Ok(Some(Locked { row: None }));
     }
-    let fp: Vec<u8> = row.try_get(1).map_err(db)?;
+    let fp: &[u8] = row.try_get(1).map_err(db)?;
     let verdict: i16 = row.try_get(2).map_err(db)?;
     let observed: i64 = row.try_get(3).map_err(db)?;
     Ok(Some(Locked {
@@ -961,12 +965,7 @@ fn ats_of<'a>(h: &Host, conds: &'a [requests::Cond]) -> Result<Vec<At<'a>>, Fail
 /// Whether a FENCE or PREDICATE holds against the record the server answered for it (the next
 /// answer).
 fn holds(tx: &mut Transaction<'_>, c: &requests::Cond, at: At<'_>) -> Result<bool, Failure> {
-    let value = fetched(tx, at)?;
-    Ok(slot::holds(
-        c.tag,
-        &c.expected,
-        value.as_ref().map(|v| v.as_slice()),
-    ))
+    fetched(tx, at, |value| Ok(slot::holds(c.tag, &c.expected, value)))
 }
 
 /// Exact binary parameter lengths of the statements that carry candidate-sized data.
@@ -1151,11 +1150,12 @@ pub(crate) async fn commit(
         .try_reserve_exact(generations.len())
         .map_err(|_| Failure::Overloaded)?;
     for (at, ns) in &generations {
-        let advance = generation_of(fetched(&mut tx, *at)?)?
-            .checked_add(1)
-            .ok_or(Failure::Invalid(
-                "a namespace's generation counter is exhausted",
-            ))?;
+        let advance =
+            fetched(&mut tx, *at, generation_of)?
+                .checked_add(1)
+                .ok_or(Failure::Invalid(
+                    "a namespace's generation counter is exhausted",
+                ))?;
         advances.push((*at, *ns, advance));
     }
     let applied = Recorded {
