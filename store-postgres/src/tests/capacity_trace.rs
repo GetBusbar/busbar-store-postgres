@@ -6,12 +6,12 @@
 
 use super::*;
 use crate::pgwire::frontend;
+use crate::secure::SecureVec;
 use busbar_plugin_abi::need::{egress, need_flag, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{Out, Reply, Writer};
 use busbar_plugin_test::store::{Accept, StoreCase, StoreHarness};
 use busbar_plugin_test::{ConnScript, FakeNeeds};
-use bytes::BytesMut;
 
 struct Observe;
 
@@ -91,8 +91,8 @@ fn message(tag: u8, body: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(body);
 }
 
-fn prepare(name: &str, sql: &str) -> BytesMut {
-    let mut bytes = BytesMut::new();
+fn prepare(name: &str, sql: &str) -> SecureVec {
+    let mut bytes = SecureVec::new();
     frontend::parse(name, sql, std::iter::empty(), &mut bytes).unwrap();
     frontend::describe(b'S', name, &mut bytes).unwrap();
     frontend::sync(&mut bytes);
@@ -130,7 +130,7 @@ fn prepared(types: &[u32], columns: &[(&str, u32)]) -> Vec<u8> {
 }
 
 fn script(facts: &[u8], now: i64, types: &[u32]) -> ConnScript {
-    let mut startup = BytesMut::new();
+    let mut startup = SecureVec::new();
     frontend::startup_message(
         [
             ("client_encoding", "UTF8"),
@@ -143,7 +143,7 @@ fn script(facts: &[u8], now: i64, types: &[u32]) -> ConnScript {
     let mut welcome = Vec::new();
     message(b'R', &0_i32.to_be_bytes(), &mut welcome);
     message(b'Z', b"I", &mut welcome);
-    let mut bind = BytesMut::new();
+    let mut bind = SecureVec::new();
     frontend::bind(
         "",
         "s2",

@@ -12,7 +12,7 @@ use crate::pgtypes::Type;
 use crate::pgwire::backend::Message;
 use crate::pgwire::frontend;
 use crate::pgwire::{parse_err, Cache, Client, Column, Error, Statement, STATEMENTS_KEPT};
-use bytes::BytesMut;
+use crate::secure::SecureVec;
 use fallible_iterator::FallibleIterator;
 
 impl Cache {
@@ -48,15 +48,15 @@ impl Client {
         };
         // A statement is named once, when its SQL text is first prepared on this connection.
         let name = format!("s{next}");
-        let mut tail = BytesMut::new();
+        let mut tail = SecureVec::new();
         frontend::parse(&name, sql, std::iter::empty(), &mut tail).map_err(parse_err)?;
         frontend::describe(b'S', &name, &mut tail).map_err(parse_err)?;
         frontend::sync(&mut tail);
-        let mut out = BytesMut::new();
+        let mut out = SecureVec::new();
         for old in std::mem::take(&mut self.cache().closing) {
             frontend::close(b'S', &old.name, &mut out).map_err(parse_err)?;
         }
-        out.extend_from_slice(&tail);
+        crate::pgtypes::append(&mut out, &tail).map_err(parse_err)?;
         self.send(&out).await?;
         // A statement's parameter types and columns are kept once, when its SQL text is first
         // prepared on this connection: each is the exact collection the statement keeps.
