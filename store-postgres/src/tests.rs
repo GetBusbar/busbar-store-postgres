@@ -4,7 +4,7 @@
 //! `requests_tests`.
 use super::*;
 
-mod native_host;
+pub(crate) mod native_host;
 mod sslmode_promised;
 
 /// A clearly synthetic password generated at test time, so no credential-shaped literal sits in

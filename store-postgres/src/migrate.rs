@@ -959,6 +959,13 @@ async fn copy_legacy(
     }
 }
 
+fn verification_page_sql(page: usize) -> String {
+    format!(
+        "SELECT key, value FROM busbar_persistence_v4.records WHERE namespace = \
+                          $1 AND key > $2 ORDER BY key LIMIT {page}"
+    )
+}
+
 /// Verify, both directions: per tag, the IMPORT rows written equal the source rows counted independently, and
 /// per legacy table its legacy rows equal its row count; every IMPORT row read back equals what was converted
 /// (count per tag and the row digest), so nothing was dropped or invented. Answers the source counts.
@@ -985,10 +992,7 @@ async fn verify(
         source[usize::from(table::ROW)] += rows;
     }
     let (mut back, mut heads) = (([0i64; TAGS], [0u64; 4]), 0i64);
-    let sql = format!(
-        "SELECT key, value FROM busbar_persistence_v4.records WHERE namespace = \
-                          $1 AND key > $2 ORDER BY key LIMIT {PAGE}"
-    );
+    let sql = verification_page_sql(PAGE);
     let mut after: Vec<u8> = Vec::new();
     loop {
         let page = c.query(&sql, &[&&IMPORT_NS[..], &after]).await?;
@@ -1116,3 +1120,7 @@ async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Re
 #[cfg(test)]
 #[path = "tests/r0_rows.rs"]
 mod r0_rows;
+
+#[cfg(test)]
+#[path = "tests/catalog_keys.rs"]
+mod catalog_keys;
