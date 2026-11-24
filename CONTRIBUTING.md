@@ -33,13 +33,13 @@ features in this repository's registry entry; test-image features do not change 
 The plugin keeps its own `Cargo.lock`. Heal seeds its resolution from busbar's lock at the pin;
 this does not make the two complete dependency graphs or every resolved version identical.
 
-## Before you open a pull request
+## GitLab CI runner commands
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-store-postgres-plugin --lib
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_store_postgres_plugin.so" cargo test --release --workspace --locked
+cargo build --release --locked -p busbar-store-postgres-plugin --lib --features dropped-in --target-dir target/dropped-in
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/dropped-in/release/libbusbar_store_postgres_plugin.so" cargo test --release --workspace --locked
 ```
 
 The README's Tests section names any live backend the full suite needs. Add or update
