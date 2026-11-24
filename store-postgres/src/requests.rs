@@ -16,8 +16,15 @@ use busbar_plugin_abi::store as wire;
 pub(crate) type Held = SecureVec;
 
 /// The most bytes of one request the store decodes (the same ceiling as the store's reply, `OUT_MAX`).
-#[allow(dead_code)]
 pub(crate) const REQUEST_MAX: usize = 16 << 20;
+
+/// Refuses a request larger than the ceiling, before anything is decoded or allocated from it.
+pub(crate) fn admit(req: &[u8]) -> Result<(), Fail> {
+    if req.len() > REQUEST_MAX {
+        return Err(invalid("request exceeds the input budget"));
+    }
+    Ok(())
+}
 
 fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
@@ -78,6 +85,7 @@ pub(crate) struct ReadReq {
 }
 
 pub(crate) fn decode_read(req: &[u8]) -> Result<ReadReq, Fail> {
+    admit(req)?;
     let mut recs = Records::new(req);
     let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
     let mut addresses = Vec::new();
@@ -115,6 +123,7 @@ pub(crate) struct ScanReq {
 }
 
 pub(crate) fn decode_scan(req: &[u8]) -> Result<ScanReq, Fail> {
+    admit(req)?;
     let mut recs = Records::new(req);
     let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
     let prefix = held(one(&mut recs, wire::tag::SCAN_PREFIX)?.body)?;
@@ -199,6 +208,7 @@ fn owned_conditions(conditions: &[slot::Cond<'_>]) -> Result<Vec<Cond>, Fail> {
 }
 
 pub(crate) fn decode_commit(req: &[u8]) -> Result<CommitReq, Fail> {
+    admit(req)?;
     let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
         slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
         slot::PrepareErr::Allocation => Fail::failed(failed::F_LIMIT),
