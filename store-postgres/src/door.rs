@@ -252,6 +252,7 @@ impl Store for PostgresStore {
 
     async fn clock(&self, h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
         let dataset = dataset.with(|bytes| {
+            requests::admit(bytes)?;
             <[u8; 16]>::try_from(bytes)
                 .map_err(|_| Fail::refused_because(refused::R_INVALID, "a dataset is 16 bytes"))
         })?;

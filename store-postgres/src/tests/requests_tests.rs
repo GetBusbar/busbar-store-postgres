@@ -328,3 +328,55 @@ fn generation_targets_are_only_mutated_namespaces_including_slot_closure() {
         .iter()
         .all(|(_, exclusive)| !exclusive));
 }
+
+fn read_of_len(len: usize) -> Vec<u8> {
+    let build = |key: usize| {
+        let mut w = Reply::new();
+        w.put_pod(
+            wire::tag::READ_HEAD,
+            &wire::ReadHead {
+                dataset: DATASET,
+                guard: unguarded(),
+            },
+        )
+        .unwrap();
+        w.put_pod_tail(
+            wire::tag::ADDRESS,
+            &wire::AddressRec { namespace: NS },
+            &vec![1u8; key],
+        )
+        .unwrap();
+        w.as_bytes().to_vec()
+    };
+    let base = build(0).len();
+    let bytes = build(len - base);
+    assert_eq!(bytes.len(), len);
+    bytes
+}
+
+#[test]
+fn a_request_over_the_ceiling_is_refused_before_decoding() {
+    let over = vec![0u8; REQUEST_MAX + 1];
+    let refusals = [
+        decode_read(&over).err().expect("a read over the ceiling"),
+        decode_scan(&over).err().expect("a scan over the ceiling"),
+        decode_commit(&over)
+            .err()
+            .expect("a commit over the ceiling"),
+    ];
+    for refusal in refusals {
+        assert_eq!(refusal.code(), refused::R_INVALID);
+        assert_eq!(refusal.text(), "request exceeds the input budget");
+    }
+    // Exactly the ceiling is not a size refusal: this valid read decodes.
+    let at = read_of_len(REQUEST_MAX);
+    assert_eq!(decode_read(&at).unwrap().addresses.len(), 1);
+    // An at-ceiling scan and commit that fail for another reason do not fail for size.
+    let at = vec![0u8; REQUEST_MAX];
+    for refusal in [decode_scan(&at).err(), decode_commit(&at).err()]
+        .into_iter()
+        .flatten()
+    {
+        assert_ne!(refusal.text(), "request exceeds the input budget");
+    }
+}
