@@ -97,3 +97,13 @@ fn strict_percent_decoding_refuses_malformed_escapes_and_non_utf8() {
         assert!(CredUrl::parse_postgres(text).is_err(), "{text:?}");
     }
 }
+
+#[test]
+fn redaction_covers_encoded_spellings_and_expanding_intermediate_outputs() {
+    let p = CredUrl::parse_postgres("host=db password='!é' password=x").unwrap();
+    assert_eq!(
+        p.redact_echo("!é %21%C3%A9 IcOp x eA== x"),
+        "<redacted> <redacted> <redacted> <redacted> <redacted> <redacted>"
+    );
+    assert_eq!(p.redact_echo("nothing sensitive"), "nothing sensitive");
+}

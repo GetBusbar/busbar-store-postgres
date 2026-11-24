@@ -68,3 +68,39 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         canonical,
     })
 }
+
+#[cfg(test)]
+mod custody_tests {
+    use super::parse;
+    use crate::secure::SecureVec;
+
+    #[test]
+    fn canonical_custody_preserves_original_url_and_duplicate_last_wins() {
+        let parsed = parse(br#"{"url":"host=old user=u password=first","z":1,"url":"  host=db user=u password='last'  ","a":false,"z":2}"#).unwrap();
+        assert_eq!(parsed.dropped, ["a", "z"]);
+        // This assertion also compiles against the former ordinary Vec owner.
+        let canonical = parsed.canonical.unwrap();
+        assert_eq!(
+            std::any::type_name_of_val(&canonical),
+            std::any::type_name::<SecureVec>()
+        );
+        assert_eq!(
+            canonical.as_slice(),
+            br#"{"url":"  host=db user=u password='last'  "}"#
+        );
+        assert!(parse(canonical.as_slice()).unwrap().canonical.is_none());
+    }
+
+    #[test]
+    fn duplicate_url_type_is_decided_by_last_value_and_errors_are_fixed() {
+        assert!(parse(br#"{"url":false,"url":"host=db user=u password=benign"}"#).is_ok());
+        let error = parse(br#"{"url":"host=db user=u password=benign","url":false}"#)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "invalid postgres plugin config: url: invalid type, expected a string"
+        );
+        assert!(parse(br#"{"url":"host=db user=u password=benign","x":"#).is_err());
+    }
+}

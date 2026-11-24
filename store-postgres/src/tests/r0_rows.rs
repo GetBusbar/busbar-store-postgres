@@ -139,3 +139,30 @@ fn r0_rows_round_trip_totals_exact() {
     assert_eq!(copied, want, "every counter column's total, exactly");
     assert_eq!(copied, [i128::from(i64::MAX) + 11, 2, 10, 17]);
 }
+
+/// Native failures keep the same ABI classification through migration as through native open.
+#[test]
+fn native_creation_failures_keep_their_fail_codes() {
+    use busbar_plugin_abi::fail::{failed, refused};
+
+    use crate::native::Failure;
+
+    for (failure, expected) in [
+        (Failure::Unavailable, failed::F_UNAVAILABLE),
+        (Failure::Corrupt, failed::F_INTERNAL),
+        (Failure::Overloaded, failed::F_LIMIT),
+        (Failure::Invalid("invalid request"), refused::R_INVALID),
+        (Failure::Version("unsupported format"), refused::R_VERSION),
+    ] {
+        let fail = match super::native_failed(failure) {
+            super::Stop::Host(fail) => fail,
+            super::Stop::Refuse(text) => super::fail_of(text),
+            _ => panic!("unexpected migration stop for {failure:?}"),
+        };
+        assert_eq!(fail.code(), expected, "{failure:?}");
+        assert_eq!(
+            fail.text(),
+            busbar_plugin_abi::fail::Fail::from(failure).text()
+        );
+    }
+}

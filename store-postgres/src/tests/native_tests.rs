@@ -276,3 +276,6 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
 
 #[path = "capacity_trace.rs"]
 mod capacity_trace;
+
+#[path = "scan_projection.rs"]
+mod scan_projection;

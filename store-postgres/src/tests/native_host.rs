@@ -11,8 +11,8 @@ use busbar_plugin_test::sockets::{Limits, Security, SocketTargets, TlsProfile, T
 use busbar_plugin_test::store::conformance as sdk;
 use busbar_plugin_test::store::{
     run_suite, Address, AttemptId, Candidate, CommitKey, Decision, Mutation, NamespaceId,
-    PersistenceBackend, PreparedCandidate, Scan, Secret, SelfFenced, StoreCase, StoreHarness,
-    CANDIDATE_VERSION,
+    PersistenceBackend, PreparedCandidate, Read, ReadResult, Scan, Secret, SelfFenced, StoreCase,
+    StoreHarness, CANDIDATE_VERSION,
 };
 use busbar_plugin_test::FakeNeeds;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,12 @@ const CASES: [&str; 10] = [
 /// The admitted store over the provisioned databases, and each case's settings bag. None: no
 /// databases are provisioned (never in CI).
 fn native() -> Option<(StoreHarness, BTreeMap<&'static str, Vec<u8>>)> {
+    native_with(&crate::PLUGIN)
+}
+
+pub(crate) fn native_with(
+    plugin: &'static busbar_plugin_abi::plugin::Plugin,
+) -> Option<(StoreHarness, BTreeMap<&'static str, Vec<u8>>)> {
     let Some(path) = std::env::var_os("BUSBAR_TEST_POSTGRES_CASES_FILE") else {
         assert!(
             std::env::var_os("CI").is_none(),
@@ -103,7 +109,7 @@ fn native() -> Option<(StoreHarness, BTreeMap<&'static str, Vec<u8>>)> {
     let needs = FakeNeeds::new()
         .with_sockets(targets)
         .expect("native postgres sockets do not overlap scripted connections");
-    let host = StoreHarness::admit(&crate::PLUGIN, needs).expect("the Store image admits");
+    let host = StoreHarness::admit(plugin, needs).expect("the Store image admits");
     Some((host, configs))
 }
 
@@ -240,7 +246,33 @@ fn scan_pages_and_range_deletes_answer_in_key_order_whatever_the_key_length() {
             };
             applied(b, 1, 0, keys.iter().map(put).collect()).await;
             // A second value for a key that exists: the upsert at the same address.
-            applied(b, 2, 1, vec![put(&keys[0])]).await;
+            let address = Address {
+                namespace: NS,
+                key: keys[0].clone(),
+            };
+            let replacement = b"replacement payload for the existing address".to_vec();
+            applied(
+                b,
+                2,
+                1,
+                vec![Mutation::Put {
+                    address: address.clone(),
+                    value: Secret::new(replacement.clone()),
+                }],
+            )
+            .await;
+            let read = b
+                .read(Arc::new(Read {
+                    dataset: b.info().dataset,
+                    addresses: vec![address],
+                    time: None,
+                }))
+                .await
+                .expect("read the upserted address");
+            let ReadResult::Values { values, .. } = read else {
+                panic!("an unguarded read returns values");
+            };
+            assert_eq!(values, vec![Some(Secret::new(replacement))]);
         }
         let with = |prefix: &[u8]| -> Vec<Vec<u8>> {
             keys.iter()
