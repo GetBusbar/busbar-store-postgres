@@ -141,7 +141,7 @@ impl CredUrl {
     /// `text` with every spelling of the password (raw, percent-encoded, base64) replaced by
     /// `<redacted>`: what a peer echoes of it never reaches a log or a refusal.
     pub(crate) fn redact_echo(&self, text: &str) -> String {
-        let mut spellings: Vec<Vec<u8>> = Vec::new();
+        let mut spellings: Vec<Bytes> = Vec::new();
         for secret in self
             .password
             .iter()
@@ -151,22 +151,28 @@ impl CredUrl {
             if secret.is_empty() {
                 continue;
             }
-            spellings.push(secret.to_vec());
-            spellings.push(
+            spellings.push(secret.clone());
+            let mut percent = SecureString::new();
+            use std::fmt::Write as _;
+            write!(
+                &mut percent,
+                "{}",
                 percent_encoding::percent_encode(secret, percent_encoding::NON_ALPHANUMERIC)
-                    .to_string()
-                    .into_bytes(),
-            );
-            spellings.push(
-                base64::engine::general_purpose::STANDARD
-                    .encode(&secret[..])
-                    .into_bytes(),
-            );
+            )
+            .expect("secure text formatting");
+            spellings.push(percent.into_bytes());
+            let mut encoded =
+                SecureVec::zeroed(base64::encoded_len(secret.len(), true).expect("base64 length"));
+            let len = base64::engine::general_purpose::STANDARD
+                .encode_slice(&secret[..], &mut encoded[..])
+                .expect("base64 output sized exactly");
+            encoded.truncate(len);
+            spellings.push(encoded);
         }
         // Longest first, so a spelling that contains another is replaced whole.
         spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        spellings.dedup();
-        let mut out = text.as_bytes().to_vec();
+        spellings.dedup_by(|a, b| a.as_slice() == b.as_slice());
+        let mut out = SecureVec::from(text.as_bytes());
         for spelling in &spellings {
             out = replace_all(&out, spelling, b"<redacted>");
         }
@@ -175,18 +181,18 @@ impl CredUrl {
 }
 
 /// Every occurrence of `needle` in `haystack` replaced by `with`.
-fn replace_all(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+fn replace_all(haystack: &[u8], needle: &[u8], with: &[u8]) -> SecureVec {
     if needle.is_empty() || haystack.len() < needle.len() {
-        return haystack.to_vec();
+        return SecureVec::from(haystack);
     }
-    let mut out = Vec::with_capacity(haystack.len());
+    let mut out = SecureVec::with_capacity(haystack.len()).expect("redaction allocation");
     let mut at = 0;
     while at < haystack.len() {
         if haystack[at..].starts_with(needle) {
             out.extend_from_slice(with);
             at += needle.len();
         } else {
-            out.push(haystack[at]);
+            out.push(haystack[at]).expect("redaction allocation");
             at += 1;
         }
     }

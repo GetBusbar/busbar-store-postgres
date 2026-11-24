@@ -252,7 +252,23 @@ const RECORD: &str = "UPDATE busbar_persistence_v4.slots SET seq=$3,fp=$4,verdic
 const CLOSE_SLOTS: &str = "DELETE FROM busbar_persistence_v4.slots WHERE writer=$1";
 // A page starts at the head of the key it continues after ($2, else the prefix's) and reads the
 // index in order; ordering by head then key is key order, and a head is its whole key up to 1024 bytes.
-const SCAN: &str = "SELECT key,value FROM busbar_persistence_v4.records WHERE namespace=$1 AND substr(key, 1, 1024)>=$2 AND substr(key, 1, 1024)<=$3 AND substring(key FROM 1 FOR octet_length($4::bytea))=$4 AND ($5::bool=false OR key>$6) ORDER BY substr(key, 1, 1024), key LIMIT $7";
+// Limit candidates before computing byte totals. Keep one masked sentinel for either bound;
+// no rejected key or value reaches the client's buffered result.
+const SCAN: &str = "SELECT CASE WHEN fits THEN key END, CASE WHEN fits THEN value END FROM (
+    SELECT key,value, position<$7 AND total<=$8::text::numeric AS fits, total-size AS previous
+    FROM (
+        SELECT key,value, row_number() OVER ordered AS position,
+            sum(size) OVER ordered AS total, size
+        FROM (
+            SELECT key,value, octet_length(key)::bigint+octet_length(value)::bigint AS size
+            FROM busbar_persistence_v4.records
+            WHERE namespace=$1 AND substr(key, 1, 1024)>=$2 AND substr(key, 1, 1024)<=$3
+                AND substring(key FROM 1 FOR octet_length($4::bytea))=$4 AND ($5::bool=false OR key>$6)
+            ORDER BY substr(key, 1, 1024), key LIMIT $7
+        ) candidates
+        WINDOW ordered AS (ORDER BY substr(key, 1, 1024), key ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    ) totals
+) page WHERE previous<=$8::text::numeric ORDER BY substr(key, 1, 1024), key";
 const COMMIT: &str = "COMMIT";
 
 /// The part of a key stored in the scan index.
@@ -320,6 +336,7 @@ enum Q<'a> {
         resume: bool,
         after: &'a [u8],
         limit: i64,
+        max_bytes: usize,
     },
     /// An upsert of a record's value ([`PUT`]).
     Put(At<'a>, &'a [u8]),
@@ -355,7 +372,7 @@ impl Params for Q<'_> {
             Self::Put(..) | Self::Advance(..) => 4,
             Self::DeleteRange(..) => 5,
             Self::Record { .. } => 6,
-            Self::Scan { .. } => 7,
+            Self::Scan { .. } => 8,
         }
     }
     fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted {
@@ -382,7 +399,11 @@ impl Params for Q<'_> {
             (Self::Scan { prefix, .. }, 3) => to(&prefix),
             (Self::Scan { resume, .. }, 4) => to(&resume),
             (Self::Scan { after, .. }, 5) => to(&after),
-            (Self::Scan { limit, .. }, _) => to(&limit),
+            (Self::Scan { limit, .. }, 6) => to(&limit),
+            (Self::Scan { max_bytes, .. }, _) => {
+                let (text, n) = length_text(&max_bytes)?;
+                to(&std::str::from_utf8(&text[..n])?)
+            }
             (Self::DeleteRange(namespace, _, _), 0) => to(&&namespace[..]),
             (Self::DeleteRange(_, prefix, _), 1) => to(&key_head(prefix)),
             (Self::DeleteRange(_, prefix, _), 2) => to(&&upper_head(prefix)[..]),
@@ -831,6 +852,7 @@ pub(crate) async fn scan(
         resume: r.after.is_some(),
         after,
         limit: i64::try_from(r.max_rows.saturating_add(1)).unwrap_or(i64::MAX),
+        max_bytes: r.max_bytes,
     };
     let mut tx = begin(
         s,
@@ -849,12 +871,27 @@ pub(crate) async fn scan(
     let mut used = 0usize;
     for _ in 0..count {
         let row = tx.row().ok_or(Failure::Unavailable)?;
-        let key: &[u8] = row.try_get(0).map_err(db)?;
-        let value: &[u8] = row.try_get(1).map_err(db)?;
+        // Stored keys are NOT NULL; SQL masks both columns on the single overrun sentinel.
+        let key: Option<&[u8]> = row.try_get(0).map_err(db)?;
+        let value: Option<&[u8]> = row.try_get(1).map_err(db)?;
+        let (key, value) = match (key, value) {
+            (Some(key), Some(value)) => (key, value),
+            (None, None) => {
+                if rows.is_empty() {
+                    return Err(Failure::Invalid(
+                        "one row is larger than the scan's max_bytes, so no page can hold it",
+                    ));
+                }
+                more = true;
+                break;
+            }
+            _ => return Err(Failure::Corrupt),
+        };
         let size = key
             .len()
             .checked_add(value.len())
             .ok_or(Failure::Overloaded)?;
+        // Also enforce the public page bounds independently of the SQL projection.
         if rows.len() == r.max_rows || used.checked_add(size).is_none_or(|n| n > r.max_bytes) {
             if rows.is_empty() {
                 return Err(Failure::Invalid(

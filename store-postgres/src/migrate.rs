@@ -448,9 +448,7 @@ fn stub(s: &str) -> String {
 }
 
 fn native_failed(f: crate::native::Failure) -> Stop {
-    Stop::Refuse(format!(
-        "UNKNOWN: postgres store: the native store could not be created ({f:?}); nothing was written"
-    ))
+    Stop::Host(f.into())
 }
 
 /// Fresh (r21): the native store, its marker bound to S, and the stub; one transaction.
@@ -716,10 +714,12 @@ pub(crate) fn head_row(
 /// The legacy tables in S: every 1.5.5 relation no core-kind spec reads, other than the bookkeeping. A table
 /// without a primary key has no stable row identity and is refused.
 async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
-    let sql = "SELECT a.attname::text, t.typname::text, coalesce(array_position(i.indkey::int2[], \
-               a.attnum), 0)::int8 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = \
+    let sql = "SELECT a.attname::text, t.typname::text, coalesce(k.position, 0)::int8 \
+               FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = \
                a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t \
                ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary \
+               LEFT JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) \
+               ON k.attnum = a.attnum AND k.position <= i.indnkeyatts \
                WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.attisdropped \
                ORDER BY a.attnum";
     let mut out = Vec::new();
@@ -959,10 +959,12 @@ async fn copy_legacy(
     }
 }
 
+/// The count and summed SHA-256 digest are order independent. Every import row has a unique
+/// 32-byte locator, so its primary key can serve as a cursor starting after the empty byte string.
 fn verification_page_sql(page: usize) -> String {
     format!(
-        "SELECT key, value FROM busbar_persistence_v4.records WHERE namespace = \
-                          $1 AND key > $2 ORDER BY key LIMIT {page}"
+        "SELECT locator, key, value FROM busbar_persistence_v4.records WHERE namespace = \
+                          $1 AND locator > $2 ORDER BY locator LIMIT {page}"
     )
 }
 
@@ -997,8 +999,8 @@ async fn verify(
     loop {
         let page = c.query(&sql, &[&&IMPORT_NS[..], &after]).await?;
         for row in page {
-            let key: &[u8] = row.try_get(0)?;
-            let value: &[u8] = row.try_get(1)?;
+            let key: &[u8] = row.try_get(1)?;
+            let value: &[u8] = row.try_get(2)?;
             let t = usize::from(cells::tag_of(key).unwrap_or(0));
             if t == usize::from(table::HEAD) {
                 heads += 1;

@@ -27,7 +27,8 @@ base64 = { workspace = true }
 stringprep = { workspace = true }
 unicode-normalization = { workspace = true }
 # The settings bag is JSON; `open` reads and canonicalizes it.
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde = { workspace = true }
 # Credentials and what a peer echoes of them are wiped when dropped.
 zeroize = { workspace = true }
 # The Postgres frontend protocol WITHOUT a socket (busbar THE DESIGN: the store reaches its server only

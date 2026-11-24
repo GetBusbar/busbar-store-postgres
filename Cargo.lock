@@ -655,6 +655,7 @@ dependencies = [
  "foldhash",
  "jsonschema",
  "percent-encoding",
+ "serde",
  "serde_json",
  "stringprep",
  "unicode-normalization",

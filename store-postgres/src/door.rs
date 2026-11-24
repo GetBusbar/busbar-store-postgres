@@ -34,7 +34,7 @@ pub struct PostgresStore {
     store: ConnectionSettings,
     info: Info,
     /// The canonical bag `open` converted an older one to; `settled` states it back to core.
-    canonical: Option<Vec<u8>>,
+    canonical: Option<crate::secure::SecureVec>,
 }
 
 /// The refusal of a settings bag that does not parse.
