@@ -31,7 +31,7 @@ fn the_builtin_table_is_ascending_and_names_the_named_types() {
 
 #[test]
 fn parameters_encode_as_binary_values_of_their_type() {
-    let mut out = BytesMut::new();
+    let mut out = SecureVec::new();
     assert!(matches!(
         7_i64.to_sql_checked(&Type::INT8, &mut out),
         Ok(IsNull::No)
@@ -57,7 +57,7 @@ fn parameters_encode_as_binary_values_of_their_type() {
 
 #[test]
 fn a_bytea_array_parameter_is_one_dimension_of_bytea_elements() {
-    let mut out = BytesMut::new();
+    let mut out = SecureVec::new();
     let values: Vec<Vec<u8>> = vec![b"x".to_vec(), Vec::new()];
     assert!(matches!(
         values.to_sql_checked(&Type::from_oid(1001), &mut out),
@@ -77,7 +77,7 @@ fn a_bytea_array_parameter_is_one_dimension_of_bytea_elements() {
 
 #[test]
 fn a_parameter_of_the_wrong_type_is_refused_by_name() {
-    let mut out = BytesMut::new();
+    let mut out = SecureVec::new();
     let e = match 7_i64.to_sql_checked(&Type::TEXT, &mut out) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("an int8 value is not text"),

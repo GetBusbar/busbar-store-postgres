@@ -817,7 +817,7 @@ fn bind_measurement_matches_the_outgoing_encoder_including_every_length_word() {
             types: vec![Type::BYTEA, Type::INT8, Type::TEXT],
             columns: Arc::new([]),
         };
-        let mut encoded = BytesMut::new();
+        let mut encoded = SecureVec::new();
         super::encode_bind(&stmt, params, &mut encoded).unwrap();
         let length = i32::from_be_bytes(encoded[1..5].try_into().unwrap()) as usize;
         assert_eq!(
@@ -855,7 +855,7 @@ fn bind_parameter_count_boundary_is_the_actual_frontend_encoder_boundary() {
             types: vec![Type::BYTEA; count],
             columns: Arc::new([]),
         };
-        let mut encoded = BytesMut::new();
+        let mut encoded = SecureVec::new();
         assert_eq!(
             super::encode_bind(&stmt, params.as_slice(), &mut encoded).is_ok(),
             count == u16::MAX as usize

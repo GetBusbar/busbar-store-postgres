@@ -18,7 +18,13 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
-use bytes::{BufMut, BytesMut};
+use crate::secure::SecureVec;
+
+/// Append without discarding allocation failure at fallible encoding boundaries.
+pub(crate) fn append(out: &mut SecureVec, bytes: &[u8]) -> io::Result<()> {
+    out.extend(bytes)
+        .map_err(|e| io::Error::other(e.to_string()))
+}
 
 /// A conversion's failure.
 pub type BoxError = Box<dyn Error + Sync + Send>;
@@ -135,13 +141,13 @@ pub enum IsNull {
 }
 
 /// One value as a length word (`-1`: NULL) and its bytes.
-pub(crate) fn write_nullable<F, E>(serializer: F, buf: &mut BytesMut) -> Result<(), E>
+pub(crate) fn write_nullable<F, E>(serializer: F, buf: &mut SecureVec) -> Result<(), E>
 where
-    F: FnOnce(&mut BytesMut) -> Result<IsNull, E>,
+    F: FnOnce(&mut SecureVec) -> Result<IsNull, E>,
     E: From<io::Error>,
 {
     let base = buf.len();
-    buf.put_i32(0);
+    append(buf, &0_i32.to_be_bytes())?;
     let size = match serializer(buf)? {
         IsNull::No => i32::try_from(buf.len() - base - 4).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "value too large to transmit")
@@ -155,7 +161,7 @@ where
 /// A value a statement's parameter can be written from.
 pub trait ToSql: fmt::Debug {
     /// Write the value's binary encoding as `ty` (which [`ToSql::accepts`]).
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError>
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError>
     where
         Self: Sized;
 
@@ -165,10 +171,10 @@ pub trait ToSql: fmt::Debug {
         Self: Sized;
 
     /// [`ToSql::to_sql`], refused when `ty` does not take the value.
-    fn to_sql_checked(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError>;
+    fn to_sql_checked(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError>;
 }
 
-fn checked<T: ToSql>(value: &T, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+fn checked<T: ToSql>(value: &T, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
     if !T::accepts(ty) {
         return Err(Box::new(WrongType {
             postgres: *ty,
@@ -180,14 +186,14 @@ fn checked<T: ToSql>(value: &T, ty: &Type, out: &mut BytesMut) -> Result<IsNull,
 
 macro_rules! to_sql_checked {
     () => {
-        fn to_sql_checked(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+        fn to_sql_checked(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
             checked(self, ty, out)
         }
     };
 }
 
 impl<T: ToSql> ToSql for &T {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         (*self).to_sql(ty, out)
     }
 
@@ -199,7 +205,7 @@ impl<T: ToSql> ToSql for &T {
 }
 
 impl<T: ToSql> ToSql for Option<T> {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         match self {
             Some(value) => value.to_sql(ty, out),
             None => Ok(IsNull::Yes),
@@ -215,7 +221,7 @@ impl<T: ToSql> ToSql for Option<T> {
 
 /// A one-dimensional array (lower bound 1) of `ty`'s element type.
 impl<T: ToSql> ToSql for &[T] {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         let Some(member) = ty.member() else {
             return Err(Box::new(WrongType {
                 postgres: *ty,
@@ -223,12 +229,12 @@ impl<T: ToSql> ToSql for &[T] {
             }));
         };
         let len = i32::try_from(self.len()).map_err(|_| "value too large to transmit")?;
-        out.put_i32(1);
+        append(out, &1_i32.to_be_bytes())?;
         let flags = out.len();
-        out.put_i32(0);
-        out.put_u32(ty.member);
-        out.put_i32(len);
-        out.put_i32(1);
+        append(out, &0_i32.to_be_bytes())?;
+        append(out, &ty.member.to_be_bytes())?;
+        append(out, &len.to_be_bytes())?;
+        append(out, &1_i32.to_be_bytes())?;
         let mut has_nulls = false;
         for element in self.iter() {
             write_nullable(
@@ -252,7 +258,7 @@ impl<T: ToSql> ToSql for &[T] {
 }
 
 impl<T: ToSql> ToSql for Vec<T> {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         <&[T] as ToSql>::to_sql(&&**self, ty, out)
     }
 
@@ -264,8 +270,8 @@ impl<T: ToSql> ToSql for Vec<T> {
 }
 
 impl ToSql for &[u8] {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-        out.put_slice(self);
+    fn to_sql(&self, _: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
+        append(out, self)?;
         Ok(IsNull::No)
     }
 
@@ -277,7 +283,7 @@ impl ToSql for &[u8] {
 }
 
 impl ToSql for Vec<u8> {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         <&[u8] as ToSql>::to_sql(&&**self, ty, out)
     }
 
@@ -289,8 +295,8 @@ impl ToSql for Vec<u8> {
 }
 
 impl ToSql for &str {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-        out.put_slice(self.as_bytes());
+    fn to_sql(&self, _: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
+        append(out, self.as_bytes())?;
         Ok(IsNull::No)
     }
 
@@ -302,7 +308,7 @@ impl ToSql for &str {
 }
 
 impl ToSql for String {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         <&str as ToSql>::to_sql(&&**self, ty, out)
     }
 
@@ -314,8 +320,8 @@ impl ToSql for String {
 }
 
 impl ToSql for bool {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-        out.put_u8(u8::from(*self));
+    fn to_sql(&self, _: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
+        append(out, &[u8::from(*self)])?;
         Ok(IsNull::No)
     }
 
@@ -327,10 +333,10 @@ impl ToSql for bool {
 }
 
 macro_rules! integer_to_sql {
-    ($t:ty, $put:ident, $expected:ident) => {
+    ($t:ty, $expected:ident) => {
         impl ToSql for $t {
-            fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-                out.$put(*self);
+            fn to_sql(&self, _: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
+                append(out, &self.to_be_bytes())?;
                 Ok(IsNull::No)
             }
 
@@ -343,9 +349,9 @@ macro_rules! integer_to_sql {
     };
 }
 
-integer_to_sql!(i16, put_i16, INT2);
-integer_to_sql!(i32, put_i32, INT4);
-integer_to_sql!(i64, put_i64, INT8);
+integer_to_sql!(i16, INT2);
+integer_to_sql!(i32, INT4);
+integer_to_sql!(i64, INT8);
 
 /// A value a result column can be read as.
 pub trait FromSql<'a>: Sized {

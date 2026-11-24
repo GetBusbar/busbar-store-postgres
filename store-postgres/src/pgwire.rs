@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::pgtypes::{FromSql, IsNull, ToSql, Type};
 use backend::{DataRowBody, ErrorResponseBody, Message};
+#[cfg(test)]
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 
@@ -813,7 +814,7 @@ impl Client {
 
     async fn handshake(&mut self, cfg: &Config, endpoint: &Endpoint) -> Result<(), Error> {
         if cfg.ssl != SslMode::Plain && !endpoint.unix {
-            let mut out = BytesMut::new();
+            let mut out = SecureVec::new();
             frontend::ssl_request(&mut out);
             self.send(&out).await?;
             let answer = self.read_byte().await?;
@@ -873,7 +874,7 @@ impl Client {
                 cfg.application_name.as_deref().unwrap_or(APPLICATION_NAME),
             )),
         ];
-        let mut out = BytesMut::new();
+        let mut out = SecureVec::new();
         frontend::startup_message(params.iter().flatten().copied(), &mut out).map_err(parse_err)?;
         self.send(&out).await?;
         let password = || {
@@ -926,7 +927,7 @@ impl Client {
                     let first = std::str::from_utf8(&client_first)
                         .map_err(|_| auth_err("malformed SCRAM nonce"))?;
                     let first_bare = &first[3..];
-                    let mut out = BytesMut::new();
+                    let mut out = SecureVec::new();
                     frontend::sasl_initial_response(SCRAM_SHA_256, first.as_bytes(), &mut out)
                         .map_err(parse_err)?;
                     self.send(&out).await?;
@@ -1076,7 +1077,7 @@ impl Client {
     }
 
     async fn simple(&mut self, sql: &str) -> Result<(), Error> {
-        let mut out = BytesMut::new();
+        let mut out = SecureVec::new();
         frontend::query(sql, &mut out).map_err(parse_err)?;
         self.send(&out).await?;
         self.read_simple().await
@@ -1340,11 +1341,9 @@ impl Client {
             if base > 0 && out.0.len() > PIPELINE_BYTES {
                 // Over the bound with this statement: send the batch before it, then start the
                 // next batch with it.
-                let tail = Outgoing(out.0.split_off(base));
-                if !self.flush_pipeline(&mut out, s).await {
+                if !self.flush_pipeline_prefix(&mut out, base, s).await {
                     return;
                 }
-                out = tail;
             }
             s.sent.push((sql, prepared));
         }
@@ -1354,15 +1353,26 @@ impl Client {
     /// Send the batch in `out` and read its answers onto `s`. `false`: the connection failed (its
     /// later answers are not read; the session is no longer whole).
     async fn flush_pipeline(&mut self, out: &mut Outgoing, s: &mut Scratch) -> bool {
+        let bytes = out.0.len();
+        self.flush_pipeline_prefix(out, bytes, s).await
+    }
+
+    /// Send and consume only the prefix belonging to the pending batch; retain the next statement.
+    async fn flush_pipeline_prefix(
+        &mut self,
+        out: &mut Outgoing,
+        bytes: usize,
+        s: &mut Scratch,
+    ) -> bool {
         if s.sent.is_empty() {
             return true;
         }
-        if let Err(e) = self.send(&out.0[..]).await {
+        if let Err(e) = self.send(&out.0[..bytes]).await {
             s.sent.clear();
             s.answers.push_back(Err(e));
             return false;
         }
-        out.cut(0);
+        out.0.consume(bytes);
         for (sql, prepared) in s.sent.drain(..) {
             // Until this answer's `ReadyForQuery`, the session is not at rest: more is owed.
             self.at_ready = false;
@@ -1547,21 +1557,12 @@ impl<Q: Query> Query for Led<Q> {
 /// only in wiping storage, so what is cut from this buffer, and what is left in it when it
 /// drops, is wiped first.
 #[derive(Default)]
-struct Outgoing(BytesMut);
+struct Outgoing(SecureVec);
 
 impl Outgoing {
     /// Wipe and drop everything from `at` on.
     fn cut(&mut self, at: usize) {
-        let tail = &mut self.0[at..];
-        tail.fill(0);
-        std::hint::black_box(&*tail);
         self.0.truncate(at);
-    }
-}
-
-impl Drop for Outgoing {
-    fn drop(&mut self) {
-        self.cut(0);
     }
 }
 
@@ -1586,7 +1587,7 @@ pub(crate) fn bind_length(name: usize, lengths: &[usize]) -> Option<usize> {
 fn encode_bind<P: Params + ?Sized>(
     stmt: &Statement,
     params: &P,
-    out: &mut BytesMut,
+    out: &mut SecureVec,
 ) -> Result<(), Error> {
     let types = &stmt.types;
     let count = params.count();

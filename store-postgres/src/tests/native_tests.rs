@@ -224,7 +224,7 @@ fn the_slot_row_a_replay_answers_is_the_recorded_verdict_at_its_original_time() 
 #[test]
 fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
     use crate::pgtypes::Type;
-    use bytes::BytesMut;
+    use crate::secure::SecureVec;
 
     let namespace = [5; 16];
     let key = b"a-key";
@@ -261,7 +261,7 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
         };
         assert_eq!(sql, actual_sql);
         for (k, expected) in lengths[..count].iter().enumerate() {
-            let mut bytes = BytesMut::new();
+            let mut bytes = SecureVec::new();
             let ty = if sql == DELETE_RANGE && k == 4 {
                 Type::TEXT
             } else {

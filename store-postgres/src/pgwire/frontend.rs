@@ -10,9 +10,9 @@
 use std::error::Error;
 use std::io;
 
-use bytes::{BufMut, BytesMut};
+use crate::secure::SecureVec;
 
-use crate::pgtypes::{write_nullable, IsNull};
+use crate::pgtypes::{append, write_nullable, IsNull};
 
 fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "value too large to transmit")
@@ -20,13 +20,13 @@ fn too_large() -> io::Error {
 
 /// Write a length word, then what `f` writes, then fill the word in with what it counts (itself
 /// and the body).
-fn write_body<F, E>(buf: &mut BytesMut, f: F) -> Result<(), E>
+fn write_body<F, E>(buf: &mut SecureVec, f: F) -> Result<(), E>
 where
-    F: FnOnce(&mut BytesMut) -> Result<(), E>,
+    F: FnOnce(&mut SecureVec) -> Result<(), E>,
     E: From<io::Error>,
 {
     let base = buf.len();
-    buf.put_i32(0);
+    append(buf, &0_i32.to_be_bytes())?;
     f(buf)?;
     let size = i32::try_from(buf.len() - base).map_err(|_| too_large())?;
     buf[base..base + 4].copy_from_slice(&size.to_be_bytes());
@@ -34,32 +34,32 @@ where
 }
 
 /// A message with no body: its tag and a length word of 4.
-fn empty(tag: u8, buf: &mut BytesMut) {
-    buf.put_u8(tag);
-    buf.put_i32(4);
+fn empty(tag: u8, buf: &mut SecureVec) {
+    buf.extend_from_slice(&[tag]);
+    buf.extend_from_slice(&4_i32.to_be_bytes());
 }
 
-fn write_cstr(s: &[u8], buf: &mut BytesMut) -> io::Result<()> {
+fn write_cstr(s: &[u8], buf: &mut SecureVec) -> io::Result<()> {
     if s.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "string contains embedded null",
         ));
     }
-    buf.put_slice(s);
-    buf.put_u8(0);
+    append(buf, s)?;
+    append(buf, &[0])?;
     Ok(())
 }
 
 /// A u16 count, then each item as `serializer` writes it.
-fn write_counted<I, T, F, E>(items: I, mut serializer: F, buf: &mut BytesMut) -> Result<(), E>
+fn write_counted<I, T, F, E>(items: I, mut serializer: F, buf: &mut SecureVec) -> Result<(), E>
 where
     I: IntoIterator<Item = T>,
-    F: FnMut(T, &mut BytesMut) -> Result<(), E>,
+    F: FnMut(T, &mut SecureVec) -> Result<(), E>,
     E: From<io::Error>,
 {
     let base = buf.len();
-    buf.put_u16(0);
+    append(buf, &0_u16.to_be_bytes())?;
     let mut count = 0usize;
     for item in items {
         serializer(item, buf)?;
@@ -97,22 +97,22 @@ pub(crate) fn bind<I, J, F, T, K>(
     values: J,
     mut serializer: F,
     result_formats: K,
-    buf: &mut BytesMut,
+    buf: &mut SecureVec,
 ) -> Result<(), BindError>
 where
     I: IntoIterator<Item = i16>,
     J: IntoIterator<Item = T>,
-    F: FnMut(T, &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>>,
+    F: FnMut(T, &mut SecureVec) -> Result<IsNull, Box<dyn Error + Sync + Send>>,
     K: IntoIterator<Item = i16>,
 {
-    buf.put_u8(b'B');
+    append(buf, &[b'B'])?;
     write_body(buf, |buf| {
         write_cstr(portal.as_bytes(), buf)?;
         write_cstr(statement.as_bytes(), buf)?;
         write_counted(
             formats,
             |f, buf| {
-                buf.put_i16(f);
+                append(buf, &f.to_be_bytes())?;
                 Ok::<_, io::Error>(())
             },
             buf,
@@ -125,7 +125,7 @@ where
         write_counted(
             result_formats,
             |f, buf| {
-                buf.put_i16(f);
+                append(buf, &f.to_be_bytes())?;
                 Ok::<_, io::Error>(())
             },
             buf,
@@ -135,29 +135,29 @@ where
 }
 
 /// `Close` of a statement (`S`) or portal (`P`).
-pub(crate) fn close(variant: u8, name: &str, buf: &mut BytesMut) -> io::Result<()> {
-    buf.put_u8(b'C');
+pub(crate) fn close(variant: u8, name: &str, buf: &mut SecureVec) -> io::Result<()> {
+    append(buf, &[b'C'])?;
     write_body(buf, |buf| {
-        buf.put_u8(variant);
+        append(buf, &[variant])?;
         write_cstr(name.as_bytes(), buf)
     })
 }
 
 /// `Describe` of a statement (`S`) or portal (`P`).
-pub(crate) fn describe(variant: u8, name: &str, buf: &mut BytesMut) -> io::Result<()> {
-    buf.put_u8(b'D');
+pub(crate) fn describe(variant: u8, name: &str, buf: &mut SecureVec) -> io::Result<()> {
+    append(buf, &[b'D'])?;
     write_body(buf, |buf| {
-        buf.put_u8(variant);
+        append(buf, &[variant])?;
         write_cstr(name.as_bytes(), buf)
     })
 }
 
 /// `Execute` of a portal, at most `max_rows` rows (0: all).
-pub(crate) fn execute(portal: &str, max_rows: i32, buf: &mut BytesMut) -> io::Result<()> {
-    buf.put_u8(b'E');
+pub(crate) fn execute(portal: &str, max_rows: i32, buf: &mut SecureVec) -> io::Result<()> {
+    append(buf, &[b'E'])?;
     write_body(buf, |buf| {
         write_cstr(portal.as_bytes(), buf)?;
-        buf.put_i32(max_rows);
+        append(buf, &max_rows.to_be_bytes())?;
         Ok(())
     })
 }
@@ -167,19 +167,19 @@ pub(crate) fn parse<I>(
     name: &str,
     query: &str,
     param_types: I,
-    buf: &mut BytesMut,
+    buf: &mut SecureVec,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = u32>,
 {
-    buf.put_u8(b'P');
+    append(buf, &[b'P'])?;
     write_body(buf, |buf| {
         write_cstr(name.as_bytes(), buf)?;
         write_cstr(query.as_bytes(), buf)?;
         write_counted(
             param_types,
             |t, buf| {
-                buf.put_u32(t);
+                append(buf, &t.to_be_bytes())?;
                 Ok::<_, io::Error>(())
             },
             buf,
@@ -188,8 +188,8 @@ where
 }
 
 /// `Query`: a simple query.
-pub(crate) fn query(query: &str, buf: &mut BytesMut) -> io::Result<()> {
-    buf.put_u8(b'Q');
+pub(crate) fn query(query: &str, buf: &mut SecureVec) -> io::Result<()> {
+    append(buf, &[b'Q'])?;
     write_body(buf, |buf| write_cstr(query.as_bytes(), buf))
 }
 
@@ -198,40 +198,43 @@ pub(crate) fn query(query: &str, buf: &mut BytesMut) -> io::Result<()> {
 pub(crate) fn sasl_initial_response(
     mechanism: &str,
     data: &[u8],
-    buf: &mut BytesMut,
+    buf: &mut SecureVec,
 ) -> io::Result<()> {
-    buf.put_u8(b'p');
+    append(buf, &[b'p'])?;
     write_body(buf, |buf| {
         write_cstr(mechanism.as_bytes(), buf)?;
-        buf.put_i32(i32::try_from(data.len()).map_err(|_| too_large())?);
-        buf.put_slice(data);
+        append(
+            buf,
+            &(i32::try_from(data.len()).map_err(|_| too_large())?).to_be_bytes(),
+        )?;
+        append(buf, data)?;
         Ok(())
     })
 }
 
 /// `SSLRequest`.
-pub(crate) fn ssl_request(buf: &mut BytesMut) {
-    buf.put_i32(8);
-    buf.put_i32(80_877_103);
+pub(crate) fn ssl_request(buf: &mut SecureVec) {
+    buf.extend_from_slice(&8_i32.to_be_bytes());
+    buf.extend_from_slice(&80_877_103_i32.to_be_bytes());
 }
 
 /// `StartupMessage`: protocol 3.0, then each parameter's name and value.
-pub(crate) fn startup_message<'a, I>(parameters: I, buf: &mut BytesMut) -> io::Result<()>
+pub(crate) fn startup_message<'a, I>(parameters: I, buf: &mut SecureVec) -> io::Result<()>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
     write_body(buf, |buf| {
-        buf.put_i32(0x00_03_00_00);
+        append(buf, &0x00_03_00_00_i32.to_be_bytes())?;
         for (key, value) in parameters {
             write_cstr(key.as_bytes(), buf)?;
             write_cstr(value.as_bytes(), buf)?;
         }
-        buf.put_u8(0);
+        append(buf, &[0])?;
         Ok(())
     })
 }
 
 /// `Sync`.
-pub(crate) fn sync(buf: &mut BytesMut) {
+pub(crate) fn sync(buf: &mut SecureVec) {
     empty(b'S', buf);
 }
