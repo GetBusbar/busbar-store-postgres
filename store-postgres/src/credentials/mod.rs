@@ -82,13 +82,6 @@ pub(crate) use wire::pg_scram_nonce;
 
 type Bytes = SecureVec;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PasswordAt {
-    Userinfo,
-    Query(&'static str),
-    Keyword,
-}
-
 /// The password as the operator spelled it and as SASLprep prepared it, both wiped on drop.
 #[derive(Clone)]
 pub(crate) struct Password {
@@ -138,9 +131,6 @@ impl CredUrl {
     }
     pub(crate) fn public(&self) -> &str {
         &self.public
-    }
-    pub(crate) fn parsed(&self) -> Result<&str, &'static str> {
-        Ok(self.public())
     }
     pub(crate) fn password(&self) -> Option<&Password> {
         self.password.as_ref()
@@ -203,10 +193,10 @@ fn replace_all(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     out
 }
 
-fn captured(public: String, found: Option<(Bytes, PasswordAt)>, echoes: Vec<Bytes>) -> CredUrl {
+fn captured(public: String, found: Option<Bytes>, echoes: Vec<Bytes>) -> CredUrl {
     CredUrl {
         public,
-        password: found.map(|(bytes, _)| Password::capture(bytes)),
+        password: found.map(Password::capture),
         echoes,
         floor: RequireAuth::DEFAULT,
     }

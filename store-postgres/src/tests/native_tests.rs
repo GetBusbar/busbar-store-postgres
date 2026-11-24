@@ -170,7 +170,8 @@ fn a_prefixs_index_bounds_hold_every_key_with_it_and_no_other() {
     ];
     keys.push([b"a".as_slice(), &[0xff; KEY_HEAD + 3]].concat());
     for prefix in prefixes {
-        let (lower, upper) = head_bounds(prefix);
+        let lower = key_head(prefix);
+        let upper = upper_head(prefix);
         for key in &keys {
             let inside = lower <= &head(key)[..] && head(key)[..] <= upper[..];
             assert!(

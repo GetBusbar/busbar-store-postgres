@@ -116,7 +116,7 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
                     .and_then(|v| v.strip_suffix('\''))
                     .unwrap_or(raw_value);
                 remember(&mut echoes, raw_value, &value);
-                found = Some((value, PasswordAt::Keyword));
+                found = Some(value);
             } else {
                 if key == "require_auth" {
                     require_auth = Some(value.clone());
@@ -161,7 +161,7 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
         if let Some((user, pass)) = userinfo.split_once(':') {
             let b = strict(pass)?;
             remember(&mut echoes, pass, &b);
-            found = Some((b, PasswordAt::Userinfo));
+            found = Some(b);
             public.push_str(user);
         } else {
             public.push_str(userinfo);
@@ -183,7 +183,7 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
                 if &key[..] == b"password" {
                     let b = strict(value)?;
                     remember(&mut echoes, value, &b);
-                    found = Some((b, PasswordAt::Query("password")));
+                    found = Some(b);
                     continue;
                 }
                 if &key[..] == b"sslmode" {
