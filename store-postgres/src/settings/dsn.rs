@@ -30,8 +30,7 @@ impl Config {
 
     /// Parse only public connection text, after the SDK has captured every password spelling.
     pub(crate) fn captured(captured: CredUrl) -> Result<Self, Error> {
-        let public = captured.parsed().map_err(config_err)?.to_owned();
-        let s = public.as_str();
+        let s = captured.public();
         let mut pairs: Vec<(String, String)> = Vec::new();
         if let Some(rest) = s
             .strip_prefix("postgresql://")

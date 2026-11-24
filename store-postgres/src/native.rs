@@ -255,13 +255,17 @@ const CLOSE_SLOTS: &str = "DELETE FROM busbar_persistence_v4.slots WHERE writer=
 const SCAN: &str = "SELECT key,value FROM busbar_persistence_v4.records WHERE namespace=$1 AND substr(key, 1, 1024)>=$2 AND substr(key, 1, 1024)<=$3 AND substring(key FROM 1 FOR octet_length($4::bytea))=$4 AND ($5::bool=false OR key>$6) ORDER BY substr(key, 1, 1024), key LIMIT $7";
 const COMMIT: &str = "COMMIT";
 
-/// The scan index's bounds of `prefix`'s keys: the prefix's head, and that head filled out with
-/// 0xff. Every key with the prefix has a head between them, and no other key has.
-fn head_bounds(prefix: &[u8]) -> (&[u8], [u8; KEY_HEAD]) {
-    let head = &prefix[..prefix.len().min(KEY_HEAD)];
+/// The part of a key stored in the scan index.
+fn key_head(key: &[u8]) -> &[u8] {
+    &key[..key.len().min(KEY_HEAD)]
+}
+
+/// The greatest indexed head that can have this prefix.
+fn upper_head(prefix: &[u8]) -> [u8; KEY_HEAD] {
+    let head = key_head(prefix);
     let mut upper = [0xff; KEY_HEAD];
     upper[..head.len()].copy_from_slice(head);
-    (head, upper)
+    upper
 }
 
 /// The next answer of the op's last pipeline ([`crate::pgwire::Client::pipeline`]), as
@@ -374,14 +378,14 @@ impl Params for Q<'_> {
             (Self::SlotRow(_, slot) | Self::Placeholder(_, slot), _) => to(&slot),
             (Self::Scan { namespace, .. }, 0) => to(&namespace),
             (Self::Scan { lower, .. }, 1) => to(&lower),
-            (Self::Scan { prefix, .. }, 2) => to(&&head_bounds(prefix).1[..]),
+            (Self::Scan { prefix, .. }, 2) => to(&&upper_head(prefix)[..]),
             (Self::Scan { prefix, .. }, 3) => to(&prefix),
             (Self::Scan { resume, .. }, 4) => to(&resume),
             (Self::Scan { after, .. }, 5) => to(&after),
             (Self::Scan { limit, .. }, _) => to(&limit),
             (Self::DeleteRange(namespace, _, _), 0) => to(&&namespace[..]),
-            (Self::DeleteRange(_, prefix, _), 1) => to(&head_bounds(prefix).0),
-            (Self::DeleteRange(_, prefix, _), 2) => to(&&head_bounds(prefix).1[..]),
+            (Self::DeleteRange(_, prefix, _), 1) => to(&key_head(prefix)),
+            (Self::DeleteRange(_, prefix, _), 2) => to(&&upper_head(prefix)[..]),
             (Self::DeleteRange(_, prefix, _), 3) => to(&prefix),
             (Self::DeleteRange(_, _, length), _) => {
                 let (text, n) = length_text(&length)?;
@@ -814,7 +818,7 @@ pub(crate) async fn scan(
     }
     // One shared lock on the scanned namespace (N12), even for `GENERATION_NS`: its own generation never
     // changes (G2), so the page's statements cannot disagree.
-    let plan = plan_of(h, &[(r.namespace, false)])?;
+    let plan = [(namespace_lock(h, &r.namespace)?, false)];
     let generation_at = At::generation(h, &r.namespace)?;
     // The lock, the binding, the generation and the page: one round trip. The page is a read that
     // takes no lock, so one sent ahead of a stale answer changes nothing.
@@ -822,7 +826,7 @@ pub(crate) async fn scan(
     let after = r.after.as_deref().unwrap_or_default();
     let page_query = Q::Scan {
         namespace: &r.namespace[..],
-        lower: head_bounds(after.max(&r.prefix[..])).0,
+        lower: key_head(after.max(&r.prefix[..])),
         prefix: &r.prefix[..],
         resume: r.after.is_some(),
         after,
@@ -981,10 +985,9 @@ fn mutation_bind(m: &Mutation) -> Result<(&'static str, [usize; 5], usize), Fail
         _ if m.namespace == wire::SLOT_NS => (CLOSE_SLOTS, [16, 0, 0, 0, 0], 1),
         wire::MUTATION_DELETE_RANGE => {
             let (_, length) = length_text(&m.exact_length).map_err(|_| Failure::Unavailable)?;
-            let head = head_bounds(m.key.as_slice());
             (
                 DELETE_RANGE,
-                [16, head.0.len(), head.1.len(), m.key.len(), length],
+                [16, key_head(&m.key).len(), KEY_HEAD, m.key.len(), length],
                 5,
             )
         }

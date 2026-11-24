@@ -37,6 +37,9 @@ use std::fmt::Write as _;
 const MIGRATE_KEY: i64 = 0x6275_7362_6172_5f70;
 /// Rows per keyset page and per IMPORT insert.
 const PAGE: usize = 500;
+/// Start either schema migration with durable writes and a fresh snapshot per statement.
+const MIGRATION_BEGIN: &str =
+    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on";
 /// The nine relations of a 1.5.5 (store-postgres v1.0.6) store, each with the columns read here.
 const RELATIONS: [(&str, &str); 9] = [
     ("audit_log", "seq ts action resource outcome principal prev_hash hash"),
@@ -150,8 +153,7 @@ async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
         Arm::Fresh => true,
         Arm::Migrate => false,
     };
-    c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on")
-        .await?;
+    c.batch_execute(MIGRATION_BEGIN).await?;
     let done = if fresh {
         create_fresh(c, &schema, &db).await
     } else {
@@ -183,8 +185,7 @@ async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
 /// migration key (a peer that got there first leaves nothing to do). Format 3 read the whole
 /// records table for every scan page and range delete; its rows are unchanged.
 async fn index(c: &mut Client, h: &Host) -> Result<(), Stop> {
-    c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on")
-        .await?;
+    c.batch_execute(MIGRATION_BEGIN).await?;
     let done = async {
         take_key(c).await?;
         let facts: Vec<u8> = c
@@ -787,7 +788,9 @@ struct Tally {
 
 /// The order-independent digest of a set of rows: the wrapping sum of each row's sha256.
 fn add(h: &Host, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), Stop> {
-    let mut bytes = (key.len() as u64).to_le_bytes().to_vec();
+    let length = (key.len() as u64).to_le_bytes();
+    let mut bytes = Vec::with_capacity(length.len() + key.len() + value.len());
+    bytes.extend_from_slice(&length);
     bytes.extend_from_slice(key);
     bytes.extend_from_slice(value);
     let sum = sha256(h, &bytes)?;
@@ -812,7 +815,8 @@ fn sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], Stop> {
 
 /// A record's locator, as the native store computes it: sha256(namespace ‖ key).
 fn locator(h: &Host, key: &[u8]) -> Result<Vec<u8>, Stop> {
-    let mut bytes = IMPORT_NS.to_vec();
+    let mut bytes = Vec::with_capacity(IMPORT_NS.len() + key.len());
+    bytes.extend_from_slice(&IMPORT_NS);
     bytes.extend_from_slice(key);
     Ok(sha256(h, &bytes)?.to_vec())
 }
@@ -981,21 +985,16 @@ async fn verify(
         source[usize::from(table::ROW)] += rows;
     }
     let (mut back, mut heads) = (([0i64; TAGS], [0u64; 4]), 0i64);
+    let sql = format!(
+        "SELECT key, value FROM busbar_persistence_v4.records WHERE namespace = \
+                          $1 AND key > $2 ORDER BY key LIMIT {PAGE}"
+    );
     let mut after: Vec<u8> = Vec::new();
     loop {
-        let page = c
-            .query(
-                &format!(
-                    "SELECT key, value FROM busbar_persistence_v4.records WHERE namespace = \
-                          $1 AND key > $2 ORDER BY key LIMIT {PAGE}"
-                ),
-                &[&&IMPORT_NS[..], &after],
-            )
-            .await?
-            .iter()
-            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-            .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, PgError>>()?;
-        for (key, value) in &page {
+        let page = c.query(&sql, &[&&IMPORT_NS[..], &after]).await?;
+        for row in page {
+            let key: &[u8] = row.try_get(0)?;
+            let value: &[u8] = row.try_get(1)?;
             let t = usize::from(cells::tag_of(key).unwrap_or(0));
             if t == usize::from(table::HEAD) {
                 heads += 1;
@@ -1005,7 +1004,10 @@ async fn verify(
             add(out.h, &mut back.1, key, value)?;
         }
         match page.last() {
-            Some((key, _)) if page.len() == PAGE => after.clone_from(key),
+            Some(last) if page.len() == PAGE => {
+                after.clear();
+                after.extend_from_slice(last.try_get(0)?);
+            }
             _ => break,
         }
     }
