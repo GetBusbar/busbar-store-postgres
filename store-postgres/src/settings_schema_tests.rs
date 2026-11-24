@@ -52,3 +52,22 @@ fn settings_schema_marks_the_url_write_only_without_a_default() {
     assert_eq!(field["writeOnly"], true);
     assert!(field.get("default").is_none());
 }
+
+#[test]
+fn escaped_url_scalars_round_trip_through_canonical_settings() {
+    let bag = br#"{"extra":0,"u\u0072l":"host=db user=u password='A\u00e9\ud83d\ude03\u002fZ'"}"#;
+    let parsed = crate::settings::parse(bag).unwrap();
+    let canonical = parsed.canonical.unwrap();
+    let expected = "{\"url\":\"host=db user=u password='Aé😃/Z'\"}";
+    assert_eq!(canonical.as_slice(), expected.as_bytes());
+    for invalid in [
+        br#"{"url":"host=db user=u password='\udc00'"}"#.as_slice(),
+        br#"{"url":"host=db user=u password='\ud83d\u0041'"}"#,
+    ] {
+        let err = crate::settings::parse(invalid).err().unwrap();
+        assert_eq!(
+            err,
+            "invalid postgres plugin config: settings: the bag is not valid JSON"
+        );
+    }
+}

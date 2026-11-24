@@ -5,7 +5,10 @@
 //! store parses it once, at `open` and `check`. A busbar 1.5.5 bag carries no other key the store read, so any
 //! other key is dropped, reported, and the canonical bag is stated back (round 31, the bag rule).
 
+use crate::secure::{SecureString, SecureVec};
 use crate::ConnectionSettings;
+use serde::Deserialize;
+use std::collections::BTreeMap;
 
 pub(crate) mod dsn;
 
@@ -17,7 +20,7 @@ pub(crate) struct Parsed {
     /// The keys the bag carried that no 1.6.0 store reads: each reported once, then gone.
     pub(crate) dropped: Vec<String>,
     /// The canonical bag, when the bag held anything but `url`; `None` = it was canonical already.
-    pub(crate) canonical: Option<Vec<u8>>,
+    pub(crate) canonical: Option<SecureVec>,
 }
 
 pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
@@ -27,15 +30,18 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
     } else {
         bag
     };
-    let value: serde_json::Value = serde_json::from_slice(bag)
-        .map_err(|_| format!("{BAD}: settings: the bag is not valid JSON"))?;
-    let serde_json::Value::Object(map) = value else {
-        return Err(format!("{BAD}: settings: expected an object"));
-    };
+    // Replacing a duplicate URL or returning an error drops its wiping owner.
+    let map: BTreeMap<String, BagValue> = serde_json::from_slice(bag).map_err(|error| {
+        if error.is_data() && !bag.trim_ascii_start().starts_with(b"{") {
+            format!("{BAD}: settings: expected an object")
+        } else {
+            format!("{BAD}: settings: the bag is not valid JSON")
+        }
+    })?;
     let url = match map.get("url") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(text)) => Some(text.as_str()),
-        Some(_) => {
+        None | Some(BagValue::Null) => None,
+        Some(BagValue::Text(text)) => Some(text.as_str()),
+        Some(BagValue::Other) => {
             return Err(format!("{BAD}: url: invalid type, expected a string"));
         }
     };
@@ -51,14 +57,12 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
     let canonical = if dropped.is_empty() {
         None
     } else {
-        let mut kept = serde_json::Map::new();
-        if let Some(text) = map.get("url") {
-            kept.insert("url".to_owned(), text.clone());
-        }
-        Some(
-            serde_json::to_vec(&serde_json::Value::Object(kept))
-                .map_err(|_| format!("{BAD}: settings: the canonical bag could not be written"))?,
-        )
+        let mut out = SecureVec::new();
+        // Borrow the original spelling (including whitespace); never clone a JSON value.
+        let kept = BTreeMap::from([("url", url)]);
+        serde_json::to_writer(&mut out, &kept)
+            .map_err(|_| format!("{BAD}: settings: the canonical bag could not be written"))?;
+        Some(out)
     };
     let store =
         ConnectionSettings::captured(credentials).map_err(|e| format!("{BAD}: url: {e}"))?;
@@ -67,6 +71,76 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         dropped,
         canonical,
     })
+}
+
+// Non-string values need only be validated and classified, never retained.
+enum BagValue {
+    Null,
+    Text(SecureString),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for BagValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?.get();
+        if let Some(body) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return secure_json_string(body)
+                .map(BagValue::Text)
+                .ok_or_else(|| D::Error::custom("invalid JSON string"));
+        }
+        if raw == "null" {
+            return Ok(BagValue::Null);
+        }
+        // Validate nested strings and numbers with the same rules as the previous settings parser.
+        serde_json::from_str::<serde_json::Value>(raw).map_err(D::Error::custom)?;
+        Ok(BagValue::Other)
+    }
+}
+
+/// RawValue borrows the validated token. Decode into the wiping owner directly so serde_json's
+/// ordinary escape scratch never contains a decoded DSN. The token's UTF-8, quoting and escape
+/// syntax have been validated; surrogate pairs still require validation as Unicode scalar values.
+fn secure_json_string(mut raw: &str) -> Option<SecureString> {
+    let mut out = SecureString::with_capacity(raw.len());
+    while let Some((literal, escape)) = raw.split_once('\\') {
+        out.push_str(literal);
+        let (kind, rest) = escape.split_at_checked(1)?;
+        raw = rest;
+        let ch = match kind.as_bytes()[0] {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let high = hex_unit(&mut raw)?;
+                if (0xd800..0xdc00).contains(&high) {
+                    raw = raw.strip_prefix("\\u")?;
+                    let low = hex_unit(&mut raw)?;
+                    if !(0xdc00..0xe000).contains(&low) {
+                        return None;
+                    }
+                    char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00))?
+                } else {
+                    char::from_u32(high)?
+                }
+            }
+            _ => return None,
+        };
+        out.push(ch);
+    }
+    out.push_str(raw);
+    Some(out)
+}
+
+fn hex_unit(raw: &mut &str) -> Option<u32> {
+    let (hex, rest) = raw.split_at_checked(4)?;
+    *raw = rest;
+    u32::from_str_radix(hex, 16).ok()
 }
 
 #[cfg(test)]

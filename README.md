@@ -49,12 +49,12 @@ so removing these options can change connection failure detection or distributio
 There is no automatic equivalent conversion. Remove or replace them only after
 reviewing the fixed connector policy below; deployments requiring those behaviors
 must resolve that requirement before upgrading. This validation happens before
-connecting or changing the database. Supported TLS modes, explicit connection
-timeouts, and multi-host failover remain available.
+connecting or changing the database. Supported TLS modes and multi-host failover remain
+available. The host controls connection timeouts.
 
 The first open of this build converts a busbar 1.5.5 database in place, in
-one transaction (see [The 1.5.5 data step](#the-155-data-step) below). A
-database this build already converted costs one marker read. A marker from a
+one transaction (see [The 1.5.5 data step](#the-155-data-step) below). Opening a format-3 database adds the scan index in
+one transaction. A format-4 database costs one marker read. A marker from a
 newer build is refused, and so is a pre-release 1.6 format (physical version 1
 or 2). Tables owned by other applications are left untouched.
 
@@ -130,30 +130,29 @@ The store and migration logic lives in
 |---|---|---|---|
 | `url` | yes | — | A libpq connection string, URL (`postgres://user:pass@host:5432/busbar?sslmode=require`) or keyword form (`host=... user=... password=... dbname=...`). Connections go through busbar's connector. See the lists below. |
 
-The only setting is `url`; every refusal starts
-`invalid postgres plugin config: `. Any other top-level key is refused,
-a non-null settings value that is not a JSON object is refused
-naming its type (null is treated as missing settings), a `url` that is not a string is refused naming the type it
-is, and a missing or `null` `url` is refused as required. A connection string
-the parser refuses is refused at `validate` as at `open`, as
-`invalid postgres plugin config: url: ...`; only the connect is left to `open`.
-A failed connect reads `postgres store: failed to connect: ...`.
+The store reads one setting, `url`. At open it logs and drops each extra top-level
+key, then returns a canonical bag containing the original URL. Empty input is
+treated as `{}`. Settings must be a JSON object containing a nonempty URL string.
+The store validates the DSN at `check` and `open`. Invalid settings start with
+`invalid postgres plugin config: `. Connection failures normally report
+`postgres connection unavailable`. Transport policy failures containing
+BUSBAR-3142 include the operator explanation.
 
-The SDK captures DSN passwords before the store parses connection options. The
-borrowed-string constructor remains available; the stored password is a sealed
-`Cred`, and cleartext, MD5 and SCRAM proof frames use `Wire::write_sealed`.
-`open_with_secrets` reads host markers with `settings_lent`, capturing the lent
-DSN before the host's loan ends. The store retains no plaintext password for
-reconnects or error scrubbing.
+The store captures the DSN password before parsing public connection options.
+It keeps the original and SASLprep-prepared password bytes and redaction aliases
+in wiping buffers. Authentication builds cleartext, MD5 or SCRAM proof frames
+in wiping buffers and sends them over the host connection. The store reuses the
+captured credential for reconnects.
 
-The SDK's signed authentication floor allows SCRAM-SHA-256 and unauthenticated
-servers by default. An operator explicitly allowing a weaker method uses
+The default authentication floor allows SCRAM-SHA-256 and unauthenticated
+servers. An operator explicitly allowing a weaker method uses
 `require_auth=password`, `require_auth=md5`, or a comma-separated list. Lists
 may contain `password`, `md5`, `scram-sha-256`, `gss`, `sspi` and `none`, or
-consist entirely of negated names; GSS and SSPI remain unsupported. Explicit
-lists also govern whether a server may ask for no authentication.
+consist entirely of negated names. Implemented methods are password, MD5,
+SCRAM-SHA-256 and none. GSS and SSPI names are accepted in lists, but the
+store cannot negotiate either mechanism or SCRAM-PLUS. Explicit lists also govern unauthenticated servers.
 
-The PostgreSQL SDK recipe retains valid legacy iteration counts from 1 through
+The store's PostgreSQL recipe retains valid legacy iteration counts from 1 through
 100,000. Zero and leading-zero counts are now refused as malformed RFC 5802
 `posit-number` syntax; the former native parser accepted them and treated zero
 like one iteration. Password preparation uses RFC 4013's Unicode 3.2 profile,
@@ -169,10 +168,10 @@ comma-separated list of several endpoints, tried in order), `user`,
 `password`, `dbname`, `application_name`, `options`, `target_session_attrs`
 (`any`, `read-write`, `read-only`), `require_auth`, `channel_binding` (`disable` or `prefer`),
 `sslmode` (`disable`, `require`, `verify-ca`, `verify-full`; `prefer` and
-`allow` are refused; absent means verified TLS, as `require`) and `connect_timeout` (whole seconds; it bounds a new
-connection's dial and handshake and defaults to 30 when absent; `0` or less removes
-this store's handshake bound and leaves the dial timeout to the declared need or host default.
-Positive values are used as written, including `1`; a value that is not a whole number is refused).
+`allow` are refused; absent means verified TLS, as `require`). For connection-string compatibility the store accepts
+`connect_timeout` as a whole number of seconds, including zero and negative
+values. The host sets the dial and per-step timeouts independently of that
+setting. The pinned host connector uses a 10-second fallback dial timeout.
 The connection string must name `user` explicitly; libpq environment fallbacks
 such as `PGUSER`, `PGHOST`, `PGPASSWORD` and `PGSERVICE` are not read by this parser.
 The store sends no startup `options` of its own (a pooler such as pgbouncer
@@ -261,15 +260,20 @@ Licensed **Apache-2.0** ([LICENSE](LICENSE)). Contributions welcome — see
 Server diagnostics redact passwords throughout the connection and escape
 control characters. Diagnostics retain at most 4096 source characters before
 escaping, plus a truncation suffix when needed; escaping can expand the final
-rendered length. Pre-authentication and protocol-control messages are limited
-to 30,000 bytes; authenticated data rows retain the Postgres value ceiling.
+rendered length. Before authentication every message is limited to 30,000 bytes. Afterwards,
+DataRow, ErrorResponse, NoticeResponse, NotificationResponse, CopyData and
+RowDescription retain the Postgres value ceiling (1 GiB plus the four-byte
+length word). ParameterDescription permits 262,146 bytes. Other control messages
+are limited to 30,000 bytes.
 
 
 ## The physical format
 
-The canonical physical format is version 3 in `busbar_persistence_v4`
-(STORE-TRANSACTIONS r39). A dataset of any lower version (1, the receipt era,
-or 2, the slot era without epoch rows) is refused at open with an explanation:
+The canonical physical format is version 4 in `busbar_persistence_v4`
+(STORE-TRANSACTIONS r39 plus the scan index). Opening physical format 3 adds
+`records_by_key` transactionally and advances the marker to 4 without rewriting
+records. Versions 1 (receipt era) and 2 (slot era without epoch rows) are refused
+at open with an explanation:
 recreate it or re-run the 1.5.5 migration. A fresh database gets the native
 tables transactionally; a database with a busbar 1.5.5 store is converted by
 the store's own `open` (the 1.5.5 data step, below), keyed on its own marker, on
@@ -300,10 +304,12 @@ the slot namespace deletes one writer's rows (G1). A self-fenced commit skips
 the slot row. Nothing runs after a commit: there is no receipt, horizon or
 sweep.
 
-Logical addresses retain complete binary namespace/key bytes. Only their fixed
-SHA-256 locator is indexed; point operations validate the complete address and
-refuse collisions. Scans sort full raw keys and use exclusive continuation
-keys. Generations are exact eight-byte little-endian unsigned integers. Slot
+Logical addresses retain complete binary namespace/key bytes. The fixed
+SHA-256 locator indexes point operations, which validate the complete address
+and refuse collisions. A second B-tree index covers the namespace and the first 1,024 bytes of the
+key. Scans and range deletes use that index and check the complete prefix.
+Scans order results by the full raw key, including bytes beyond position 1,024,
+and use exclusive continuation keys. Generations are exact eight-byte little-endian unsigned integers. Slot
 sequences and observations are stored as `int8`; a sequence above `i64::MAX` is
 refused before any read.
 
@@ -317,6 +323,6 @@ before the first data, DDL or marker write), the native DDL, every row of every
 legacy row (table, then cells) into the import namespace, each table headed by one
 row naming its role, its key cells and every column (core's migration reads the rows by name and
 gives them their meaning), the both-directions verify, the renames of the 1.5.5
-tables to `busbar155_*` and a stub that makes 1.5.5's own open fail. A current
+tables to `busbar155_*` and a stub that makes 1.5.5's own open fail. A format-4
 store costs one marker read and no write. The settings bag keeps exactly `url`;
 any other key is dropped, reported once, and the canonical bag is stated back.
