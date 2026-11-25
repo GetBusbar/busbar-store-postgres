@@ -919,14 +919,12 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e769119713c7cf11efb6dd594258095c4a5959fa2bb8d4a7f89978efbd0c08b"
+source = "git+https://github.com/GetBusbar/busbar?rev=a621ab5902227224b965b83d09f904334736857c#a621ab5902227224b965b83d09f904334736857c"
 dependencies = [
  "arrayvec",
  "log",
  "nom 8.0.0",
  "once_cell",
- "rand",
  "subtle",
  "time",
 ]
