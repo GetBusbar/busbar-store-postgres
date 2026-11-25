@@ -280,3 +280,48 @@ mod capacity_trace;
 
 #[path = "scan_projection.rs"]
 mod scan_projection;
+
+/// A scan page stops where the 16 MiB answer is full, whatever `max_bytes` core asks for (its scans ask
+/// for 32 MiB): of three 6 MiB rows the answer carries two, so the page answers two and continues,
+/// instead of every scan of the namespace failing with a full reply.
+#[test]
+fn a_scan_page_stops_where_the_answer_is_full() {
+    const ROW: usize = 6 << 20;
+    let mut room = sized(std::mem::size_of::<wire::ScanDone>());
+    for _ in 0..2 {
+        room = answer_admits(room, ROW).expect("two 6 MiB rows fit one answer");
+    }
+    assert_eq!(answer_admits(room, ROW), None, "a third does not");
+    assert!(answer_admits(sized(0), ANSWER_MAX).is_none());
+    assert_eq!(u64::try_from(ANSWER_MAX).ok(), Some(16 << 20));
+}
+
+/// When rows remain, NEXT repeats the last key: a page gives back its last rows until that key fits the
+/// answer too, and a page that can keep none refuses as no page can hold its first row.
+#[test]
+fn a_continued_page_gives_back_rows_until_its_continuation_fits() {
+    let key = |len: usize| held(&vec![7u8; len]).unwrap();
+    let start = sized(std::mem::size_of::<wire::ScanDone>());
+    // A short key first, then a long one that leaves no room for itself again as NEXT.
+    let long = ANSWER_MAX / 2;
+    let mut rows = vec![(key(8), key(8)), (key(long), key(0))];
+    let room = [8 + 8, long]
+        .into_iter()
+        .try_fold(start, answer_admits)
+        .expect("both rows fit the answer");
+    give_back(&mut rows, room).expect("the short-keyed row stays");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.as_slice().len(), 8);
+    // A page whose only row fits with room for its key as NEXT keeps it.
+    let mut rows = vec![(key(8), key(8))];
+    give_back(&mut rows, answer_admits(start, 16).unwrap()).unwrap();
+    assert_eq!(rows.len(), 1);
+    // One row that fits alone but not with its key repeated: no page can hold it.
+    let mut rows = vec![(key(long), key(0))];
+    let room = answer_admits(start, long).expect("the row alone fits");
+    assert!(matches!(
+        give_back(&mut rows, room),
+        Err(Failure::Invalid(_))
+    ));
+    assert!(rows.is_empty());
+}

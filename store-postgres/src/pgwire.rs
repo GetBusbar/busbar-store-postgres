@@ -74,6 +74,15 @@ pub(crate) fn declined_tls(address: &str) -> Error {
     ))
 }
 
+/// The failure of a TLS connect whose server answers the SSLRequest with neither `S` nor `N`
+/// (libpq: an `E` is a server failure, reported, never a reason to retry without TLS).
+pub(crate) fn ssl_request_failed(address: &str) -> Error {
+    tls_err(format_args!(
+        "the postgres server at {address} answered the TLS request with an error instead of \
+         accepting or declining it"
+    ))
+}
+
 /// Which kind of session a connect accepts (libpq's `target_session_attrs`): the others libpq has
 /// (`primary`, `standby`, `prefer-standby`) are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,10 +207,12 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            // Each field moves into custody as read; a replaced value is wiped as it drops.
-            let v = SecureString::from(crate::cold::rendered(&String::from_utf8_lossy(
-                f.value_bytes(),
-            )));
+            // Only the fields kept here are converted (an ErrorResponse may be up to the value
+            // ceiling); each moves into custody as read, and a replaced value is wiped as it drops.
+            if !matches!(f.type_(), b'S' | b'C' | b'M' | b'n') {
+                continue;
+            }
+            let v = SecureString::from(String::from_utf8_lossy(f.value_bytes()).into_owned());
             match f.type_() {
                 b'S' => e.severity = v,
                 b'C' => e.code = SqlState(v.into_string()),
@@ -501,8 +512,17 @@ impl Scratch {
         self.owed = 0;
         self.sent.clear();
         self.queried.clear();
+        // The room is kept with the connection, for up to `KEPT_SESSIONS` connections: an
+        // unusually large answer does not keep its room past the op that needed it.
+        self.answers.shrink_to(KEPT_ROWS);
+        self.rows.shrink_to(KEPT_ROWS);
+        self.sent.shrink_to(KEPT_ROWS);
+        self.queried.shrink_to(KEPT_ROWS);
     }
 }
+
+/// The most entries each of a kept connection's answer buffers keeps room for between ops.
+const KEPT_ROWS: usize = 1024;
 
 /// [`Cache`], shared with the wire's session.
 pub(crate) type Statements = Arc<Mutex<Cache>>;
@@ -817,9 +837,12 @@ impl Client {
             let mut out = SecureVec::new();
             frontend::ssl_request(&mut out);
             self.send(&out).await?;
-            let answer = self.read_byte().await?;
-            if answer != b'S' {
-                return Err(declined_tls(&endpoint.address));
+            // Only `N` declines TLS. Anything else (an `E` from a server that cannot start a
+            // session, say too many clients) is that failure, not advice to go plaintext.
+            match self.read_byte().await? {
+                b'S' => {}
+                b'N' => return Err(declined_tls(&endpoint.address)),
+                _ => return Err(ssl_request_failed(&endpoint.address)),
             }
             self.upgrade(endpoint).await?;
         }
@@ -1621,7 +1644,7 @@ fn encode_bind<P: Params + ?Sized>(
 }
 
 /// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
-/// [`Client::query_one`] / [`Client::query_opt`] the first and a count.
+/// [`Client::query_one`] the first and a count.
 trait Rows {
     fn row(&mut self, row: Row);
     /// The run failed: forget the rows it sent.
