@@ -17,7 +17,7 @@ use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 
 use crate::credentials::pg_scram_nonce;
-use crate::credentials::{CredUrl, PgAuth};
+use crate::credentials::{CredUrl, PgAuth, ScramLink};
 use crate::secure::SecureString;
 #[cfg(test)]
 pub(crate) use crate::settings::dsn::target;
@@ -935,8 +935,9 @@ impl Client {
                         return Err(parse_err("unexpected message during SASL"));
                     };
                     let server_first = scram_server_first(cont.data())?;
-                    let (message, link) = password
-                        .pg_scram_sha256_postgres(self.h, first_bare, server_first, b"n,,")
+                    let mut link = ScramLink::empty();
+                    let message = password
+                        .pg_scram_sha256_postgres(self.h, first_bare, server_first, b"n,,", &mut link)
                         .map_err(auth_err)?;
                     self.send_sealed(message).await?;
                     let Message::AuthenticationSaslFinal(fin) = self.read_auth().await? else {

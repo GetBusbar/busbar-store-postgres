@@ -74,12 +74,23 @@ pub(crate) fn pg_scram_nonce(h: &Host) -> Result<ScramNonce, Refused> {
     Ok(ScramNonce(nonce))
 }
 
-/// What a SCRAM exchange left to check: the server's signature, held until the server-final.
-pub(crate) struct ScramLink(Digest);
+/// What a SCRAM exchange left to check: the server's signature, held until the server-final. The caller owns the
+/// link before the exchange and the host writes the signature into it in place (`HostExt::hmac_into`,
+/// DIGEST-INTO), so no `Digest` is returned or moved by value.
+pub(crate) struct ScramLink {
+    server_sig: Digest,
+}
 
 impl ScramLink {
+    /// A link with no signature yet, for [`Password::pg_scram_sha256_postgres`] to fill.
+    pub(crate) const fn empty() -> ScramLink {
+        ScramLink {
+            server_sig: Digest::empty(),
+        }
+    }
+
     /// Whether `server_final` (`v=<base64>`) proves the server knew the password.
-    pub(crate) fn verify(self, server_final: &str) -> bool {
+    pub(crate) fn verify(&self, server_final: &str) -> bool {
         let mut attrs = server_final.split(',');
         let Some(v) = attrs.next().and_then(|a| a.strip_prefix("v=")) else {
             return false;
@@ -104,7 +115,7 @@ impl ScramLink {
         let Ok(got) = base64::engine::general_purpose::STANDARD.decode(v) else {
             return false;
         };
-        self.0.ct_eq(&got)
+        self.server_sig.ct_eq(&got)
     }
 }
 
@@ -177,11 +188,14 @@ impl Password {
     ) -> Result<SecureVec, Refused> {
         self.allows(PgAuth::Md5, PG_MD5_REFUSED)?;
         let first = concat(&[&self.original, user.as_bytes()]);
-        let inner = h.digest(Hash::Md5, &first).map_err(crypto)?;
-        let inner = hex_lower(inner.as_slice());
+        let mut digest = Digest::empty();
+        h.digest_into(Hash::Md5, &first, &mut digest)
+            .map_err(crypto)?;
+        let inner = hex_lower(digest.as_slice());
         let second = concat(&[&inner, &salt]);
-        let outer = h.digest(Hash::Md5, &second).map_err(crypto)?;
-        let outer = hex_lower(outer.as_slice());
+        h.digest_into(Hash::Md5, &second, &mut digest)
+            .map_err(crypto)?;
+        let outer = hex_lower(digest.as_slice());
         let body = concat(&[b"md5", &outer, &[0]]);
         Ok(message(&body))
     }
@@ -192,17 +206,20 @@ impl Password {
         client_first_bare: &str,
         server_first: &str,
         channel_binding: &[u8],
-    ) -> Result<(SecureVec, ScramLink), Refused> {
-        self.scram(h, client_first_bare, server_first, channel_binding)
+        link: &mut ScramLink,
+    ) -> Result<SecureVec, Refused> {
+        self.scram(h, client_first_bare, server_first, channel_binding, link)
     }
 
+    /// The client-final message; the server signature is written into `link` in place.
     fn scram(
         &self,
         h: &Host,
         client_first_bare: &str,
         server_first: &str,
         channel_binding: &[u8],
-    ) -> Result<(SecureVec, ScramLink), Refused> {
+        link: &mut ScramLink,
+    ) -> Result<SecureVec, Refused> {
         self.allows(PgAuth::ScramSha256, PG_SCRAM_REFUSED)?;
         const BAD: Refused = Refused("the SCRAM server-first message is malformed");
         fn attr<'m>(msg: &'m str, k: &str) -> Option<&'m str> {
@@ -229,17 +246,17 @@ impl Password {
         if !(1..=100_000).contains(&iterations) {
             return Err(Refused("the SCRAM iteration count is outside 1..=100000"));
         }
-        let salted = h
-            .pbkdf2_sha256(&self.prepared, &salt, iterations)
+        let mut salted = Digest::empty();
+        h.pbkdf2_sha256_into(&self.prepared, &salt, iterations, &mut salted)
             .map_err(crypto)?;
-        let client_key = h
-            .hmac(Hash::Sha256, salted.as_slice(), b"Client Key")
+        let mut client_key = Digest::empty();
+        h.hmac_into(Hash::Sha256, salted.as_slice(), b"Client Key", &mut client_key)
             .map_err(crypto)?;
-        let stored_key = h
-            .digest(Hash::Sha256, client_key.as_slice())
+        let mut stored_key = Digest::empty();
+        h.digest_into(Hash::Sha256, client_key.as_slice(), &mut stored_key)
             .map_err(crypto)?;
-        let server_key = h
-            .hmac(Hash::Sha256, salted.as_slice(), b"Server Key")
+        let mut server_key = Digest::empty();
+        h.hmac_into(Hash::Sha256, salted.as_slice(), b"Server Key", &mut server_key)
             .map_err(crypto)?;
         let binding = base64::engine::general_purpose::STANDARD.encode(channel_binding);
         // `client-first-bare,server-first,c=<binding>,r=<nonce>`.
@@ -252,13 +269,22 @@ impl Password {
             b",r=",
             nonce.as_bytes(),
         ]);
-        let client_sig = h
-            .hmac(Hash::Sha256, stored_key.as_slice(), &auth_message)
-            .map_err(crypto)?;
+        let mut client_sig = Digest::empty();
+        h.hmac_into(
+            Hash::Sha256,
+            stored_key.as_slice(),
+            &auth_message,
+            &mut client_sig,
+        )
+        .map_err(crypto)?;
         let proof = scram_proof(client_key.as_slice(), client_sig.as_slice())?;
-        let server_sig = h
-            .hmac(Hash::Sha256, server_key.as_slice(), &auth_message)
-            .map_err(crypto)?;
+        h.hmac_into(
+            Hash::Sha256,
+            server_key.as_slice(),
+            &auth_message,
+            &mut link.server_sig,
+        )
+        .map_err(crypto)?;
         let body = concat(&[
             b"c=",
             binding.as_bytes(),
@@ -267,7 +293,7 @@ impl Password {
             b",p=",
             &proof,
         ]);
-        Ok((message(&body), ScramLink(server_sig)))
+        Ok(message(&body))
     }
 }
 
