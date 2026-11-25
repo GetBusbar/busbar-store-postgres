@@ -16,7 +16,7 @@ use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::need::{egress, need_flag};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out, Reply, Writer};
+use busbar_plugin_abi::records::{endpoint_purpose, settled, Full, Out, Reply, Writer};
 use busbar_plugin_abi::{store, Store};
 
 use crate::native::{self, Failure, Info, Page, Read};
@@ -121,7 +121,8 @@ impl Open for PostgresStore {
         d.facts(store::FB_ATOMIC_COMMIT)
             .schema(SETTINGS_SCHEMA)
             .max_out(OUT_MAX)
-            .ref_path("/url");
+            .ref_path("/url")
+            .endpoint_path(endpoint_purpose::FETCH, "/url");
     }
 }
 
