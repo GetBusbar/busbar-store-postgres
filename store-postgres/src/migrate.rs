@@ -27,7 +27,7 @@ use crate::native::{metadata, PHYSICAL_VERSION, UNINDEXED_VERSION};
 use crate::pgwire::{Client, Error as PgError, Param};
 use crate::Session;
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Hash, Host, HostExt};
+use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::kinds::store::plumbing::RECEIPT_ERA_REFUSAL;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -802,8 +802,8 @@ fn add(h: &Host, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), 
 
 /// SHA-256 by the host's crypto.
 fn sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], Stop> {
-    let digest = h
-        .digest(Hash::Sha256, bytes)
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, bytes, &mut digest)
         .map_err(|e| Stop::Host(Fail::from(e)))?;
     <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
         Stop::Host(Fail::failed_because(

@@ -12,7 +12,7 @@
 //! no loopback, unix or plaintext rule of its own; core judges what it is told).
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Hash, Host, HostExt};
+use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::need::{egress, need_flag};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
@@ -244,7 +244,8 @@ impl Store for PostgresStore {
         // is the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
         let (request, fp) = cand.with(|bytes| {
             let request = requests::decode_commit(bytes)?;
-            let digest = h.digest(Hash::Sha256, bytes)?;
+            let mut digest = Digest::empty();
+            h.digest_into(Hash::Sha256, bytes, &mut digest)?;
             let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
                 Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes")
             })?;
