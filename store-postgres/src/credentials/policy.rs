@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE AUTH FLOOR (coordinator rulings S4 and S5): which auth methods weaker than the best a
+//! server can do this store accepts. With no `require_auth`, SCRAM-SHA-256 and a server that asks
+//! for no authentication; an operator allows a weaker method only by naming it.
 
 /// A Postgres auth method, as libpq's `require_auth` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +60,11 @@ pub struct RequireAuth(u8);
 
 impl RequireAuth {
     /// No `require_auth` written: busbar 1.6.0 allows SCRAM-SHA-256 and a server that asks for no
+    /// authentication.
     pub const DEFAULT: Self = Self(PgAuth::ScramSha256.bit() | PgAuth::None.bit());
 
     /// Parse a `require_auth` value as libpq 16 does: a comma-separated list of method names, or a
+    /// list made only of negated (`!`) names, which allows every method but those.
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         const MIXED: &str = "require_auth mixes negated (`!`) and plain methods";
         let mut negated = None;

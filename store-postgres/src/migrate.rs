@@ -101,6 +101,21 @@ fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Server-chosen text (a session's user, application, client, start) as a refusal quotes it: control
+/// characters escaped, as every other server diagnostic is (`render_pg_error`), so a name cannot
+/// write terminal escapes or forged lines into the operator's log.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// THE DATA STEP: return once the store on this connection is native, current and bound to this
 /// deployment's schema (fresh or migrated first when it is not), or the refusal.
 pub(crate) async fn data(s: &mut Session, h: &'static Host) -> Result<(), Fail> {
@@ -115,7 +130,15 @@ pub(crate) async fn data(s: &mut Session, h: &'static Host) -> Result<(), Fail> 
         Ok(()) => Ok(()),
         Err(Stop::Refuse(text)) => Err(fail_of(text)),
         Err(Stop::Host(fail)) => Err(fail),
-        Err(Stop::Raced | Stop::Locked) => Err(fail_of(
+        // A lock wait past `lock_timeout` outside the 1.5.5 relations' own LOCK (the format-3 index
+        // step, the key, the detection): another session held what the step needed. Nothing was written,
+        // and the store is not damaged.
+        Err(Stop::Locked) => Err(Fail::failed_because(
+            failed::F_UNAVAILABLE,
+            "postgres store: the data step waited past lock_timeout for a lock another session \
+             holds; nothing was written; open again once that session ends",
+        )),
+        Err(Stop::Raced) => Err(fail_of(
             "UNKNOWN: schema `busbar_persistence_v4` exists without its metadata row: a damaged \
              busbar 1.6 store; restore a backup"
                 .into(),
@@ -466,13 +489,19 @@ async fn create_fresh(c: &mut Client, schema: &str, db: &str) -> Result<String, 
     ))
 }
 
-/// Every session on this database that is not a 1.6.0 connection.
+/// Every session on this database that is not a 1.6.0 connection: not named `busbar-1.6`, and not
+/// waiting for the migration key this step holds (a 1.6.0 peer booting beside it whose url names its
+/// own `application_name`; a 1.5.5 booting beside it waits there too, has written nothing, and then
+/// meets the stub). A bigint advisory key shows in `pg_locks` as its high half (`classid`), its low
+/// half (`objid`) and `objsubid` 1: [`MIGRATE_KEY`] is 1651864418, 1634885488.
 const SESSIONS: &str = "SELECT a.pid, coalesce(a.usename::text, ''), coalesce(a.application_name, \
     ''), coalesce(host(a.client_addr), ''), coalesce(a.backend_start::text, '') FROM \
     pg_catalog.pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> \
     pg_catalog.pg_backend_pid() AND a.usesysid IS NOT NULL AND coalesce(a.backend_type, 'client \
     backend') = 'client backend' AND coalesce(a.application_name, '') NOT LIKE 'busbar-1.6%' \
-    ORDER BY a.pid LIMIT 16";
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid = a.pid AND l.locktype = \
+    'advisory' AND NOT l.granted AND l.classid = 1651864418::oid AND l.objid = 1634885488::oid AND \
+    l.objsubid = 1) ORDER BY a.pid LIMIT 16";
 /// Every other session holding a lock on a relation of schema `$1`.
 const HOLDERS: &str = "SELECT DISTINCT a.pid, coalesce(a.usename::text, ''), \
     coalesce(a.application_name, ''), coalesce(host(a.client_addr), ''), \
@@ -486,10 +515,10 @@ async fn sessions(c: &mut Client, sql: &str, params: &[Param<'_>]) -> Result<Vec
         Ok(format!(
             "pid {} (user `{}`, application `{}`, client `{}`, since {})",
             r.try_get::<_, i32>(0)?,
-            r.try_get::<_, String>(1)?,
-            r.try_get::<_, String>(2)?,
-            r.try_get::<_, String>(3)?,
-            r.try_get::<_, String>(4)?
+            escaped(r.try_get::<_, &str>(1)?),
+            escaped(r.try_get::<_, &str>(2)?),
+            escaped(r.try_get::<_, &str>(3)?),
+            escaped(r.try_get::<_, &str>(4)?)
         ))
     });
     Ok(listed.collect::<Result<Vec<String>, PgError>>()?)
