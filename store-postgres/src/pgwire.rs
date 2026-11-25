@@ -937,7 +937,13 @@ impl Client {
                     let server_first = scram_server_first(cont.data())?;
                     let mut link = ScramLink::empty();
                     let message = password
-                        .pg_scram_sha256_postgres(self.h, first_bare, server_first, b"n,,", &mut link)
+                        .pg_scram_sha256_postgres(
+                            self.h,
+                            first_bare,
+                            server_first,
+                            b"n,,",
+                            &mut link,
+                        )
                         .map_err(auth_err)?;
                     self.send_sealed(message).await?;
                     let Message::AuthenticationSaslFinal(fin) = self.read_auth().await? else {

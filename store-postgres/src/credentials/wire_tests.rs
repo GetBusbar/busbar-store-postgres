@@ -6,9 +6,15 @@ use super::*;
 use busbar_plugin_abi::host::Digest;
 use busbar_plugin_test::wipe_counts;
 
-/// The SCRAM-SHA-256 client-final step: its message and the link to the server signature.
+/// The SCRAM-SHA-256 client-final step: its message, and the server signature written into the caller's link in
+/// place (DIGEST-INTO: no `Digest` is returned or moved by value).
 type ScramMessage =
-    fn(&Password, &Host, &str, &str, &[u8]) -> Result<(SecureVec, ScramLink), Refused>;
+    fn(&Password, &Host, &str, &str, &[u8], &mut ScramLink) -> Result<SecureVec, Refused>;
+
+/// The SCRAM link's server signature: the host's `Digest`, held in place.
+fn server_signature(link: &ScramLink) -> &Digest {
+    &link.server_sig
+}
 
 /// T1 type pins: every credential message is a `SecureVec`, and the SCRAM link holds the host's
 /// `Digest` (compared with its constant-time `ct_eq`).
@@ -18,7 +24,8 @@ fn credential_messages_and_the_scram_link_are_sdk_owners() {
     let _: fn(&Password, &Host, &str, [u8; 4]) -> Result<SecureVec, Refused> =
         Password::pg_md5_message;
     let _: ScramMessage = Password::pg_scram_sha256_postgres;
-    let _: fn(Digest) -> ScramLink = ScramLink;
+    let _: fn() -> ScramLink = ScramLink::empty;
+    let _: fn(&ScramLink) -> &Digest = server_signature;
 }
 
 /// T4(c): the client proof (the XOR of ClientKey and ClientSignature) and its base64 text live only
