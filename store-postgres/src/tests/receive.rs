@@ -108,10 +108,11 @@ fn fragmented_and_coalesced_frames_preserve_data_and_wiping_owners() {
     };
     assert_eq!(&a.buffer()[4..], b"first");
     assert_eq!(&b.buffer()[4..], b"second");
+    let before = log.lock().unwrap().len();
     drop((a, b, buffer));
     let log = log.lock().unwrap();
     assert!(
-        !log.is_empty(),
+        log.len() > before,
         "dropping the frames erases their receive allocation"
     );
     assert!(log.iter().all(|e| e.zero));
