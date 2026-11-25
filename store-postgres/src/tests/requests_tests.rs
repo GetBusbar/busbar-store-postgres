@@ -380,3 +380,21 @@ fn a_request_over_the_ceiling_is_refused_before_decoding() {
         assert_ne!(refusal.text(), "request exceeds the input budget");
     }
 }
+
+/// B1 (STORE-ATOMIC, lane 1A) as it stands for this store: it has no instance input budget (its settings hold only
+/// `url`); the one bound it admits a request by is the fixed [`REQUEST_MAX`], and that must not fall below the
+/// `max_out` it declares (`native::ANSWER_MAX`, the one commit bound core sizes a commit by), or a commit core is
+/// entitled to send would be refused R_INVALID for ever.
+#[test]
+fn the_request_ceiling_is_not_below_the_declared_max_out() {
+    assert!(
+        REQUEST_MAX >= crate::native::ANSWER_MAX,
+        "the request ceiling {REQUEST_MAX} is below max_out {}",
+        crate::native::ANSWER_MAX
+    );
+    let at_bound = vec![0u8; crate::native::ANSWER_MAX];
+    assert!(
+        admit(&at_bound).is_ok(),
+        "a request of exactly max_out bytes is admitted"
+    );
+}
