@@ -20,7 +20,7 @@
 //! effects; `COMMIT` (a first use of a slot adds one).
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::kinds::store::plumbing::{
     self as slot, CommitSlot, Judgement, SlotRow, Verdict,
 };
@@ -201,8 +201,8 @@ fn locator(h: &Host, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failu
     let mut bytes = Held::with_capacity(size).map_err(|_| Failure::Overloaded)?;
     bytes.extend(namespace).map_err(|_| Failure::Overloaded)?;
     bytes.extend(key).map_err(|_| Failure::Overloaded)?;
-    let digest = h
-        .digest(Hash::Sha256, bytes.as_slice())
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, bytes.as_slice(), &mut digest)
         .map_err(|_| Failure::Unavailable)?;
     <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Failure::Corrupt)
 }
@@ -211,8 +211,8 @@ fn locator(h: &Host, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failu
 /// never an order; a 63-bit collision between two transactions can form a cycle, which PostgreSQL detects
 /// (40P01), rolling back with nothing written, and `db` answers `Unavailable`, which core resends.
 fn namespace_lock(h: &Host, namespace: &[u8; 16]) -> Result<i64, Failure> {
-    let digest = h
-        .digest(Hash::Sha256, namespace)
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, namespace, &mut digest)
         .map_err(|_| Failure::Unavailable)?;
     let head: [u8; 8] = digest.as_slice()[..8]
         .try_into()
