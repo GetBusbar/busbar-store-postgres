@@ -120,8 +120,10 @@ the `dropped-in` feature, exports the header as `busbar_plugin` through
   states it as `unix:<dir>/.s.PGSQL.<port>` with no TLS, and core judges that
   (an operator-configured path under TRANSPORT-SECURITY-POLICY).
 
-The store and migration logic lives in
-[`store-postgres/src/lib.rs`](store-postgres/src/lib.rs);
+The store logic lives in
+[`store-postgres/src/native.rs`](store-postgres/src/native.rs) and
+[`store-postgres/src/door.rs`](store-postgres/src/door.rs), the migration in
+[`store-postgres/src/migrate.rs`](store-postgres/src/migrate.rs);
 `store-postgres-plugin/` is the thin `cdylib` adapter around it.
 
 ## Config
@@ -175,11 +177,14 @@ setting. The pinned host connector uses a 10-second fallback dial timeout.
 The connection string must name `user` explicitly; libpq environment fallbacks
 such as `PGUSER`, `PGHOST`, `PGPASSWORD` and `PGSERVICE` are not read by this parser.
 The store sends no startup `options` of its own (a pooler such as pgbouncer
-refuses them; a DSN's `options` goes through as written). Every transaction
-begins with one simple-query batch that states its isolation level and bounds
-it server-side: `BEGIN ISOLATION LEVEL READ COMMITTED` (or `REPEATABLE READ`);
+refuses them; a DSN's `options` goes through as written). Every read, scan, commit
+and clock transaction begins with one simple-query batch that states its isolation
+level and bounds it server-side: `BEGIN ISOLATION LEVEL READ COMMITTED`;
 `SET LOCAL lock_timeout = '30s'`; `SET LOCAL idle_in_transaction_session_timeout
-= '60s'`. A single statement run outside a transaction carries no such bound.
+= '60s'`; `SET LOCAL synchronous_commit = on`. The data step at `open` begins
+`READ COMMITTED` with `synchronous_commit = on` and no such bounds: it waits for a
+peer's data step under the migration key. A single statement run outside a
+transaction carries no such bound.
 
 **Socket and connection options must match implemented behavior.** busbar's
 connector owns the sockets: it dials every connection with TCP keepalive on,

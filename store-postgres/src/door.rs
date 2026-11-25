@@ -26,8 +26,9 @@ use crate::{requests, settings, ConnectionSettings, Session};
 /// 1.5.x bag, whose other keys the store drops and states back through CONFIG.
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
-const OUT_MAX: u64 = 16 << 20;
+/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB), which a
+/// scan page stops short of ([`native::ANSWER_MAX`]).
+const OUT_MAX: u64 = native::ANSWER_MAX as u64;
 
 /// One instance: one PostgreSQL dataset reached over the host's connections.
 pub struct PostgresStore {

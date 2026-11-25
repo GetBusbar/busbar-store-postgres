@@ -15,7 +15,7 @@ use busbar_plugin_abi::store as wire;
 /// Bytes the store holds of a caller's data: wiped when dropped.
 pub(crate) type Held = SecureVec;
 
-/// The most bytes of one request the store decodes (the same ceiling as the store's reply, `OUT_MAX`).
+/// The most bytes of one request the store decodes (the same ceiling as the store's reply, `native::ANSWER_MAX`).
 pub(crate) const REQUEST_MAX: usize = 16 << 20;
 
 /// Refuses a request larger than the ceiling, before anything is decoded or allocated from it.

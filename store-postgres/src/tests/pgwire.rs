@@ -37,6 +37,11 @@ fn what_the_host_cannot_dial_is_refused() {
     assert!(Config::parse("host=db user=u bogus=1 sslmode=disable").is_err());
     assert!(Config::parse("host=db user=u sslmode=sometimes").is_err());
     assert!(Config::parse("host=a,b port=1,2,3 user=u sslmode=disable").is_err());
+    // libpq refuses port 0 ("invalid port number"), in both forms and inside a list.
+    assert!(Config::parse("host=db port=0 user=u sslmode=disable").is_err());
+    assert!(Config::parse("postgres://u@db:0/x?sslmode=disable").is_err());
+    assert!(Config::parse("host=a,b port=5432,0 user=u sslmode=disable").is_err());
+    assert!(Config::parse("host=db port=65535 user=u sslmode=disable").is_ok());
 }
 
 /// libpq's MULTI-HOST list (busbar oracle store.boot|postgres|multi-host): every endpoint, in
@@ -155,6 +160,16 @@ fn a_declined_tls_names_the_server_and_the_acceptance_line() {
          server, or set sslmode=disable and add this line to this instance's block: \
          insecure_transport: { accept: plaintext, reason: \"<why this is acceptable>\" }"
     );
+}
+
+/// A server that answers the SSLRequest with an error (`E`) failed: the connect names that, not
+/// BUSBAR-3142, so it is not a settings refusal and does not suggest plaintext.
+#[test]
+fn an_error_answer_to_the_tls_request_is_not_a_declined_tls() {
+    let text = ssl_request_failed("db.internal:5432").to_string();
+    assert!(text.contains("db.internal:5432"), "{text}");
+    assert!(!text.contains("BUSBAR-3142"), "{text}");
+    assert!(!text.contains("sslmode=disable"), "{text}");
 }
 
 /// A missing sslmode asks for verified TLS (TLS_INBAND) to every host, loopback included: the
@@ -700,6 +715,20 @@ fn authentication_and_control_message_limits_preserve_data_rows() {
     assert_eq!(message_limit(b'D', false), 30_000);
     assert_eq!(message_limit(b'R', true), 30_000);
     assert_eq!(message_limit(b'D', true), (1 << 30) + 4);
+    // Every long-message type keeps the value ceiling after authentication, and only then.
+    for tag in [b'E', b'N', b'A', b'd', b'T'] {
+        assert_eq!(
+            message_limit(tag, true),
+            (1 << 30) + 4,
+            "{}",
+            char::from(tag)
+        );
+        assert_eq!(message_limit(tag, false), 30_000, "{}", char::from(tag));
+    }
+    // ParameterDescription: the length word, the u16 count and 65,535 OIDs.
+    assert_eq!(message_limit(b't', true), 262_146);
+    assert_eq!(message_limit(b't', false), 30_000);
+    assert_eq!(message_limit(b'S', true), 30_000);
 }
 
 #[test]
