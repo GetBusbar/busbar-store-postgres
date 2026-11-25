@@ -1147,6 +1147,11 @@ impl Cut {
         }
     }
 
+    /// Whether a cut is armed for this commit: never outside `cfg(test)`.
+    pub(crate) fn armed(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Of the next `n` native writes, how many are made before the cut (all `n` when none is armed or it falls
     /// later).
     pub(crate) fn writes(&mut self, n: usize) -> usize {
@@ -1430,13 +1435,15 @@ async fn write_effects(
         None => None,
     };
     // A cut armed for this commit falls after the statements it lets run; they ran in this transaction, which is
-    // never committed.
-    let statements = effect_stmts(&effects, advances, record).count();
-    let made = cut.writes(statements);
-    if made < statements {
-        tx.pipeline(&mut effect_stmts(&effects, advances, record).take(made))
-            .await;
-        return Err(Failure::Unavailable);
+    // never committed. Only an armed cut (tests only) counts the statements: a production commit builds each once.
+    if cut.armed() {
+        let statements = effect_stmts(&effects, advances, record).count();
+        let made = cut.writes(statements);
+        if made < statements {
+            tx.pipeline(&mut effect_stmts(&effects, advances, record).take(made))
+                .await;
+            return Err(Failure::Unavailable);
+        }
     }
     tx.pipeline(&mut effect_stmts(&effects, advances, record))
         .await;
