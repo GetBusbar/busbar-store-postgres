@@ -54,7 +54,10 @@ impl Open for Observe {
         Ok(())
     }
     fn describe(d: &mut Describe<'_>) {
-        d.schema(r#"{"type":"object"}"#);
+        // Core opens only a store that states FB_ATOMIC_COMMIT (BUSBAR-3180), and this fixture must open: it traces
+        // `open`. It writes nothing (every data operation is refused), so no commit of it applies anything in part.
+        d.facts(wire::FB_ATOMIC_COMMIT)
+            .schema(r#"{"type":"object"}"#);
     }
 }
 /// The observation fixture only traces `open`; it serves no data operation, and says so by refusing each one.

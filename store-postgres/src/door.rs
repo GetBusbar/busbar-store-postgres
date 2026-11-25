@@ -112,7 +112,15 @@ impl Open for PostgresStore {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.schema(SETTINGS_SCHEMA).max_out(OUT_MAX).ref_path("/url");
+        // `FB_ATOMIC_COMMIT` (M17): `native::commit` runs the candidate as one READ COMMITTED transaction: the
+        // per-namespace locks, the slot row, the fences, the guard and every predicate are read under the locks
+        // before any write, and the slot row, the mutations and the generations are written in that transaction and
+        // made durable by its one COMMIT. An error, a dropped transaction or a lost connection rolls it back. The
+        // native crash case (`tests/crash_host.rs`) cuts a commit after each of its native writes.
+        d.facts(store::FB_ATOMIC_COMMIT)
+            .schema(SETTINGS_SCHEMA)
+            .max_out(OUT_MAX)
+            .ref_path("/url");
     }
 }
 

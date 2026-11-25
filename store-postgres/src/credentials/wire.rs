@@ -250,14 +250,24 @@ impl Password {
         h.pbkdf2_sha256_into(&self.prepared, &salt, iterations, &mut salted)
             .map_err(crypto)?;
         let mut client_key = Digest::empty();
-        h.hmac_into(Hash::Sha256, salted.as_slice(), b"Client Key", &mut client_key)
-            .map_err(crypto)?;
+        h.hmac_into(
+            Hash::Sha256,
+            salted.as_slice(),
+            b"Client Key",
+            &mut client_key,
+        )
+        .map_err(crypto)?;
         let mut stored_key = Digest::empty();
         h.digest_into(Hash::Sha256, client_key.as_slice(), &mut stored_key)
             .map_err(crypto)?;
         let mut server_key = Digest::empty();
-        h.hmac_into(Hash::Sha256, salted.as_slice(), b"Server Key", &mut server_key)
-            .map_err(crypto)?;
+        h.hmac_into(
+            Hash::Sha256,
+            salted.as_slice(),
+            b"Server Key",
+            &mut server_key,
+        )
+        .map_err(crypto)?;
         let binding = base64::engine::general_purpose::STANDARD.encode(channel_binding);
         // `client-first-bare,server-first,c=<binding>,r=<nonce>`.
         let auth_message = concat(&[

@@ -1063,6 +1063,70 @@ async fn candidate_representable(s: &mut Session, c: &CommitReq) -> Result<bool,
     Ok(true)
 }
 
+/// Crash injection for the native conformance subject (M17, `Subject::interrupt_next_commit`): a test arms the NEXT
+/// commit on one dataset to be cut after a number of its native writes (the statements `write_effects` pipelines,
+/// then COMMIT), as a lost connection cuts it. A cut before COMMIT returns with the transaction uncommitted and the
+/// session rolls it back, as the server does when the connection is lost; a cut after COMMIT loses only the
+/// answer. Outside `cfg(test)` nothing can arm one and every commit runs whole.
+pub(crate) struct Cut(Option<usize>);
+
+impl Cut {
+    /// The cut armed for this dataset's next commit; taking it disarms it.
+    pub(crate) fn take(dataset: [u8; 16]) -> Self {
+        #[cfg(test)]
+        let armed = cut::take(dataset);
+        #[cfg(not(test))]
+        let armed = {
+            let _ = dataset;
+            None
+        };
+        Self(armed)
+    }
+
+    /// The commit is about to make its next native write (after COMMIT: to answer). Unavailable when it is cut
+    /// here, every write the cut was armed with having been made.
+    pub(crate) fn at(&mut self) -> Result<(), Failure> {
+        match self.writes(1) {
+            1 => Ok(()),
+            _ => Err(Failure::Unavailable),
+        }
+    }
+
+    /// Of the next `n` native writes, how many are made before the cut (all `n` when none is armed or it falls
+    /// later).
+    pub(crate) fn writes(&mut self, n: usize) -> usize {
+        match &mut self.0 {
+            Some(left) => {
+                let made = n.min(*left);
+                *left -= made;
+                made
+            }
+            None => n,
+        }
+    }
+}
+
+/// The armed cuts, per dataset (tests only).
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::sync::{Mutex, PoisonError};
+
+    static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
+
+    /// Arms `dataset`'s next commit to be cut after `writes` of its native writes.
+    pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        armed.retain(|(at, _)| *at != dataset);
+        armed.push((dataset, writes));
+    }
+
+    pub(super) fn take(dataset: [u8; 16]) -> Option<usize> {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = armed.iter().position(|(at, _)| *at == dataset)?;
+        Some(armed.swap_remove(at).1)
+    }
+}
+
 /// The commit rule (STORE-TRANSACTIONS §2.5 M1) in one READ COMMITTED transaction. STALE, replay,
 /// OPID_CONFLICT and FENCED write nothing: their transaction is dropped, which rolls it back when the
 /// session is released. `fp` is the candidate's fingerprint (the digest of the request bytes).
@@ -1079,6 +1143,8 @@ pub(crate) async fn commit(
             "request names a dataset this instance did not open",
         ));
     }
+    // The native conformance subject's crash injection (tests only): see [`Cut`].
+    let mut cut = Cut::take(info.dataset);
     // The slot is below MAX_SLOTS, so it fits int4; a sequence beyond int8 cannot be recorded.
     let row: Option<Row3> = match c.slot {
         CommitSlot::Slotted { slot, seq } => Some((
@@ -1204,8 +1270,10 @@ pub(crate) async fn commit(
         fp,
         observed_at,
     };
-    write_effects(&mut tx, h, &c.mutations, &advances, &applied).await?;
+    write_effects(&mut tx, h, &c.mutations, &advances, &applied, &mut cut).await?;
+    cut.at()?;
     tx.commit().await.map_err(|_| Failure::Unavailable)?;
+    cut.at()?;
     Ok(committed(wire::COMMIT_APPLIED, observed_at, &info))
 }
 
@@ -1278,6 +1346,7 @@ async fn write_effects(
     mutations: &[Mutation],
     advances: &[(At<'_>, &[u8; 16], u64)],
     slot: &Recorded,
+    cut: &mut Cut,
 ) -> Result<(), Failure> {
     let effects = mutations
         .iter()
@@ -1305,6 +1374,15 @@ async fn write_effects(
         }
         None => None,
     };
+    // A cut armed for this commit falls after the statements it lets run; they ran in this transaction, which is
+    // never committed.
+    let statements = effect_stmts(&effects, advances, record).count();
+    let made = cut.writes(statements);
+    if made < statements {
+        tx.pipeline(&mut effect_stmts(&effects, advances, record).take(made))
+            .await;
+        return Err(Failure::Unavailable);
+    }
     tx.pipeline(&mut effect_stmts(&effects, advances, record))
         .await;
     // Judge every answer in the order running each statement in turn would have.
