@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-const CASES: [&str; 10] = [
-    "check", "info", "8.1", "8.2", "8.2b", "8.2c", "8.3", "8.4", "c13", "c20",
+const CASES: [&str; 11] = [
+    "check", "info", "8.1", "8.2", "8.2b", "8.2c", "8.3", "8.4", "c13", "c20", "atomic",
 ];
 
 /// The admitted store over the provisioned databases, and each case's settings bag. None: no
@@ -47,7 +47,7 @@ pub(crate) fn native_with(
         .unwrap_or_else(|_| panic!("the native postgres case file maps case ids to DSN strings"));
     assert!(
         dsns.len() == CASES.len() && CASES.iter().all(|case| dsns.contains_key(*case)),
-        "the native postgres fixture must provision exactly the ten Store suite cases"
+        "the native postgres fixture must provision exactly the eleven Store suite cases"
     );
     let ca = std::env::var_os("BUSBAR_TEST_POSTGRES_CA_FILE")
         .expect("native postgres conformance requires BUSBAR_TEST_POSTGRES_CA_FILE");
