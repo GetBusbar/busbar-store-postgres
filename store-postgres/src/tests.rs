@@ -4,6 +4,7 @@
 //! `requests_tests`.
 use super::*;
 
+mod crash_host;
 pub(crate) mod native_host;
 mod sslmode_promised;
 
