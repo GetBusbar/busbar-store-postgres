@@ -212,7 +212,9 @@ impl DbError {
             if !matches!(f.type_(), b'S' | b'C' | b'M' | b'n') {
                 continue;
             }
-            let v = SecureString::from(String::from_utf8_lossy(f.value_bytes()).into_owned());
+            let v = SecureString::from(crate::cold::rendered(&String::from_utf8_lossy(
+                f.value_bytes(),
+            )));
             match f.type_() {
                 b'S' => e.severity = v,
                 b'C' => e.code = SqlState(v.into_string()),
