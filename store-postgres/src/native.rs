@@ -446,8 +446,8 @@ impl Query for Q<'_> {
     }
 }
 
-/// A key length as the text `$3::text` takes, written into a stack buffer: the buffer and how
-/// much of it the text fills.
+/// A length as the `::text::numeric` parameters take it (`DELETE_RANGE` $5, `SCAN` $8), written into a
+/// stack buffer: the buffer and how much of it the text fills.
 fn length_text(n: &impl std::fmt::Display) -> Result<([u8; 20], usize), std::io::Error> {
     let mut text = [0u8; 20];
     let free = {
@@ -597,7 +597,9 @@ pub(crate) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
             return Err(Failure::Corrupt);
         }
     }
-    let constraints = tx.query("SELECT c.relname::text,pg_catalog.pg_get_constraintdef(k.oid)::text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4' ORDER BY c.relname,k.contype,k.conname", &[]).await.map_err(db)?;
+    // PostgreSQL 18 also lists each column's NOT NULL here (contype 'n'); those are judged above through
+    // `attnotnull`, so only an unvalidated one (`NOT NULL NOT VALID`) counts as an extra constraint.
+    let constraints = tx.query("SELECT c.relname::text,pg_catalog.pg_get_constraintdef(k.oid)::text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4' AND (k.contype<>'n' OR NOT k.convalidated) ORDER BY c.relname,k.contype,k.conname", &[]).await.map_err(db)?;
     let expected = [
         ("metadata", "CHECK (singleton)"),
         ("metadata", "PRIMARY KEY (singleton)"),
@@ -814,6 +816,49 @@ pub(crate) async fn read(
     Ok(answer)
 }
 
+/// The answer's own bound, `describe`'s `max_out`: one `read` answer or `scan` page, framing included,
+/// holds at most this many bytes (the SDK `Reply`'s ceiling, 16 MiB). A scan page stops short of it.
+pub(crate) const ANSWER_MAX: usize = 16 << 20;
+
+/// The refusal of a scan whose first row no page can carry.
+const TOO_LARGE: &str =
+    "one row is larger than the scan's max_bytes or the reply limit, so no page can hold it";
+
+/// What a record with a `body`-byte body costs the answer (past the address space: more than any answer).
+fn sized(body: usize) -> usize {
+    busbar_plugin_abi::records::record_size(body).unwrap_or(usize::MAX)
+}
+
+/// What one ROW (`RowRec`, then the key and the value, `size` bytes together) costs the answer.
+fn row_room(size: usize) -> usize {
+    sized(std::mem::size_of::<wire::RowRec>().saturating_add(size))
+}
+
+/// The answer's room once a row of `size` key and value bytes is added to `room`, or `None` when the
+/// answer cannot carry it.
+fn answer_admits(room: usize, size: usize) -> Option<usize> {
+    room.checked_add(row_room(size))
+        .filter(|total| *total <= ANSWER_MAX)
+}
+
+/// When rows remain, NEXT (the page's last key) must fit the answer too: give back the page's last rows
+/// until it does. Giving back a row with a short key can leave one with a longer key last, so this loops.
+/// A page that gives back every row is refused as no page can hold its first row.
+fn give_back(rows: &mut Vec<(Held, Held)>, mut room: usize) -> Result<(), Failure> {
+    while let Some((key, value)) = rows.last() {
+        let (key, value) = (key.as_slice().len(), value.as_slice().len());
+        if room
+            .checked_add(sized(key))
+            .is_some_and(|total| total <= ANSWER_MAX)
+        {
+            return Ok(());
+        }
+        room = room.saturating_sub(row_room(key.saturating_add(value)));
+        rows.pop();
+    }
+    Err(Failure::Invalid(TOO_LARGE))
+}
+
 /// One scan page.
 pub(crate) enum Page {
     /// The pinned generation moved: no rows.
@@ -844,6 +889,10 @@ pub(crate) async fn scan(
     // The lock, the binding, the generation and the page: one round trip. The page is a read that
     // takes no lock, so one sent ahead of a stale answer changes nothing.
     // Raw bytea ordering, on the scan index: the page starts at the key it continues after.
+    // No page carries more than the answer holds (core may ask for more than [`ANSWER_MAX`]): no more
+    // key and value bytes, and no more rows than empty ROW records fit, so the server sends no more.
+    let page_bytes = r.max_bytes.min(ANSWER_MAX);
+    let page_rows = r.max_rows.min(ANSWER_MAX / row_room(0));
     let after = r.after.as_deref().unwrap_or_default();
     let page_query = Q::Scan {
         namespace: &r.namespace[..],
@@ -851,8 +900,8 @@ pub(crate) async fn scan(
         prefix: &r.prefix[..],
         resume: r.after.is_some(),
         after,
-        limit: i64::try_from(r.max_rows.saturating_add(1)).unwrap_or(i64::MAX),
-        max_bytes: r.max_bytes,
+        limit: i64::try_from(page_rows.saturating_add(1)).unwrap_or(i64::MAX),
+        max_bytes: page_bytes,
     };
     let mut tx = begin(
         s,
@@ -869,6 +918,8 @@ pub(crate) async fn scan(
     let mut rows: Vec<(Held, Held)> = Vec::new();
     let mut more = false;
     let mut used = 0usize;
+    // What the answer holds so far: SCAN_DONE, then one ROW per kept row.
+    let mut room = sized(std::mem::size_of::<wire::ScanDone>());
     for _ in 0..count {
         let row = tx.row().ok_or(Failure::Unavailable)?;
         // Stored keys are NOT NULL; SQL masks both columns on the single overrun sentinel.
@@ -878,9 +929,7 @@ pub(crate) async fn scan(
             (Some(key), Some(value)) => (key, value),
             (None, None) => {
                 if rows.is_empty() {
-                    return Err(Failure::Invalid(
-                        "one row is larger than the scan's max_bytes, so no page can hold it",
-                    ));
+                    return Err(Failure::Invalid(TOO_LARGE));
                 }
                 more = true;
                 break;
@@ -891,21 +940,27 @@ pub(crate) async fn scan(
             .len()
             .checked_add(value.len())
             .ok_or(Failure::Overloaded)?;
-        // Also enforce the public page bounds independently of the SQL projection.
-        if rows.len() == r.max_rows || used.checked_add(size).is_none_or(|n| n > r.max_bytes) {
+        // Also enforce the public page bounds independently of the SQL projection, and the answer's.
+        let admitted = answer_admits(room, size);
+        if rows.len() == page_rows
+            || used.checked_add(size).is_none_or(|n| n > page_bytes)
+            || admitted.is_none()
+        {
             if rows.is_empty() {
-                return Err(Failure::Invalid(
-                    "one row is larger than the scan's max_bytes, so no page can hold it",
-                ));
+                return Err(Failure::Invalid(TOO_LARGE));
             }
             more = true;
             break;
         }
         used += size;
+        room = admitted.unwrap_or(ANSWER_MAX);
         rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
         rows.push((held(key)?, held(value)?));
     }
     tx.committed().map_err(db)?;
+    if more {
+        give_back(&mut rows, room)?;
+    }
     Ok(Page::Rows {
         generation,
         rows,

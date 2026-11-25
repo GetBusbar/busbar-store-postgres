@@ -307,8 +307,11 @@ fn endpoints(
             if p.is_empty() {
                 Ok(5432)
             } else {
-                p.parse()
-                    .map_err(|_| config_err("invalid value for option `port`"))
+                // libpq refuses a port outside 1..=65535 ("invalid port number").
+                p.parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| config_err("invalid value for option `port`"))
             }
         })
         .collect::<Result<Vec<u16>, Error>>()?;

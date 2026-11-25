@@ -109,7 +109,12 @@ fn fragmented_and_coalesced_frames_preserve_data_and_wiping_owners() {
     assert_eq!(&a.buffer()[4..], b"first");
     assert_eq!(&b.buffer()[4..], b"second");
     drop((a, b, buffer));
-    assert!(log.lock().unwrap().iter().all(|e| e.zero));
+    let log = log.lock().unwrap();
+    assert!(
+        !log.is_empty(),
+        "dropping the frames erases their receive allocation"
+    );
+    assert!(log.iter().all(|e| e.zero));
 }
 
 #[test]
@@ -241,7 +246,12 @@ fn fixed_frames_parse_as_their_owned_copies_and_erase_what_was_received() {
             .all(|b| *b == 0));
         assert_eq!(buffer.allocation.bytes.capacity(), capacity);
         drop(buffer);
-        assert!(log.lock().unwrap().iter().all(|e| e.zero));
+        let log = log.lock().unwrap();
+        assert!(
+            !log.is_empty(),
+            "{frame:?}: the receive allocation is erased"
+        );
+        assert!(log.iter().all(|e| e.zero), "{frame:?}");
     }
     // Near misses take the owned path and parse (or refuse) exactly as before.
     for frame in [

@@ -166,3 +166,29 @@ fn native_creation_failures_keep_their_fail_codes() {
         );
     }
 }
+
+/// A LIVE_WRITER refusal quotes server-chosen session text (user, application name) with its control
+/// characters escaped, so a name cannot write terminal escapes or forged lines into the operator's log.
+#[test]
+fn live_writer_session_text_is_control_escaped() {
+    assert_eq!(
+        super::escaped("app\x1b[2J\nforged"),
+        "app\\u{1b}[2J\\nforged"
+    );
+    assert_eq!(super::escaped("plain café"), "plain café");
+}
+
+/// The live-writer check leaves out a session waiting for the migration key, as `pg_locks` shows a bigint
+/// advisory key: its high half, its low half, `objsubid` 1. A 1.6.0 peer booting beside the data step with its
+/// own `application_name` waits there, and is not a 1.5.5 writer.
+#[test]
+fn the_live_writer_check_leaves_out_waiters_on_the_migration_key() {
+    let (high, low) = (super::MIGRATE_KEY >> 32, super::MIGRATE_KEY & 0xffff_ffff);
+    assert_eq!((high, low), (1_651_864_418, 1_634_885_488));
+    for part in [
+        "l.locktype = 'advisory' AND NOT l.granted".to_string(),
+        format!("l.classid = {high}::oid AND l.objid = {low}::oid AND l.objsubid = 1"),
+    ] {
+        assert!(super::SESSIONS.contains(&part), "{part}");
+    }
+}
