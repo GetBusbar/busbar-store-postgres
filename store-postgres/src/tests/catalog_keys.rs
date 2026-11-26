@@ -91,7 +91,7 @@ async fn assert_verification_walk_uses_the_locator_index(c: &mut crate::pgwire::
         "CREATE TEMP TABLE verify_records (locator bytea PRIMARY KEY, namespace bytea NOT NULL, \
          key bytea NOT NULL, value bytea NOT NULL) ON COMMIT DROP; \
          INSERT INTO verify_records VALUES ('1','i','c','C'),('2','i','a','A'),('3','i','b','B'); \
-         SET LOCAL enable_seqscan=off",
+         SET LOCAL enable_seqscan=off; SET LOCAL enable_bitmapscan=off",
     )
     .await
     .expect("indexed temporary records");

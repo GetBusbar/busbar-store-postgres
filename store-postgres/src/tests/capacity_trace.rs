@@ -9,9 +9,13 @@ use crate::pgwire::frontend;
 use crate::secure::SecureVec;
 use busbar_plugin_abi::need::{egress, need_flag, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{Out, Reply, Writer};
+use busbar_plugin_abi::records::{endpoint_purpose, Out, Reply, Writer};
 use busbar_plugin_test::store::{Accept, StoreCase, StoreHarness};
 use busbar_plugin_test::{ConnScript, FakeNeeds};
+
+/// The instance setting the fixture's endpoint is named at (core admits an operator-infrastructure endpoint only when
+/// the operator writes it at a declared endpoint setting).
+const CONFIG: &[u8] = br#"{"url":"host=capacity.test port=5432 user=fixture sslmode=disable"}"#;
 
 struct Observe;
 
@@ -57,7 +61,8 @@ impl Open for Observe {
         // Core opens only a store that states FB_ATOMIC_COMMIT (BUSBAR-3180), and this fixture must open: it traces
         // `open`. It writes nothing (every data operation is refused), so no commit of it applies anything in part.
         d.facts(wire::FB_ATOMIC_COMMIT)
-            .schema(r#"{"type":"object"}"#);
+            .schema(r#"{"type":"object"}"#)
+            .endpoint_path(endpoint_purpose::FETCH, "/url");
     }
 }
 /// The observation fixture only traces `open`; it serves no data operation, and says so by refusing each one.
@@ -198,7 +203,7 @@ fn capacity_preflight_and_bound_clock_emit_no_begin_or_mutation() {
         let mut needs = FakeNeeds::new();
         needs.conn("capacity.test:5432", script(&facts, now, &[17; 4]));
         let host = StoreHarness::admit(&PLUGIN, needs).unwrap();
-        let mut case = StoreCase::new("capacity-observation", b"{}".to_vec());
+        let mut case = StoreCase::new("capacity-observation", CONFIG.to_vec());
         case.limits.accept = Accept(Accept::PLAINTEXT);
         let opened = host.open(&case);
         assert_eq!(
@@ -218,7 +223,7 @@ fn capacity_preflight_does_not_classify_a_changed_native_parameter_type() {
     // The locator is no longer bytea. This is a statement/schema error, not capacity.
     needs.conn("capacity.test:5432", script(&facts, 123, &[20, 17, 17, 17]));
     let host = StoreHarness::admit(&PLUGIN, needs).unwrap();
-    let mut case = StoreCase::new("capacity-type-mismatch", b"{}".to_vec());
+    let mut case = StoreCase::new("capacity-type-mismatch", CONFIG.to_vec());
     case.limits.accept = Accept(Accept::PLAINTEXT);
     assert!(host.open(&case).is_err());
 }
