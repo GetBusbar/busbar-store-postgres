@@ -161,8 +161,7 @@ fn legacy_catalog_preserves_all_key_members_in_index_order() {
     let Some((host, configs)) = crate::tests::native_host::native_with(&PLUGIN) else {
         return;
     };
-    let case =
-        busbar_plugin_test::store::StoreCase::new("legacy-catalog-keys", configs["check"].clone());
+    let case = busbar_plugin_test::store::StoreCase::new("native-check", configs["check"].clone());
     let live = host
         .open(&case)
         .expect("catalog assertions and normal store open");
