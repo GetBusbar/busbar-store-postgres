@@ -15,7 +15,7 @@ use busbar_plugin_test::{ConnScript, FakeNeeds};
 
 /// The instance setting the fixture's endpoint is named at (core admits an operator-infrastructure endpoint only when
 /// the operator writes it at a declared endpoint setting).
-const CONFIG: &[u8] = br#"{"url":"host=capacity.test port=5432 user=fixture sslmode=disable"}"#;
+const CONFIG: &[u8] = br#"{"url":"postgresql://fixture@capacity.test:5432/fixture?sslmode=disable"}"#;
 
 struct Observe;
 
