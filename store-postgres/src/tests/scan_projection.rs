@@ -128,7 +128,7 @@ fn scan_wire_result_masks_the_first_overrun_and_omits_the_remaining_payload() {
     let Some((host, configs)) = crate::tests::native_host::native_with(&PLUGIN) else {
         return;
     };
-    let case = StoreCase::new("scan-projection", configs["check"].clone());
+    let case = StoreCase::new("native-check", configs["check"].clone());
     host.open(&case)
         .expect("the scan projection observation succeeds");
 }

@@ -200,7 +200,13 @@ fn capacity_preflight_and_bound_clock_emit_no_begin_or_mutation() {
         let host = StoreHarness::admit(&PLUGIN, needs).unwrap();
         let mut case = StoreCase::new("capacity-observation", b"{}".to_vec());
         case.limits.accept = Accept(Accept::PLAINTEXT);
-        assert_eq!(host.open(&case).is_ok(), succeeds);
+        let opened = host.open(&case);
+        assert_eq!(
+            opened.is_ok(),
+            succeeds,
+            "authority {authority:?}, clock {now}: {:?}",
+            opened.as_ref().err()
+        );
         assert_eq!(host.needs().seen().len(), 1, "one native connection");
     }
 }
