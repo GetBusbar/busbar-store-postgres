@@ -20,14 +20,13 @@ crate-type = ["rlib"]
 # DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-sdk = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["json"] }
 # Owner-side credential normalization and SCRAM public framing.
 base64 = { workspace = true }
 # SASLprep (credentials/saslprep.rs): the RFC 3454 tables and the NFKC character functions.
 stringprep = { workspace = true }
 unicode-normalization = { workspace = true }
-# The settings bag is JSON; `open` reads and canonicalizes it.
-serde_json = { workspace = true, features = ["raw_value"] }
+# The settings bag is JSON; `open` reads it with the SDK facade (RULE JSON-STANDARD, feature `json` on the ABI).
 serde = { workspace = true }
 # Credentials and what a peer echoes of them are wiped when dropped.
 zeroize = { workspace = true }
@@ -44,6 +43,8 @@ percent-encoding = { workspace = true }
 foldhash = { workspace = true }
 
 [dev-dependencies]
+# A test oracle only: not in the image.
+serde_json = { workspace = true, features = ["raw_value"] }
 jsonschema = { workspace = true }
 # `secure::wipe_counts` (the wipe counters the freed-byte unit tests read): the sdk itself, never the shipped image.
 busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
