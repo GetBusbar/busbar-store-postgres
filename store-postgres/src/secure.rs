@@ -135,6 +135,17 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// The constant-time compare is the plugin ABI's `host::ct_eq`, not a second copy here.
+    #[test]
+    fn the_plugin_holds_no_constant_time_compare_of_its_own() {
+        let own = include_str!("secure.rs");
+        let (code, _) = own.split_once("#[cfg(test)]").expect("a test module");
+        assert!(
+            !code.contains("fn constant_time_eq"),
+            "secure.rs defines its own constant-time compare; use busbar_plugin_abi::host::ct_eq"
+        );
+    }
+
     #[test]
     fn growth_keeps_the_text_and_equality_compares_it() {
         let mut s = SecureString::new();
