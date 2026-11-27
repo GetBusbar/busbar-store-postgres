@@ -91,7 +91,7 @@ impl std::ops::Deref for SecureString {
 
 impl PartialEq for SecureString {
     fn eq(&self, other: &Self) -> bool {
-        constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
+        busbar_plugin_abi::host::ct_eq(self.0.as_bytes(), other.0.as_bytes())
     }
 }
 impl Eq for SecureString {}
@@ -118,18 +118,6 @@ impl Drop for SecureString {
 impl zeroize::ZeroizeOnDrop for SecureString {}
 
 pub(crate) use busbar_plugin_sdk::secure::SecureVec;
-
-/// Equality that takes the same time wherever the first difference is.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
 
 #[cfg(test)]
 mod tests {
