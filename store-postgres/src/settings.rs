@@ -7,6 +7,7 @@
 
 use crate::secure::{SecureString, SecureVec};
 use crate::ConnectionSettings;
+use busbar_plugin_abi::json as jsonf;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -31,13 +32,16 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         bag
     };
     // Replacing a duplicate URL or returning an error drops its wiping owner.
-    let map: BTreeMap<String, BagValue> = serde_json::from_slice(bag).map_err(|error| {
-        if error.is_data() && !bag.trim_ascii_start().starts_with(b"{") {
-            format!("{BAD}: settings: expected an object")
-        } else {
-            format!("{BAD}: settings: the bag is not valid JSON")
-        }
-    })?;
+    // The reader borrows every string token from `bag`; only a key with escapes is decoded, into `scratch`.
+    let mut scratch = SecureVec::zeroed(bag.len());
+    let map: BTreeMap<String, BagValue> = jsonf::from_slice_borrowed(bag, &mut scratch[..])
+        .map_err(|_| {
+            if !bag.trim_ascii_start().starts_with(b"{") && is_json_value(bag) {
+                format!("{BAD}: settings: expected an object")
+            } else {
+                format!("{BAD}: settings: the bag is not valid JSON")
+            }
+        })?;
     let url = match map.get("url") {
         None | Some(BagValue::Null) => None,
         Some(BagValue::Text(text)) => Some(text.as_str()),
@@ -59,9 +63,12 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
     } else {
         let mut out = SecureVec::new();
         // Borrow the original spelling (including whitespace); never clone a JSON value.
-        let kept = BTreeMap::from([("url", url)]);
-        serde_json::to_writer(&mut out, &kept)
-            .map_err(|_| format!("{BAD}: settings: the canonical bag could not be written"))?;
+        out.extend_from_slice(br#"{"url":"#);
+        match url {
+            Some(text) => write_json_string(&mut out, text),
+            None => out.extend_from_slice(b"null"),
+        }
+        out.extend_from_slice(b"}");
         Some(out)
     };
     let store =
@@ -71,6 +78,12 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         dropped,
         canonical,
     })
+}
+
+/// Whether `bag` is one valid JSON value of any kind (read, never decoded).
+fn is_json_value(bag: &[u8]) -> bool {
+    let mut scratch = SecureVec::zeroed(bag.len());
+    jsonf::from_slice_borrowed::<BagValue>(bag, &mut scratch[..]).is_ok()
 }
 
 // Non-string values need only be validated and classified, never retained.
@@ -83,7 +96,7 @@ enum BagValue {
 impl<'de> Deserialize<'de> for BagValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
-        let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?.get();
+        let raw = jsonf::BorrowedRaw::<'de>::deserialize(deserializer)?.as_json();
         if let Some(body) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             return secure_json_string(body)
                 .map(BagValue::Text)
@@ -92,14 +105,37 @@ impl<'de> Deserialize<'de> for BagValue {
         if raw == "null" {
             return Ok(BagValue::Null);
         }
-        // Validate nested strings and numbers with the same rules as the previous settings parser.
-        serde_json::from_str::<serde_json::Value>(raw).map_err(D::Error::custom)?;
+        // Nested content was validated by the borrowed reader (never decoded).
         Ok(BagValue::Other)
     }
 }
 
-/// RawValue borrows the validated token. Decode into the wiping owner directly so serde_json's
-/// ordinary escape scratch never contains a decoded DSN. The token's UTF-8, quoting and escape
+/// Append `text` as a JSON string, escaped as serde_json wrote it (`"` `\` and the control characters, nothing
+/// else), straight into the wiping owner: a general writer would stage the DSN in a plain buffer.
+fn write_json_string(out: &mut SecureVec, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.extend_from_slice(b"\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
+            c if u32::from(c) < 0x20 => {
+                let n = usize::from(c as u8);
+                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[n >> 4], HEX[n & 15]]);
+            }
+            c => out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+        }
+    }
+    out.extend_from_slice(b"\"");
+}
+
+/// The raw token is borrowed and validated. Decode into the wiping owner directly so a general reader's
+/// escape scratch never contains a decoded DSN. The token's UTF-8, quoting and escape
 /// syntax have been validated; surrogate pairs still require validation as Unicode scalar values.
 fn secure_json_string(mut raw: &str) -> Option<SecureString> {
     let mut out = SecureString::with_capacity(raw.len());
