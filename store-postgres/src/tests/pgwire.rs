@@ -716,7 +716,7 @@ fn authentication_and_control_message_limits_preserve_data_rows() {
     assert_eq!(message_limit(b'R', true), 30_000);
     assert_eq!(message_limit(b'D', true), (1 << 30) + 4);
     // Every long-message type keeps the value ceiling after authentication, and only then.
-    for tag in [b'E', b'N', b'A', b'd', b'T'] {
+    for tag in *b"ENAdT" {
         assert_eq!(
             message_limit(tag, true),
             (1 << 30) + 4,
