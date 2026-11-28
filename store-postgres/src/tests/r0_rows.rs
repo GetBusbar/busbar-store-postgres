@@ -6,7 +6,7 @@
 //! backend's table names or column order.
 
 use crate::cells::{self, table, Cell};
-use busbar_plugin_abi::store::{R0_HEAD, R0_KEY, R0_METERING, R0_USAGE};
+use busbar_plugin_sdk::store::{R0_HEAD, R0_KEY, R0_METERING, R0_USAGE};
 
 /// Every legacy relation has a role (`usage_ledger` and `usage_windows` both held usage; `keys` held keys), and a
 /// head is the tag and the TEXT table id, then the table id, the role, `pk_cells` and one TEXT name per cell.
@@ -42,12 +42,12 @@ fn r0_rows_head_names_every_cell() {
 
 /// A value's cells as the SDK's own reader sees them: each cell's kind and its tail.
 fn read_back(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
-    let mut recs = busbar_plugin_abi::records::Records::new(bytes);
+    let mut recs = busbar_plugin_sdk::records::Records::new(bytes);
     let mut out = Vec::new();
     while let Some(rec) = recs.next_rec() {
         let (head, tail) = rec
             .expect("a well-formed record")
-            .pod_tail::<busbar_plugin_abi::store::CellRec>()
+            .pod_tail::<busbar_plugin_sdk::store::CellRec>()
             .expect("a CellRec");
         out.push((head.kind, tail.to_vec()));
     }
@@ -62,7 +62,7 @@ fn read_back(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
 #[test]
 fn r0_rows_round_trip_totals_exact() {
     use super::V;
-    use busbar_plugin_abi::store::{CELL_INT, CELL_TEXT};
+    use busbar_plugin_sdk::store::{CELL_INT, CELL_TEXT};
     let names = [
         "bucket_id",
         "window_start",
@@ -143,7 +143,7 @@ fn r0_rows_round_trip_totals_exact() {
 /// Native failures keep the same ABI classification through migration as through native open.
 #[test]
 fn native_creation_failures_keep_their_fail_codes() {
-    use busbar_plugin_abi::fail::{failed, refused};
+    use busbar_plugin_sdk::fail::{failed, refused};
 
     use crate::native::Failure;
 
@@ -162,7 +162,7 @@ fn native_creation_failures_keep_their_fail_codes() {
         assert_eq!(fail.code(), expected, "{failure:?}");
         assert_eq!(
             fail.text(),
-            busbar_plugin_abi::fail::Fail::from(failure).text()
+            busbar_plugin_sdk::fail::Fail::from(failure).text()
         );
     }
 }

@@ -6,8 +6,8 @@
 //! PostgreSQL server (QA owns that matrix); what is checked here is what the statements are handed.
 
 use super::*;
-use busbar_plugin_abi::kinds::store::plumbing::CommitSlot;
-use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_sdk::kinds::store::plumbing::CommitSlot;
+use busbar_plugin_sdk::records::{Reply, Writer};
 
 const DATASET: [u8; 16] = [7; 16];
 const WRITER: [u8; 16] = [2; 16];

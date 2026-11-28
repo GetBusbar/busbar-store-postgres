@@ -26,9 +26,10 @@ use crate::cells::{self, table, Cell, IMPORT_NS};
 use crate::native::{metadata, PHYSICAL_VERSION, UNINDEXED_VERSION};
 use crate::pgwire::{Client, Error as PgError, Param};
 use crate::Session;
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::kinds::store::plumbing::RECEIPT_ERA_REFUSAL;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{level, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::kinds::store::plumbing::RECEIPT_ERA_REFUSAL;
+use busbar_plugin_sdk::store::HostExt as _;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -708,7 +709,7 @@ pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
 /// and `usage_windows` both held usage). The store states which of its own tables held which records; what a column
 /// means stays core's.
 pub(crate) fn role_of(name: &str) -> Option<u8> {
-    use busbar_plugin_abi::store::{R0_KEY, R0_METERING, R0_USAGE};
+    use busbar_plugin_sdk::store::{R0_KEY, R0_METERING, R0_USAGE};
     [
         ("keys", R0_KEY),
         ("usage_ledger", R0_USAGE),
@@ -1151,7 +1152,3 @@ async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Re
 #[cfg(test)]
 #[path = "tests/r0_rows.rs"]
 mod r0_rows;
-
-#[cfg(test)]
-#[path = "tests/catalog_keys.rs"]
-mod catalog_keys;

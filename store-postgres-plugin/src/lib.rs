@@ -14,4 +14,4 @@ pub use busbar_store_postgres::{PostgresStore, PLUGIN};
 
 // The exported header, behind `dropped-in` (the cdylib build only).
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_store_postgres::PLUGIN);
+busbar_plugin_sdk::export!(busbar_store_postgres::PLUGIN);

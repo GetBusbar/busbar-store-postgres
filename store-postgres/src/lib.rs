@@ -138,7 +138,7 @@ impl Session {
     /// Open one op's connection through the host: connect, secure it when the settings ask,
     /// authenticate (a pooled connection the host hands back is already all three).
     pub(crate) async fn open(
-        h: &'static busbar_plugin_abi::host::Host,
+        h: &'static busbar_plugin_sdk::host::Host,
         shared: Arc<Shared>,
     ) -> Result<Self, String> {
         match Client::connect(h, &shared.registry, &shared.config, &shared.endpoint).await {

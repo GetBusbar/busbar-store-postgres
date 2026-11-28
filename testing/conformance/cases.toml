@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# The Postgres store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` against the
+# built image in CI. Converted from store-postgres-plugin/tests/{conformance,endpoint_paths}.rs (see the MR inventory).
+# A bad bag is refused as config before the store dials anything, so these need no server.
+format = "busbar.conformance.cases/1"
+kind = "store"
+
+[image]
+former_names = ["postgres", "busbar-store-postgres-plugin"]
+
+# INTERFACE-MOVE row 17: describe states the url as its one operator-written fetch position (purpose FETCH = 1,
+# pointer /url): item D_ENDPOINT_PATH (0x004F), body = EndpointPathRec { purpose u32, _r u32 } then the pointer.
+[describe]
+[[describe.items]]
+tag = 79
+body = { hex = "01 00 00 00 00 00 00 00 2f 75 72 6c" }
+
+[[migrate]]
+name = "a bag without a url is refused as config"
+bag = '{}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a url that is not text is refused as config"
+bag = '{"url":5}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a blank url is refused as config"
+bag = '{"url":"   "}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a url that is not a connection string is refused as config"
+bag = '{"url":"not a connection string"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "sslmode prefer is refused as config (BUSBAR-3142)"
+bag = '{"url":"postgres://u:pw@db.internal/busbar?sslmode=prefer"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "sslmode allow is refused as config (BUSBAR-3142)"
+bag = '{"url":"postgres://u:pw@db.internal/busbar?sslmode=allow"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a url without a user is refused as config"
+bag = '{"url":"postgres://db.internal/busbar"}'
+expect = { refused = "R_CONFIG" }
+

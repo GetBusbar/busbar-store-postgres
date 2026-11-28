@@ -3,8 +3,8 @@
 // the SCRAM proof are held by the SDK's wiping owners, never a plain `String`/`Vec` or a
 // `zeroize::Zeroizing` wrapper.
 use super::*;
-use busbar_plugin_abi::host::Digest;
-use busbar_plugin_test::wipe_counts;
+use busbar_plugin_sdk::host::Digest;
+use busbar_plugin_sdk::secure::wipe_counts;
 
 /// The SCRAM-SHA-256 client-final step: its message, and the server signature written into the caller's link in
 /// place (DIGEST-INTO: no `Digest` is returned or moved by value).
