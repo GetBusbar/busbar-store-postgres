@@ -4,7 +4,6 @@
 # A bad bag is refused as config before the store dials anything, so these need no server.
 format = "busbar.conformance.cases/1"
 kind = "store"
-suite_exempt = "service-backed store: the runner has no database service address in CI; its live suites run as host-driven plugin tests"
 
 # R131 (replaces tests/abi_scan.rs): the engine scan over every test-reachable file of this repository.
 [source]
@@ -68,3 +67,14 @@ code = "R_CONFIG"
 observe = { wipe = true }
 [open.needs]
 secrets = [{ pointer = "/url", value = "{canary}" }]
+
+# The store suite (C-STORE-INFO, the commit/read/scan cases, atomic commit) over the CI PostgreSQL service container:
+# the values of busbar-ci's `ci-postgres` job (BUSBAR_TEST_POSTGRES_URL = postgres://busbar:busbar@127.0.0.1:5432/busbar_store_qa),
+# spelled out because cases.toml has no environment interpolation. Plaintext on the loopback service (sslmode=disable).
+# Run by the `conformance-kind-postgres` leg (conformance-linux.yml).
+[[store]]
+name = "the store suite over the CI postgres service"
+settings = { url = "postgres://busbar:busbar@127.0.0.1:5432/busbar_store_qa?sslmode=disable" }
+[store.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 30000, live = 8, idle = 4, idle_lifetime_ms = 30000, read = 65536 }
+targets = [{ instance = "conformance", addr = "127.0.0.1:5432" }]
