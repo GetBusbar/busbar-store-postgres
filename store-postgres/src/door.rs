@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the PostgreSQL store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method
+//! THE KIND IMPL: the PostgreSQL store on the store kind (`busbar_plugin_sdk::Store`, IF §8.1). Every method
 //! decodes its request records, takes one connection through the host's Need steps (OPEN, STARTTLS, WRITE,
 //! READ, CLOSE: core owns the socket, its pool and its TLS), runs M1 over it and writes the answer records.
 //!
@@ -11,13 +11,13 @@
 //! The wire `check` declares every endpoint the url names (TRANSPORT-SECURITY-POLICY §2, §5: the store applies
 //! no loopback, unix or plaintext rule of its own; core judges what it is told).
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::need::{egress, need_flag};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{endpoint_purpose, settled, Full, Out, Reply, Writer};
-use busbar_plugin_abi::{store, Store};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{level, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::need::{egress, need_flag};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{endpoint_purpose, settled, Full, Out, Reply, Writer};
+use busbar_plugin_sdk::{store, Store};
 
 use crate::native::{self, Failure, Info, Page, Read};
 use crate::{requests, settings, ConnectionSettings, Session};
@@ -117,7 +117,7 @@ impl Open for PostgresStore {
         // per-namespace locks, the slot row, the fences, the guard and every predicate are read under the locks
         // before any write, and the slot row, the mutations and the generations are written in that transaction and
         // made durable by its one COMMIT. An error, a dropped transaction or a lost connection rolls it back. The
-        // native crash case (`tests/crash_host.rs`) cuts a commit after each of its native writes.
+        // crash injection (`native::cut`) cuts a commit after each of its native writes.
         d.facts(store::FB_ATOMIC_COMMIT)
             .schema(SETTINGS_SCHEMA)
             .max_out(OUT_MAX)
@@ -218,16 +218,16 @@ impl Store for PostgresStore {
                         generation,
                     },
                 )?;
-                let mut scratch = busbar_plugin_abi::secure::SecureVec::new();
+                let mut scratch = busbar_plugin_sdk::secure::SecureVec::new();
                 for (key, value) in &rows {
-                    busbar_plugin_abi::kinds::store::plumbing::write_row(
+                    busbar_plugin_sdk::kinds::store::plumbing::write_row(
                         &mut reply,
                         &mut scratch,
                         key,
                         value,
                     )
                     .map_err(|e| match e {
-                        busbar_plugin_abi::kinds::store::plumbing::RowErr::Full(e) => Fail::from(e),
+                        busbar_plugin_sdk::kinds::store::plumbing::RowErr::Full(e) => Fail::from(e),
                         _ => Fail::failed(failed::F_LIMIT),
                     })?;
                 }
@@ -281,4 +281,4 @@ impl Store for PostgresStore {
     }
 }
 
-busbar_plugin_abi::plugin!(Store, PostgresStore, former_names: "postgres,busbar-store-postgres-plugin");
+busbar_plugin_sdk::plugin!(Store, PostgresStore, former_names: "postgres,busbar-store-postgres-plugin");

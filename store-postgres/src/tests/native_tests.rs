@@ -275,12 +275,6 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
     }
 }
 
-#[path = "capacity_trace.rs"]
-mod capacity_trace;
-
-#[path = "scan_projection.rs"]
-mod scan_projection;
-
 /// A scan page stops where the 16 MiB answer is full, whatever `max_bytes` core asks for (its scans ask
 /// for 32 MiB): of three 6 MiB rows the answer carries two, so the page answers two and continues,
 /// instead of every scan of the namespace failing with a full reply.

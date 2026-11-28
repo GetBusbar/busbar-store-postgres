@@ -11,7 +11,7 @@
 //! bidirectional category changed from L after 3.2 keep their 3.2 category. Unassigned code points
 //! are refused in the input as well as the output (RFC 3454 §7), and an empty result is refused.
 
-use busbar_plugin_abi::secure::Overflow;
+use busbar_plugin_sdk::secure::Overflow;
 use stringprep::tables;
 use unicode_normalization::char::{canonical_combining_class, compose, decompose_compatible};
 

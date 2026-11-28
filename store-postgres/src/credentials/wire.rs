@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt};
 
 /// Why a credential message was not made: a fixed text, never a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

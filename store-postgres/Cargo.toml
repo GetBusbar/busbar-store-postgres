@@ -17,10 +17,10 @@ workspace = true
 # which exports the same header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # Owner-side credential normalization and SCRAM public framing.
 base64 = { workspace = true }
 # SASLprep (credentials/saslprep.rs): the RFC 3454 tables and the NFKC character functions.
@@ -45,5 +45,5 @@ foldhash = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
-# The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
+# `secure::wipe_counts` (the wipe counters the freed-byte unit tests read): the sdk itself, never the shipped image.
+busbar-plugin-sdk = { workspace = true, features = ["test-support"] }

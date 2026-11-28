@@ -117,7 +117,7 @@ impl Drop for SecureString {
 
 impl zeroize::ZeroizeOnDrop for SecureString {}
 
-pub(crate) use busbar_plugin_abi::secure::SecureVec;
+pub(crate) use busbar_plugin_sdk::secure::SecureVec;
 
 /// Equality that takes the same time wherever the first difference is.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

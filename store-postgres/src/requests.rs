@@ -6,11 +6,11 @@
 //! The decode of a commit is the SDK's (`plumbing::decode_commit`: slot validation N1, G1, G2), so the store
 //! decodes no control record and knows no writer, epoch or closure (STORE-TRANSACTIONS §2.5).
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::kinds::store::plumbing::{self as slot, CommitErr, CommitSlot, Use};
-use busbar_plugin_abi::records::{tag, Rec, RecErr, Records};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::kinds::store::plumbing::{self as slot, CommitErr, CommitSlot, Use};
+use busbar_plugin_sdk::records::{tag, Rec, RecErr, Records};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store as wire;
 
 /// Bytes the store holds of a caller's data: wiped when dropped.
 pub(crate) type Held = SecureVec;

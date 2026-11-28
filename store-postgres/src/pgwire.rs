@@ -22,8 +22,8 @@ use crate::secure::SecureString;
 #[cfg(test)]
 pub(crate) use crate::settings::dsn::target;
 use crate::wire::{why, Dial, Registry, Wire};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::secure::SecureVec;
 
 // The protocol codec: the messages this store reads and writes, and nothing of authentication
 // (the host holds that crypto).

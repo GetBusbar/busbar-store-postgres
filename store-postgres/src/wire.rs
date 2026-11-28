@@ -8,9 +8,9 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_abi::need::need::{self, Conn, NeedErr, Tls};
-use busbar_plugin_abi::need::{egress, TrustHandle};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::need::need::{self, Conn, NeedErr, Tls};
+use busbar_plugin_sdk::need::{egress, TrustHandle};
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The most pooled connections whose statement state the instance remembers: the template default
 /// (IF §6.1 rule (e)); past it the least recently kept goes, and its server session is reset before reuse.

@@ -4,8 +4,6 @@
 //! `requests_tests`.
 use super::*;
 
-mod crash_host;
-pub(crate) mod native_host;
 mod sslmode_promised;
 
 /// A clearly synthetic password generated at test time, so no credential-shaped literal sits in
@@ -125,7 +123,7 @@ fn declared_endpoints(dsn: &str) -> Vec<(String, u32)> {
 /// without `accept: plaintext`: there is no unix exemption).
 #[test]
 fn check_declares_the_sslmode_endpoint_table() {
-    use busbar_plugin_abi::need::need_flag::{TLS_INBAND, TLS_NONE};
+    use busbar_plugin_sdk::need::need_flag::{TLS_INBAND, TLS_NONE};
     for dsn in [
         "postgres://u@db.internal:5432/d",
         "postgres://u@db.internal:5432/d?sslmode=require",

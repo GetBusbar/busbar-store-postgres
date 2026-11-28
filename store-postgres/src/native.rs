@@ -19,12 +19,12 @@
 //! statements: they write nothing). A commit is three: the locks, the slot row and every check; the
 //! effects; `COMMIT` (a first use of a slot adds one).
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::kinds::store::plumbing::{
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::kinds::store::plumbing::{
     self as slot, CommitSlot, Judgement, SlotRow, Verdict,
 };
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::store as wire;
 
 use crate::pgtypes::IsNull;
 use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Transaction};
@@ -826,7 +826,7 @@ const TOO_LARGE: &str =
 
 /// What a record with a `body`-byte body costs the answer (past the address space: more than any answer).
 fn sized(body: usize) -> usize {
-    busbar_plugin_abi::records::record_size(body).unwrap_or(usize::MAX)
+    busbar_plugin_sdk::records::record_size(body).unwrap_or(usize::MAX)
 }
 
 /// What one ROW (`RowRec`, then the key and the value, `size` bytes together) costs the answer.
@@ -1184,6 +1184,31 @@ pub(crate) mod cut {
         let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
         let at = armed.iter().position(|(at, _)| *at == dataset)?;
         Some(armed.swap_remove(at).1)
+    }
+
+    /// The injection point's own contract (the live crash case moved out with busbar-plugin-test): an armed cut is
+    /// taken once per dataset and disarms, a re-arm replaces the earlier one, and a taken cut lets exactly its
+    /// number of native writes through, then answers unavailable.
+    #[test]
+    fn an_armed_cut_is_taken_once_per_dataset_and_lets_only_its_writes_through() {
+        use super::Cut;
+        let (a, b) = ([0xA1; 16], [0xB2; 16]);
+        arm(a, 5);
+        arm(a, 2);
+        arm(b, 0);
+        assert_eq!(take(a), Some(2), "a re-arm replaces the earlier cut");
+        assert_eq!(take(a), None, "taking disarms");
+        assert_eq!(take(b), Some(0));
+        arm(a, 2);
+        let mut cut = Cut::take(a);
+        assert!(cut.armed());
+        assert_eq!(cut.writes(1), 1);
+        assert!(cut.at().is_ok(), "the second write is made");
+        assert!(cut.at().is_err(), "the third is cut");
+        let mut none = Cut::take(a);
+        assert!(!none.armed());
+        assert_eq!(none.writes(4), 4, "a commit with no armed cut runs whole");
+        assert!(none.at().is_ok());
     }
 }
 

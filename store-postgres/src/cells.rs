@@ -11,7 +11,7 @@
 //! name), then the row's primary-key cells; value = the TEXT table id, then every cell of the row in the table's
 //! column order, as stored. Core's migrate gives it meaning; this store converts, clamps and groups nothing.
 
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::store as wire;
 
 pub(crate) use wire::IMPORT_NS;
 
@@ -99,7 +99,7 @@ pub(crate) fn tag_of(key: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::records::Records;
 
     /// What the SDK's own reader sees in a value: every cell a well-formed `CellRec` record.
     #[test]
