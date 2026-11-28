@@ -3,7 +3,7 @@
 # RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
 # markers in [patch.crates-io], and core's git URL. That block is core's root [patch.crates-io]
 # (GetBusbar/busbar Cargo.toml at the `.busbar-ref` revision), the rows this Cargo.lock reaches; core's
-# crates are named https://github.com/GetBusbar/busbar (CI fetches it from the forge). Heal rewrites both
+# crates are named https://github.com/GetBusbar/busbar.git (CI fetches it from the forge). Heal rewrites both
 # on repin, so a hand edit is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
@@ -30,7 +30,7 @@ edition = "2021"
 rust-version = "1.98"
 license = "Apache-2.0"
 publish = false
-repository = "https://github.com/GetBusbar/busbar-store-postgres"
+repository = "https://github.com/GetBusbar/busbar.git-store-postgres"
 
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
@@ -59,7 +59,7 @@ large_futures = "deny"
 test-only-features = []
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "414bb36204feaa13528e6dd5e6ba3c4258804879", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "ef2fb495715749eb5d982a116188e20889fef384", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
