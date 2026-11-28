@@ -46,5 +46,3 @@ foldhash = { workspace = true }
 # A test oracle only: not in the image.
 serde_json = { workspace = true, features = ["raw_value"] }
 jsonschema = { workspace = true }
-# The host-driven live-server proofs (native_host, crash_host, capacity_trace, catalog_keys, scan_projection).
-busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
