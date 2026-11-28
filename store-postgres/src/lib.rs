@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE POSTGRES STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-abi`): a
+//! THE POSTGRES STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-sdk`): a
 //! driver that runs STORE-TRANSACTIONS M1 over PostgreSQL and reports facts. It reaches its server only through
 //! the host's Need steps (OPEN, STARTTLS, WRITE, READ, CLOSE); domain records, claims, retention, fences and
 //! epochs belong to core. This crate is the LOGIC and its header ([`PLUGIN`], from `plugin!`); the dropped-in

@@ -7,7 +7,7 @@
 
 use crate::secure::{SecureString, SecureVec};
 use crate::ConnectionSettings;
-use busbar_plugin_abi::json as jsonf;
+use busbar_plugin_sdk::json as jsonf;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
