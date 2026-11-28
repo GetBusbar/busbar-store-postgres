@@ -214,3 +214,31 @@ mod custody_tests {
         assert!(parse(br#"{"url":"host=db user=u password=benign","x":"#).is_err());
     }
 }
+
+#[cfg(test)]
+mod depth_tests {
+    use super::parse;
+    use busbar_plugin_sdk::json as jsonf;
+
+    fn nested(depth: usize) -> Vec<u8> {
+        let mut bag = br#"{"url":"host=db user=u password=benign","x":"#.to_vec();
+        bag.extend(std::iter::repeat_n(b'[', depth));
+        bag.extend(std::iter::repeat_n(b']', depth));
+        bag.push(b'}');
+        bag
+    }
+
+    #[test]
+    fn a_bag_nested_past_the_depth_limit_is_refused_before_the_borrowed_reader() {
+        let error = parse(&nested(jsonf::MAX_JSON_DEPTH + 8)).err().unwrap();
+        assert_eq!(
+            error,
+            "invalid postgres plugin config: settings: the bag is not valid JSON"
+        );
+    }
+
+    #[test]
+    fn a_bag_nested_within_the_depth_limit_is_still_read() {
+        assert!(parse(&nested(4)).is_ok());
+    }
+}
