@@ -48,3 +48,5 @@ serde_json = { workspace = true, features = ["raw_value"] }
 jsonschema = { workspace = true }
 # `secure::wipe_counts` (the wipe counters the freed-byte unit tests read): the sdk itself, never the shipped image.
 busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
+# The host-driven live-server proofs (native_host, crash_host, capacity_trace, catalog_keys, scan_projection).
+busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }

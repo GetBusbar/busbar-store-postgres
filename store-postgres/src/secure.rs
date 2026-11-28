@@ -91,7 +91,7 @@ impl std::ops::Deref for SecureString {
 
 impl PartialEq for SecureString {
     fn eq(&self, other: &Self) -> bool {
-        busbar_plugin_abi::host::ct_eq(self.0.as_bytes(), other.0.as_bytes())
+        busbar_plugin_sdk::host::ct_eq(self.0.as_bytes(), other.0.as_bytes())
     }
 }
 impl Eq for SecureString {}
@@ -130,7 +130,7 @@ mod tests {
         let (code, _) = own.split_once("#[cfg(test)]").expect("a test module");
         assert!(
             !code.contains("fn constant_time_eq"),
-            "secure.rs defines its own constant-time compare; use busbar_plugin_abi::host::ct_eq"
+            "secure.rs defines its own constant-time compare; use busbar_plugin_sdk::host::ct_eq"
         );
     }
 

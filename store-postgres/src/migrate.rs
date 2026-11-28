@@ -1152,3 +1152,7 @@ async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Re
 #[cfg(test)]
 #[path = "tests/r0_rows.rs"]
 mod r0_rows;
+
+#[cfg(test)]
+#[path = "tests/catalog_keys.rs"]
+mod catalog_keys;

@@ -118,7 +118,7 @@ fn the_two_bag_refusals_are_pinned() {
     }
 }
 
-/// JSON-STANDARD: the plugin's JSON is `busbar_plugin_abi::json`; serde_json is a test oracle only.
+/// JSON-STANDARD: the plugin's JSON is `busbar_plugin_sdk::json`; serde_json is a test oracle only.
 #[test]
 fn serde_json_is_not_a_normal_dependency() {
     let manifest = include_str!("../Cargo.toml");
@@ -130,6 +130,6 @@ fn serde_json_is_not_a_normal_dependency() {
         !normal
             .lines()
             .any(|line| line.trim_start().starts_with("serde_json")),
-        "serde_json is declared under [dependencies]; use busbar_plugin_abi::json"
+        "serde_json is declared under [dependencies]; use busbar_plugin_sdk::json"
     );
 }
