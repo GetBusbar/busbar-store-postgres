@@ -31,6 +31,10 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
     } else {
         bag
     };
+    // The borrowed reader applies no depth guard, so a bag nested past the limit is refused before it is read.
+    if jsonf::exceeds_max_depth(bag, jsonf::MAX_JSON_DEPTH) {
+        return Err(format!("{BAD}: settings: the bag is not valid JSON"));
+    }
     // Replacing a duplicate URL or returning an error drops its wiping owner.
     // The reader borrows every string token from `bag`; only a key with escapes is decoded, into `scratch`.
     let mut scratch = SecureVec::zeroed(bag.len());
@@ -82,6 +86,9 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
 
 /// Whether `bag` is one valid JSON value of any kind (read, never decoded).
 fn is_json_value(bag: &[u8]) -> bool {
+    if jsonf::exceeds_max_depth(bag, jsonf::MAX_JSON_DEPTH) {
+        return false;
+    }
     let mut scratch = SecureVec::zeroed(bag.len());
     jsonf::from_slice_borrowed::<BagValue>(bag, &mut scratch[..]).is_ok()
 }
