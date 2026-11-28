@@ -4,6 +4,11 @@
 # A bad bag is refused as config before the store dials anything, so these need no server.
 format = "busbar.conformance.cases/1"
 kind = "store"
+suite_exempt = "service-backed store: the runner has no database service address in CI; its live suites run as host-driven plugin tests"
+
+# R131 (replaces tests/abi_scan.rs): the engine scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
 
 [image]
 former_names = ["postgres", "busbar-store-postgres-plugin"]
@@ -50,3 +55,16 @@ name = "a url without a user is refused as config"
 bag = '{"url":"postgres://db.internal/busbar"}'
 expect = { refused = "R_CONFIG" }
 
+
+# Wipe proof (replaces the wipe-counter unit tests of the credential and statement paths): the url the host
+# resolves is a canary that cannot parse, so open refuses it as config, and no copy of it may survive the instance
+# (Linux conformance leg only).
+[[open]]
+name = "a resolved url that does not parse is refused and no copy of it survives"
+settings = { url = { module = "fixture-source", settings = { name = "db-url" } } }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+observe = { wipe = true }
+[open.needs]
+secrets = [{ pointer = "/url", value = "{canary}" }]

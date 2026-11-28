@@ -59,10 +59,10 @@ large_futures = "deny"
 test-only-features = []
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "414bb36204feaa13528e6dd5e6ba3c4258804879", version = "=1.6.0-rc.2" }
 # Host-driven proofs the runner cannot express (live-server, crash-cut, socket tests) stay on the plugin test facade,
 # dev-only, pending the owner ruling; the same engine rev as the sdk row.
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "414bb36204feaa13528e6dd5e6ba3c4258804879" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -163,3 +163,10 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 sonic-number = "=0.1.3"
 ulid = "1"
 
+
+[patch.crates-io]
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar fe200f873340ed8a8b55c4f52b14a17684e107fa Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
+# (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
+# END RENDERED by `busbar-release plugin heal`
