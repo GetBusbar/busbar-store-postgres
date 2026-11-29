@@ -56,7 +56,7 @@ large_futures = "deny"
 # SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
 # contract test feature or a loader/facade feature (`dropped-in` is the packaging switch).
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["golden"]
 
 [workspace.dependencies]
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "db2b0c4d804094b827e7504b8e7ce0a853300f9a", version = "=1.6.0-rc.2" }
