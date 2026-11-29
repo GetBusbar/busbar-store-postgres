@@ -42,6 +42,11 @@ percent-encoding = { workspace = true }
 # Request-path hash maps (the prepared-statement cache, the kept sessions).
 foldhash = { workspace = true }
 
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
 # A test oracle only: not in the image.
 serde_json = { workspace = true, features = ["raw_value"] }
