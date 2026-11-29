@@ -22,8 +22,8 @@ use crate::secure::SecureString;
 #[cfg(test)]
 pub(crate) use crate::settings::dsn::target;
 use crate::wire::{why, Dial, Registry, Wire};
-use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::Ctx;
 
 // The protocol codec: the messages this store reads and writes, and nothing of authentication
 // (the host holds that crypto).
@@ -571,7 +571,7 @@ fn is_stale_statement(e: &Error) -> bool {
 pub struct Client {
     wire: Wire,
     /// The host, for the crypto of the authentication exchange.
-    h: &'static Host,
+    h: Ctx<'static>,
     authenticated: bool,
     credentials: Arc<CredUrl>,
     buf: ReceiveBuffer,
@@ -699,7 +699,7 @@ impl Client {
     /// Connect through the host (OPEN) to the server `cfg` names, secure the connection when `cfg`
     /// asks, and authenticate; a pooled connection the host hands back is already both.
     pub async fn connect(
-        h: &'static Host,
+        h: Ctx<'static>,
         registry: &Arc<Registry<Statements>>,
         cfg: &Config,
         preferred: &AtomicUsize,
@@ -739,7 +739,7 @@ impl Client {
     /// One endpoint's connect: dial, secure, authenticate, check the session's kind. A failure
     /// closes the connection (never pooled).
     async fn attempt(
-        h: &'static Host,
+        h: Ctx<'static>,
         registry: &Arc<Registry<Statements>>,
         cfg: &Config,
         endpoint: &Endpoint,
@@ -749,7 +749,7 @@ impl Client {
         } else {
             Dial::Inband
         };
-        let wire = Wire::open(&endpoint.address, dial, &endpoint.name)
+        let wire = Wire::open(h, &endpoint.address, dial, &endpoint.name)
             .await
             .map_err(|e| Error::connect(why(e)))?;
         let (mut c, known) = Self::over(h, registry, wire, cfg);
@@ -765,7 +765,7 @@ impl Client {
     /// A client over `wire`: a pooled connection takes back the statements this instance kept
     /// for it (IF §6.1 rule (b)); a new one starts empty.
     fn over(
-        h: &'static Host,
+        h: Ctx<'static>,
         registry: &Arc<Registry<Statements>>,
         wire: Wire,
         cfg: &Config,

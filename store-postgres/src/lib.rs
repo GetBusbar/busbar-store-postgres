@@ -34,7 +34,6 @@ mod pgtypes;
     )
 )]
 mod pgwire;
-mod requests;
 mod secure;
 // The cold sibling of the marked modules (LR-157): the text a failure keeps, only.
 mod cold;
@@ -138,7 +137,7 @@ impl Session {
     /// Open one op's connection through the host: connect, secure it when the settings ask,
     /// authenticate (a pooled connection the host hands back is already all three).
     pub(crate) async fn open(
-        h: &'static busbar_plugin_sdk::host::Host,
+        h: busbar_plugin_sdk::typed::Ctx<'static>,
         shared: Arc<Shared>,
     ) -> Result<Self, String> {
         match Client::connect(h, &shared.registry, &shared.config, &shared.endpoint).await {

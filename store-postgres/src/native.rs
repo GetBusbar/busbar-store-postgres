@@ -20,16 +20,17 @@
 //! effects; `COMMIT` (a first use of a slot adds one).
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_sdk::kinds::store::plumbing::{
-    self as slot, CommitSlot, Judgement, SlotRow, Verdict,
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
+use busbar_plugin_sdk::typed::store::plumbing::{
+    self as slot, CommitSlot, Judgement, SlotRow, Use, Verdict,
 };
-use busbar_plugin_sdk::store as wire;
+use busbar_plugin_sdk::typed::store::{self as wire, room};
+use busbar_plugin_sdk::typed::Ctx;
 
 use crate::pgtypes::IsNull;
 use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Transaction};
-use crate::requests::{self, CommitReq, Held, Mutation, ReadReq, ScanReq};
 use crate::Session;
+use busbar_plugin_sdk::secure::SecureVec as Held;
 
 /// The store's physical format: STORE-TRANSACTIONS r39's records plus one row per (writer, slot), no
 /// epoch rows (format 3), and the scan index (format 4). Format 3 is brought to 4 at open
@@ -178,7 +179,7 @@ struct At<'a> {
 }
 
 impl<'a> At<'a> {
-    fn new(h: &Host, namespace: [u8; 16], key: &'a [u8]) -> Result<Self, Failure> {
+    fn new(h: Ctx<'_>, namespace: [u8; 16], key: &'a [u8]) -> Result<Self, Failure> {
         Ok(Self {
             namespace,
             key,
@@ -187,13 +188,13 @@ impl<'a> At<'a> {
     }
 
     /// The generation record of namespace `ns`: the record at key `ns` in `GENERATION_NS`.
-    fn generation(h: &Host, ns: &'a [u8; 16]) -> Result<Self, Failure> {
+    fn generation(h: Ctx<'_>, ns: &'a [u8; 16]) -> Result<Self, Failure> {
         Self::new(h, wire::GENERATION_NS, ns)
     }
 }
 
 /// SHA-256 of the namespace then the key, by the host's crypto.
-fn locator(h: &Host, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failure> {
+fn locator(h: Ctx<'_>, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failure> {
     let size = namespace
         .len()
         .checked_add(key.len())
@@ -202,7 +203,8 @@ fn locator(h: &Host, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failu
     bytes.extend(namespace).map_err(|_| Failure::Overloaded)?;
     bytes.extend(key).map_err(|_| Failure::Overloaded)?;
     let mut digest = Digest::empty();
-    h.digest_into(Hash::Sha256, bytes.as_slice(), &mut digest)
+    h.services()
+        .digest_into(Hash::Sha256, bytes.as_slice(), &mut digest)
         .map_err(|_| Failure::Unavailable)?;
     <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Failure::Corrupt)
 }
@@ -210,9 +212,10 @@ fn locator(h: &Host, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Failu
 /// The native advisory-lock key of a namespace: 63 bits of its SHA-256. The hash is only the native key,
 /// never an order; a 63-bit collision between two transactions can form a cycle, which PostgreSQL detects
 /// (40P01), rolling back with nothing written, and `db` answers `Unavailable`, which core resends.
-fn namespace_lock(h: &Host, namespace: &[u8; 16]) -> Result<i64, Failure> {
+fn namespace_lock(h: Ctx<'_>, namespace: &[u8; 16]) -> Result<i64, Failure> {
     let mut digest = Digest::empty();
-    h.digest_into(Hash::Sha256, namespace, &mut digest)
+    h.services()
+        .digest_into(Hash::Sha256, namespace, &mut digest)
         .map_err(|_| Failure::Unavailable)?;
     let head: [u8; 8] = digest.as_slice()[..8]
         .try_into()
@@ -469,7 +472,7 @@ fn gets<'a, 'b>(ats: &'b [At<'a>]) -> impl Iterator<Item = Q<'a>> + Send + 'b {
 }
 
 /// The plan's native keys: the SDK's order, each namespace's hash as its key.
-fn plan_of(h: &Host, order: &[([u8; 16], bool)]) -> Result<Vec<(i64, bool)>, Failure> {
+fn plan_of(h: Ctx<'_>, order: &[([u8; 16], bool)]) -> Result<Vec<(i64, bool)>, Failure> {
     order
         .iter()
         .map(|(ns, exclusive)| Ok((namespace_lock(h, ns)?, *exclusive)))
@@ -754,6 +757,99 @@ pub(crate) async fn clock(
     })
 }
 
+/// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
+pub(crate) fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Failure> {
+    if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
+        return Err(Failure::Invalid(
+            "a time guard carries a flag outside the two bounds",
+        ));
+    }
+    let lower = guard.flags & wire::TIME_NOT_BEFORE == 0 || now >= guard.not_before;
+    let upper = guard.flags & wire::TIME_BEFORE == 0 || now < guard.before;
+    Ok(lower && upper)
+}
+
+fn limit() -> Fail {
+    Fail::failed(failed::F_LIMIT)
+}
+
+/// A read, copied out of its request view (the view lives only inside `with`; the connection awaits).
+pub(crate) struct ReadReq {
+    dataset: [u8; 16],
+    guard: wire::TimeGuard,
+    addresses: Vec<([u8; 16], Held)>,
+}
+
+impl ReadReq {
+    pub(crate) fn of(r: &wire::Read<'_>) -> Result<Self, Fail> {
+        let mut addresses = Vec::new();
+        for (namespace, key) in r.addresses() {
+            addresses.try_reserve(1).map_err(|_| limit())?;
+            addresses.push((namespace, held(key).map_err(|_| limit())?));
+        }
+        Ok(Self {
+            dataset: r.dataset,
+            guard: r.guard,
+            addresses,
+        })
+    }
+
+    /// Step 0's lock order over a read's addresses (all shared).
+    fn lock_order(&self) -> Vec<([u8; 16], bool)> {
+        slot::prelude_order(
+            self.addresses
+                .iter()
+                .map(|(ns, key)| (ns, key.as_slice(), Use::Read)),
+        )
+    }
+}
+
+/// One ordered namespace page, copied out of its request view.
+pub(crate) struct ScanReq {
+    dataset: [u8; 16],
+    namespace: [u8; 16],
+    prefix: Held,
+    after: Option<Held>,
+    /// The generation the scan is pinned to (`SCAN_FLAG_GENERATION`).
+    pinned: Option<u64>,
+    allow_change: bool,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl ScanReq {
+    pub(crate) fn of(s: &wire::Scan<'_>) -> Result<Self, Fail> {
+        Ok(Self {
+            dataset: s.dataset,
+            namespace: s.namespace,
+            prefix: held(s.prefix).map_err(|_| limit())?,
+            after: s.after.map(|a| held(a).map_err(|_| limit())).transpose()?,
+            pinned: s.pinned.then_some(s.generation),
+            allow_change: s.allow_change,
+            max_rows: usize::try_from(s.max_rows).unwrap_or(usize::MAX),
+            max_bytes: usize::try_from(s.max_bytes).unwrap_or(usize::MAX),
+        })
+    }
+}
+
+/// Step 0's lock set and order (N12) for a commit: every FENCE, PREDICATE and MUTATION address, each namespace
+/// once in byte order, exclusive when mutated.
+pub(crate) fn lock_plan(c: &slot::Commit<'_>) -> Result<Vec<([u8; 16], bool)>, Fail> {
+    slot::try_prelude_order(
+        c.head
+            .fences
+            .iter()
+            .chain(&c.predicates)
+            .map(|c| (&c.namespace, c.key, Use::Condition))
+            .chain(
+                c.mutations
+                    .iter()
+                    .map(|m| (&m.namespace, m.key, Use::Mutation)),
+            ),
+    )
+    .map_err(|_| limit())
+}
+
 /// A read's answer.
 pub(crate) enum Read {
     /// The time guard failed at this observation.
@@ -767,7 +863,7 @@ pub(crate) enum Read {
 
 pub(crate) async fn read(
     s: &mut Session,
-    h: &'static Host,
+    h: Ctx<'static>,
     info: Info,
     r: ReadReq,
 ) -> Result<Read, Failure> {
@@ -780,7 +876,7 @@ pub(crate) async fn read(
     let ats = r
         .addresses
         .iter()
-        .map(|a| At::new(h, a.namespace, &a.key))
+        .map(|(namespace, key)| At::new(h, *namespace, key))
         .collect::<Result<Vec<_>, _>>()?;
     // The locks, the binding, the clock and every value: one round trip. The values are read
     // behind the clock a time guard is judged at; a failed guard answers none of them.
@@ -795,9 +891,7 @@ pub(crate) async fn read(
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
     let now = observed(&one(&mut tx)?)?;
-    let answer = if !requests::permits(&r.guard, now)
-        .map_err(|_| Failure::Invalid("a time guard carries a flag outside the two bounds"))?
-    {
+    let answer = if !permits(&r.guard, now)? {
         Read::GuardFailed { observed_at: now }
     } else {
         let mut values = Vec::new();
@@ -826,7 +920,7 @@ const TOO_LARGE: &str =
 
 /// What a record with a `body`-byte body costs the answer (past the address space: more than any answer).
 fn sized(body: usize) -> usize {
-    busbar_plugin_sdk::records::record_size(body).unwrap_or(usize::MAX)
+    room(body)
 }
 
 /// What one ROW (`RowRec`, then the key and the value, `size` bytes together) costs the answer.
@@ -873,7 +967,7 @@ pub(crate) enum Page {
 
 pub(crate) async fn scan(
     s: &mut Session,
-    h: &'static Host,
+    h: Ctx<'static>,
     info: Info,
     r: ScanReq,
 ) -> Result<Page, Failure> {
@@ -1051,17 +1145,17 @@ async fn evaluated(
 }
 
 /// The addresses of a commit's FENCEs or PREDICATEs, in their order.
-fn ats_of<'a>(h: &Host, conds: &'a [requests::Cond]) -> Result<Vec<At<'a>>, Failure> {
+fn ats_of<'a>(h: Ctx<'_>, conds: &[slot::Cond<'a>]) -> Result<Vec<At<'a>>, Failure> {
     conds
         .iter()
-        .map(|c| At::new(h, c.namespace, &c.key))
+        .map(|c| At::new(h, c.namespace, c.key))
         .collect()
 }
 
 /// Whether a FENCE or PREDICATE holds against the record the server answered for it (the next
 /// answer).
-fn holds(tx: &mut Transaction<'_>, c: &requests::Cond, at: At<'_>) -> Result<bool, Failure> {
-    fetched(tx, at, |value| Ok(slot::holds(c.tag, &c.expected, value)))
+fn holds(tx: &mut Transaction<'_>, c: &slot::Cond<'_>, at: At<'_>) -> Result<bool, Failure> {
+    fetched(tx, at, |value| Ok(slot::holds(c.tag, c.expected, value)))
 }
 
 /// Exact binary parameter lengths of the statements that carry candidate-sized data.
@@ -1070,7 +1164,7 @@ fn holds(tx: &mut Transaction<'_>, c: &requests::Cond, at: At<'_>) -> Result<boo
 /// parameters (at most six, with at most 32 bytes each), so their Bind frames fit even
 /// the longest generated statement name. SQL texts and the other frontend frames are
 /// fixed and representable. A transaction is a sequence of frames, not one sized frame.
-fn mutation_bind(m: &Mutation) -> Result<(&'static str, [usize; 5], usize), Failure> {
+fn mutation_bind(m: &slot::Mut<'_>) -> Result<(&'static str, [usize; 5], usize), Failure> {
     Ok(match m.tag {
         wire::MUTATION_PUT => (PUT, [32, 16, m.key.len(), m.value.len(), 0], 4),
         wire::MUTATION_DELETE => (DELETE, [32, 16, m.key.len(), 0, 0], 3),
@@ -1090,7 +1184,7 @@ fn mutation_bind(m: &Mutation) -> Result<(&'static str, [usize; 5], usize), Fail
 /// A refusal is specific to this immutable candidate's outgoing representation. Nothing
 /// has begun and no mutation, slot, or generation work has been sent. Passing this check
 /// must never reclassify errors from the later transaction as permanent capacity.
-async fn candidate_representable(s: &mut Session, c: &CommitReq) -> Result<bool, Failure> {
+async fn candidate_representable(s: &mut Session, c: &slot::Commit<'_>) -> Result<bool, Failure> {
     use crate::pgtypes::Type;
 
     for m in &c.mutations {
@@ -1217,13 +1311,14 @@ pub(crate) mod cut {
 /// session is released. `fp` is the candidate's fingerprint (the digest of the request bytes).
 pub(crate) async fn commit(
     s: &mut Session,
-    h: &'static Host,
+    h: Ctx<'static>,
     info: Info,
     fp: [u8; 32],
-    c: CommitReq,
+    c: &slot::Commit<'_>,
+    order: &[([u8; 16], bool)],
 ) -> Result<wire::Committed, Failure> {
     // Step 1: bind to the opened dataset (the slot fields were validated by the decode, N1).
-    if c.id.dataset != info.dataset {
+    if c.head.id.dataset != info.dataset {
         return Err(Failure::Invalid(
             "request names a dataset this instance did not open",
         ));
@@ -1231,26 +1326,25 @@ pub(crate) async fn commit(
     // The native conformance subject's crash injection (tests only): see [`Cut`].
     let mut cut = Cut::take(info.dataset);
     // The slot is below MAX_SLOTS, so it fits int4; a sequence beyond int8 cannot be recorded.
-    let row: Option<Row3> = match c.slot {
+    let row: Option<Row3> = match c.head.slot {
         CommitSlot::Slotted { slot, seq } => Some((
             i32::try_from(slot).map_err(|_| Failure::Invalid("slot beyond int4"))?,
             i64::try_from(seq).map_err(|_| Failure::Invalid("sequence beyond int8"))?,
         )),
         CommitSlot::SelfFenced => None,
     };
-    if !candidate_representable(s, &c).await? {
+    if !candidate_representable(s, c).await? {
         let observed_at = capacity_observation(s, info).await?;
         return Ok(committed(wire::COMMIT_CAPACITY_REFUSED, observed_at, &info));
     }
-    let writer = c.id.writer;
+    let writer = c.head.id.writer;
     // Step 0: the locks, in `prelude_order`.
-    let plan = plan_of(h, c.lock_order())?;
+    let plan = plan_of(h, order)?;
     // Every record the checks read, each address made once: the fences, the predicates, and the
     // generation of each namespace the candidate mutates.
-    let fences = ats_of(h, &c.fences)?;
+    let fences = ats_of(h, &c.head.fences)?;
     let predicates = ats_of(h, &c.predicates)?;
-    let generations = c
-        .namespace_plan
+    let generations = order
         .iter()
         .filter_map(|(ns, exclusive)| exclusive.then_some(ns))
         .map(|ns| Ok((At::generation(h, ns)?, ns)))
@@ -1276,7 +1370,7 @@ pub(crate) async fn commit(
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
     // Step 2: the slot record. A missing row counts as seq 0.
-    if let (Some((index, _)), CommitSlot::Slotted { seq, .. }) = (row, c.slot) {
+    if let (Some((index, _)), CommitSlot::Slotted { seq, .. }) = (row, c.head.slot) {
         let current = match locked_slot(opt(&mut tx)?)? {
             Some(current) => current,
             None => {
@@ -1311,7 +1405,7 @@ pub(crate) async fn commit(
     }
     // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
     let mut fenced = false;
-    for (k, fence) in c.fences.iter().enumerate() {
+    for (k, fence) in c.head.fences.iter().enumerate() {
         if !holds(&mut tx, fence, fences[k])? {
             skip(&mut tx, &fences[k + 1..])?;
             fenced = true;
@@ -1323,8 +1417,7 @@ pub(crate) async fn commit(
     if fenced {
         return Ok(committed(wire::COMMIT_FENCED, observed_at, &info));
     }
-    let guard_ok = requests::permits(&c.guard, observed_at)
-        .map_err(|_| Failure::Invalid("a time guard carries a flag outside the two bounds"))?;
+    let guard_ok = permits(&c.head.guard, observed_at)?;
     if !guard_ok {
         return evaluated(tx, writer, row, &fp, Verdict::TimeGuard, observed_at, &info).await;
     }
@@ -1372,7 +1465,7 @@ struct Recorded {
 
 /// One mutation with the addresses its statements need.
 struct Effect<'a> {
-    m: &'a Mutation,
+    m: &'a slot::Mut<'a>,
     /// The record a put or delete touches; none for a range.
     at: Option<At<'a>>,
 }
@@ -1427,8 +1520,8 @@ fn put_answered(tx: &mut Transaction<'_>) -> Result<(), Failure> {
 /// statement sent ahead of a refusal is rolled back with it.
 async fn write_effects(
     tx: &mut Transaction<'_>,
-    h: &'static Host,
-    mutations: &[Mutation],
+    h: Ctx<'static>,
+    mutations: &[slot::Mut<'_>],
     advances: &[(At<'_>, &[u8; 16], u64)],
     slot: &Recorded,
     cut: &mut Cut,
@@ -1437,9 +1530,7 @@ async fn write_effects(
         .iter()
         .map(|m| {
             let at = match m.tag {
-                wire::MUTATION_PUT | wire::MUTATION_DELETE => {
-                    Some(At::new(h, m.namespace, &m.key)?)
-                }
+                wire::MUTATION_PUT | wire::MUTATION_DELETE => Some(At::new(h, m.namespace, m.key)?),
                 _ => None,
             };
             Ok(Effect { m, at })

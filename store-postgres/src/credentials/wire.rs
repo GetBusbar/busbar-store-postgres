@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
+use busbar_plugin_sdk::typed::Ctx;
 
 /// Why a credential message was not made: a fixed text, never a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +52,8 @@ impl std::ops::Deref for ScramNonce {
 
 /// A fresh 24-character PostgreSQL SCRAM nonce (printable ASCII excluding comma), from the host's
 /// random source.
-pub(crate) fn pg_scram_nonce(h: &Host) -> Result<ScramNonce, Refused> {
+pub(crate) fn pg_scram_nonce(cx: Ctx<'_>) -> Result<ScramNonce, Refused> {
+    let h = cx.services();
     let mut nonce = [0u8; 24];
     let mut len = 0;
     while len < 24 {
@@ -182,10 +184,11 @@ impl Password {
 
     pub(crate) fn pg_md5_message(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         user: &str,
         salt: [u8; 4],
     ) -> Result<SecureVec, Refused> {
+        let h = cx.services();
         self.allows(PgAuth::Md5, PG_MD5_REFUSED)?;
         let first = concat(&[&self.original, user.as_bytes()]);
         let mut digest = Digest::empty();
@@ -202,24 +205,25 @@ impl Password {
 
     pub(crate) fn pg_scram_sha256_postgres(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         client_first_bare: &str,
         server_first: &str,
         channel_binding: &[u8],
         link: &mut ScramLink,
     ) -> Result<SecureVec, Refused> {
-        self.scram(h, client_first_bare, server_first, channel_binding, link)
+        self.scram(cx, client_first_bare, server_first, channel_binding, link)
     }
 
     /// The client-final message; the server signature is written into `link` in place.
     fn scram(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         client_first_bare: &str,
         server_first: &str,
         channel_binding: &[u8],
         link: &mut ScramLink,
     ) -> Result<SecureVec, Refused> {
+        let h = cx.services();
         self.allows(PgAuth::ScramSha256, PG_SCRAM_REFUSED)?;
         const BAD: Refused = Refused("the SCRAM server-first message is malformed");
         fn attr<'m>(msg: &'m str, k: &str) -> Option<&'m str> {
