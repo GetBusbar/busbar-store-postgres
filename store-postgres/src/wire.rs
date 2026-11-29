@@ -8,9 +8,9 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_sdk::need::need::{self, Conn, NeedErr, Tls};
-use busbar_plugin_sdk::need::{egress, TrustHandle};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::conn::{Conn, Tls};
+use busbar_plugin_sdk::typed::{egress, Ctx, NeedErr, TrustHandle};
 
 /// The most pooled connections whose statement state the instance remembers: the template default
 /// (IF §6.1 rule (e)); past it the least recently kept goes, and its server session is reset before reuse.
@@ -32,6 +32,7 @@ pub(crate) enum Dial {
 
 /// One host connection and what is read from it.
 pub(crate) struct Wire {
+    cx: Ctx<'static>,
     conn: Option<Conn>,
     /// The pooled-connection id (OPEN's data1): the key of this session's kept state.
     pooled: u64,
@@ -45,7 +46,12 @@ pub(crate) struct Wire {
 
 impl Wire {
     /// OPEN `dest` (`host:port` or `unix:/path`) for the server named `sni`.
-    pub(crate) async fn open(dest: &str, dial: Dial, sni: &str) -> Result<Self, NeedErr> {
+    pub(crate) async fn open(
+        cx: Ctx<'static>,
+        dest: &str,
+        dial: Dial,
+        sni: &str,
+    ) -> Result<Self, NeedErr> {
         let tls = match dial {
             Dial::Plain => Tls::None,
             Dial::Inband => Tls::Inband {
@@ -55,8 +61,11 @@ impl Wire {
                 cert: None,
             },
         };
-        let opened = need::open(dest, tls, egress::OPERATOR_INFRASTRUCTURE).await?;
+        let opened = cx
+            .conn_open(dest, tls, egress::OPERATOR_INFRASTRUCTURE)
+            .await?;
         Ok(Self {
+            cx,
             conn: Some(opened.conn),
             pooled: opened.pooled,
             reused: opened.reused,
@@ -80,27 +89,28 @@ impl Wire {
     /// STARTTLS after the server's `S`: verified, always, against the host's trust store.
     pub(crate) async fn upgrade_secure(&mut self, sni: &str) -> Result<(), NeedErr> {
         let conn = self.conn.as_ref().ok_or(NeedErr::Closed)?;
-        need::starttls(
-            conn,
-            Tls::Required {
-                sni,
-                alpn: &[],
-                trust: TrustHandle::NONE,
-            },
-        )
-        .await
+        self.cx
+            .starttls(
+                conn,
+                Tls::Required {
+                    sni,
+                    alpn: &[],
+                    trust: TrustHandle::NONE,
+                },
+            )
+            .await
     }
 
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), NeedErr> {
         let conn = self.conn.as_ref().ok_or(NeedErr::Closed)?;
-        need::write(conn, bytes).await
+        self.cx.write(conn, bytes).await
     }
 
     /// Read at least one byte into the input buffer, or answer 0 at the peer's EOF.
     pub(crate) async fn fill(&mut self) -> Result<usize, NeedErr> {
         let conn = self.conn.as_ref().ok_or(NeedErr::Closed)?;
         let before = self.input.len();
-        let eof = need::read_into(conn, READ_MAX, &mut self.input).await?;
+        let eof = self.cx.read_into(conn, READ_MAX, &mut self.input).await?;
         if eof && self.input.len() == before {
             return Ok(0);
         }
@@ -115,7 +125,7 @@ impl Wire {
     /// CLOSE: pooled when `reusable` (the session is idle and whole), else dropped. Never fails.
     pub(crate) async fn close(&mut self, reusable: bool) {
         if let Some(conn) = self.conn.take() {
-            let _ = need::close(conn, reusable).await;
+            let _ = self.cx.close(conn, reusable).await;
         }
     }
 }

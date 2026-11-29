@@ -59,7 +59,7 @@ large_futures = "deny"
 test-only-features = ["golden"]
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "db2b0c4d804094b827e7504b8e7ce0a853300f9a", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "998240e3294505dcf2d0691fdae4b9e6dd1cb16a", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
