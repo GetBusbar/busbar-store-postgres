@@ -63,7 +63,7 @@ deny = [
     { crate = "hmac", reason = "HMAC goes through busbar-crypto (core #289)" },
     { crate = "md-5", wrappers = ["busbar-crypto-backend"], reason = "MD5 only as busbar-crypto-backend's Q9a legacy exception (core #289)" },
     { crate = "rand", wrappers = ["dimpl"], reason = "randomness goes through busbar-crypto (core #289); rand only under its DTLS stack" },
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 7d311a5d7f851c7e803d102d69c2e4b26816c1ba deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi"], reason = "dynamic libraries load only through busbar-ffi's door to an image (feature loader), the one unsafe crate, driven by busbar-plugin-loader's stage" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
     { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -262,7 +262,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
-    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 7d311a5d7f851c7e803d102d69c2e4b26816c1ba deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar.git",
     # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers; offered upstream. Exact revisions in the
     # root/dist [patch.crates-io] rows and locks.
