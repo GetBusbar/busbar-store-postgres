@@ -1480,16 +1480,16 @@ fn effect_stmts<'a>(
 ) -> impl Iterator<Item = Q<'a>> + Send + 'a {
     let writes = effects.iter().flat_map(|e| {
         let (check, effect) = match (e.m.tag, e.at) {
-            (wire::MUTATION_PUT, Some(at)) => (None, Q::Put(at, e.m.value.as_slice())),
+            (wire::MUTATION_PUT, Some(at)) => (None, Q::Put(at, e.m.value)),
             (wire::MUTATION_DELETE, Some(at)) => (Some(at), Q::Delete(at)),
             _ if e.m.namespace == wire::SLOT_NS => (
                 None,
                 // The decode guarantees a 16-byte writer prefix (G2).
-                Q::CloseSlots(<[u8; 16]>::try_from(e.m.key.as_slice()).unwrap_or([0; 16])),
+                Q::CloseSlots(<[u8; 16]>::try_from(e.m.key).unwrap_or([0; 16])),
             ),
             _ => (
                 None,
-                Q::DeleteRange(&e.m.namespace, e.m.key.as_slice(), e.m.exact_length),
+                Q::DeleteRange(&e.m.namespace, e.m.key, e.m.exact_length),
             ),
         };
         check

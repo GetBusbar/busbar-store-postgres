@@ -236,11 +236,11 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
         (wire::MUTATION_DELETE_RANGE, wire::SLOT_NS, 16),
     ] {
         let key: &[u8] = if ns == wire::SLOT_NS { &[7; 16] } else { key };
-        let mutation = Mutation {
+        let mutation = slot::Mut {
             namespace: ns,
             tag,
-            key: held(key).unwrap(),
-            value: held(value).unwrap(),
+            key,
+            value,
             exact_length: length,
         };
         let at = At {
