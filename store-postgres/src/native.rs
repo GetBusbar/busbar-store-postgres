@@ -1173,7 +1173,7 @@ fn mutation_bind(m: &slot::Mut<'_>) -> Result<(&'static str, [usize; 5], usize),
             let (_, length) = length_text(&m.exact_length).map_err(|_| Failure::Unavailable)?;
             (
                 DELETE_RANGE,
-                [16, key_head(&m.key).len(), KEY_HEAD, m.key.len(), length],
+                [16, key_head(m.key).len(), KEY_HEAD, m.key.len(), length],
                 5,
             )
         }

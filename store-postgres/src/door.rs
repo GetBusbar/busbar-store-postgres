@@ -181,7 +181,7 @@ impl Store for PostgresStore {
     }
 
     async fn read(&self, cx: Ctx<'static>, q: ReadReq, out: &mut Values) -> Result<(), Fail> {
-        let request = q.with(|read| native::ReadReq::of(read))?;
+        let request = q.with(native::ReadReq::of)?;
         let info = self.info_of()?;
         let mut s = self.session(cx).await?;
         let answer = native::read(&mut s, cx, info, request).await;
