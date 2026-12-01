@@ -69,15 +69,17 @@ observe = { wipe = true }
 secrets = [{ pointer = "/url", value = "{canary}" }]
 
 # The store suite (C-STORE-INFO, the commit/read/scan cases, atomic commit) over the CI PostgreSQL service container:
-# busbar-ci's `ci-postgres` service (user busbar, password busbar, database busbar_store_qa on 127.0.0.1:5432), spelled out
-# because cases.toml has no environment interpolation for the url. busbar 1.6.0 connects only over verified TLS, loopback
+# busbar-ci's `ci-postgres` service (user busbar, password busbar, on 127.0.0.1:5432), spelled out
+# because cases.toml has no environment interpolation for the url. Every suite case must open an empty dataset, so the
+# url names the database {instance}: postgres-init.sh creates one per suite instance (postgres-instances.sh).
+# busbar 1.6.0 connects only over verified TLS, loopback
 # included (BUSBAR-3160), so the url asks for sslmode=verify-full: testing/native/postgres-init.sh (SERVICE_INIT) turns on
 # TLS in the service with the server certificate of testing/native/tls/, and each target below trusts that fixture's
 # test-only CA (roots_pem is testing/native/tls/ca.pem, verbatim). The server name is the url's host, 127.0.0.1 (an IP
 # subjectAltName of the server certificate). Run by the `conformance-kind-postgres` leg (conformance-linux.yml).
 [[store]]
 name = "the store suite over the CI postgres service"
-settings = { url = "postgres://busbar:busbar@127.0.0.1:5432/busbar_store_qa?sslmode=verify-full" }
+settings = { url = "postgres://busbar:busbar@127.0.0.1:5432/{instance}?sslmode=verify-full" }
 [store.needs.sockets]
 limits = { connect_ms = 5000, io_ms = 30000, live = 8, idle = 4, idle_lifetime_ms = 30000, read = 65536 }
 # One target per instance the suite opens (store-<case>: busbar-plugin-test suites/store.rs), each the same TLS
