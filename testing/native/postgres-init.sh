@@ -1,9 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # busbar-ci SERVICE_INIT (conformance-kind-postgres only), once the service container's port answers and before the
-# runner: waits until the server takes queries, turns on TLS with this fixture's server certificate, and checks the
-# service database (BUSBAR_TEST_POSTGRES_URL's busbar_store_qa) is the clean one the cases of
-# testing/conformance/cases.toml start from.
+# runner: waits until the server takes queries, turns on TLS with this fixture's server certificate, and creates the
+# clean database each store suite instance of testing/conformance/cases.toml opens (postgres-instances.sh).
 #
 # TLS (busbar 1.6.0 connects only over verified TLS, loopback included: BUSBAR-3160): testing/native/tls/ holds a
 # test-only CA (ca.pem; its key was discarded) and the server certificate it signed for 127.0.0.1 and localhost
@@ -31,4 +30,9 @@ timeout 30 sh -c "until [ \"\$(docker exec -e PGPASSWORD=busbar service psql 'ho
   || { echo 'INIT FAIL: the postgres service does not serve TLS verifiable against testing/native/tls/ca.pem' >&2; docker logs --tail 50 service >&2; exit 1; }
 echo 'postgres conformance init: verified TLS on 127.0.0.1:5432'
 
-docker exec -i service psql -v ON_ERROR_STOP=1 -q -U busbar -d busbar_store_qa < testing/native/postgres-init.sql
+# One database per suite instance (postgres-instances.sh), created here, each checked clean.
+. testing/native/postgres-instances.sh
+for db in $instances; do
+  docker exec service psql -v ON_ERROR_STOP=1 -q -U busbar -d busbar_store_qa -c "CREATE DATABASE \"$db\" OWNER busbar"
+  docker exec -i service psql -v ON_ERROR_STOP=1 -q -U busbar -d "$db" < testing/native/postgres-init.sql
+done
