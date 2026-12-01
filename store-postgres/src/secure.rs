@@ -91,7 +91,7 @@ impl std::ops::Deref for SecureString {
 
 impl PartialEq for SecureString {
     fn eq(&self, other: &Self) -> bool {
-        constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
+        busbar_plugin_sdk::host::ct_eq(self.0.as_bytes(), other.0.as_bytes())
     }
 }
 impl Eq for SecureString {}
@@ -117,23 +117,22 @@ impl Drop for SecureString {
 
 impl zeroize::ZeroizeOnDrop for SecureString {}
 
-pub(crate) use busbar_plugin_abi::secure::SecureVec;
-
-/// Equality that takes the same time wherever the first difference is.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+pub(crate) use busbar_plugin_sdk::secure::SecureVec;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The constant-time compare is the plugin ABI's `host::ct_eq`, not a second copy here.
+    #[test]
+    fn the_plugin_holds_no_constant_time_compare_of_its_own() {
+        let own = include_str!("secure.rs");
+        let (code, _) = own.split_once("#[cfg(test)]").expect("a test module");
+        assert!(
+            !code.contains("fn constant_time_eq"),
+            "secure.rs defines its own constant-time compare; use busbar_plugin_sdk::host::ct_eq"
+        );
+    }
 
     #[test]
     fn growth_keeps_the_text_and_equality_compares_it() {

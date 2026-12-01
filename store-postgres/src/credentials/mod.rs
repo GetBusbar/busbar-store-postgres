@@ -215,8 +215,8 @@ mod decode_tests;
 
 impl PartialEq for Password {
     fn eq(&self, other: &Self) -> bool {
-        crate::secure::constant_time_eq(&self.original, &other.original)
-            && crate::secure::constant_time_eq(&self.prepared, &other.prepared)
+        busbar_plugin_sdk::host::ct_eq(&self.original, &other.original)
+            && busbar_plugin_sdk::host::ct_eq(&self.prepared, &other.prepared)
             && self.contains_nul == other.contains_nul
             && self.floor == other.floor
     }
@@ -233,7 +233,7 @@ impl PartialEq for CredUrl {
                 .echoes
                 .iter()
                 .zip(&other.echoes)
-                .all(|(a, b)| crate::secure::constant_time_eq(a, b))
+                .all(|(a, b)| busbar_plugin_sdk::host::ct_eq(a, b))
     }
 }
 impl Eq for CredUrl {}

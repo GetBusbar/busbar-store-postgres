@@ -236,11 +236,11 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
         (wire::MUTATION_DELETE_RANGE, wire::SLOT_NS, 16),
     ] {
         let key: &[u8] = if ns == wire::SLOT_NS { &[7; 16] } else { key };
-        let mutation = Mutation {
+        let mutation = slot::Mut {
             namespace: ns,
             tag,
-            key: held(key).unwrap(),
-            value: held(value).unwrap(),
+            key,
+            value,
             exact_length: length,
         };
         let at = At {
@@ -274,12 +274,6 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
         }
     }
 }
-
-#[path = "capacity_trace.rs"]
-mod capacity_trace;
-
-#[path = "scan_projection.rs"]
-mod scan_projection;
 
 /// A scan page stops where the 16 MiB answer is full, whatever `max_bytes` core asks for (its scans ask
 /// for 32 MiB): of three 6 MiB rows the answer carries two, so the page answers two and continues,

@@ -11,7 +11,7 @@
 //! name), then the row's primary-key cells; value = the TEXT table id, then every cell of the row in the table's
 //! column order, as stored. Core's migrate gives it meaning; this store converts, clamps and groups nothing.
 
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::typed::store as wire;
 
 pub(crate) use wire::IMPORT_NS;
 
@@ -67,7 +67,7 @@ fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
             Cell::Blob(bytes) => (wire::CELL_BLOB, bytes),
         };
         let len = 8 + tail.len();
-        out.extend_from_slice(&wire::tag::CELL.to_le_bytes());
+        out.extend_from_slice(&wire::CELL_RECORD.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
         out.extend_from_slice(&kind.to_le_bytes());
@@ -97,44 +97,5 @@ pub(crate) fn tag_of(key: &[u8]) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use busbar_plugin_abi::records::Records;
-
-    /// What the SDK's own reader sees in a value: every cell a well-formed `CellRec` record.
-    #[test]
-    fn a_value_is_a_run_of_cell_records_the_sdk_reads_back() {
-        let bytes = value(&[
-            Cell::Int(-5),
-            Cell::Null,
-            Cell::Text("abc"),
-            Cell::Blob(&[1, 2, 3, 4, 5, 6, 7, 8]),
-        ]);
-        assert_eq!(bytes.len() % 8, 0);
-        let mut recs = Records::new(&bytes);
-        let mut kinds = Vec::new();
-        while let Some(rec) = recs.next_rec() {
-            let (head, tail) = rec
-                .expect("a well-formed record")
-                .pod_tail::<wire::CellRec>()
-                .expect("a CellRec");
-            kinds.push((head.kind, tail.to_vec()));
-        }
-        assert_eq!(
-            kinds,
-            vec![
-                (wire::CELL_INT, (-5i64).to_le_bytes().to_vec()),
-                (wire::CELL_NULL, vec![]),
-                (wire::CELL_TEXT, b"abc".to_vec()),
-                (wire::CELL_BLOB, vec![1, 2, 3, 4, 5, 6, 7, 8]),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_key_leads_with_its_table_tag() {
-        let k = key(table::DENY, &[Cell::Text("sub")]);
-        assert_eq!(tag_of(&k), Some(table::DENY));
-        assert_eq!(tag_of(&[]), None);
-    }
-}
+#[path = "tests/cells.rs"]
+mod tests;
