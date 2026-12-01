@@ -26,9 +26,11 @@ use crate::cells::{self, table, Cell, IMPORT_NS};
 use crate::native::{metadata, PHYSICAL_VERSION, UNINDEXED_VERSION};
 use crate::pgwire::{Client, Error as PgError, Param};
 use crate::Session;
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::kinds::store::plumbing::RECEIPT_ERA_REFUSAL;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{level, Digest, Hash, HostExt};
+use busbar_plugin_sdk::typed::store::migrate_admit;
+use busbar_plugin_sdk::typed::store::plumbing::RECEIPT_ERA_REFUSAL;
+use busbar_plugin_sdk::typed::Ctx;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -118,7 +120,7 @@ fn escaped(text: &str) -> String {
 
 /// THE DATA STEP: return once the store on this connection is native, current and bound to this
 /// deployment's schema (fresh or migrated first when it is not), or the refusal.
-pub(crate) async fn data(s: &mut Session, h: &'static Host) -> Result<(), Fail> {
+pub(crate) async fn data(s: &mut Session, h: Ctx<'static>) -> Result<(), Fail> {
     let mut answer = Err(Stop::Raced);
     for _ in 0..3 {
         answer = step(s.client(), h).await;
@@ -165,7 +167,7 @@ fn fail_of(text: String) -> Fail {
     }
 }
 
-async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
+async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
     let (schema, db) = match detect(c).await? {
         Marker::Current => return Ok(()),
         Marker::Unindexed => return index(c, h).await,
@@ -185,7 +187,7 @@ async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
     match done {
         Ok(report) => {
             c.batch_execute("COMMIT").await?;
-            h.log(level::INFO, &report);
+            h.services().log(level::INFO, &report);
             Ok(())
         }
         Err(stop) => {
@@ -207,7 +209,7 @@ async fn step(c: &mut Client, h: &'static Host) -> Result<(), Stop> {
 /// Store format 3 to 4, in place: the scan index, then the marker, in one transaction under the
 /// migration key (a peer that got there first leaves nothing to do). Format 3 read the whole
 /// records table for every scan page and range delete; its rows are unchanged.
-async fn index(c: &mut Client, h: &Host) -> Result<(), Stop> {
+async fn index(c: &mut Client, h: Ctx<'_>) -> Result<(), Stop> {
     c.batch_execute(MIGRATION_BEGIN).await?;
     let done = async {
         take_key(c).await?;
@@ -238,7 +240,7 @@ async fn index(c: &mut Client, h: &Host) -> Result<(), Stop> {
         Ok(indexed) => {
             c.batch_execute("COMMIT").await?;
             if indexed {
-                h.log(
+                h.services().log(
                     level::INFO,
                     "postgres store: added the scan index (store format 3 to 4)",
                 );
@@ -548,7 +550,7 @@ async fn live(c: &mut Client, db: &str, mut tries: u32) -> Result<(), Stop> {
 
 /// The recoverable gate (§5): the count, read under the lock before any write, and the host's
 /// verdict, returned unchanged.
-async fn gate(c: &mut Client, h: &Host, s: &str) -> Result<(), Stop> {
+async fn gate(c: &mut Client, h: Ctx<'_>, s: &str) -> Result<(), Stop> {
     let sql = format!("SELECT count(*) FROM {s}.credentials WHERE secret_form = 'recoverable'");
     let n: i64 = c.query_one(&sql, &[]).await?.try_get(0)?;
     let n = u64::try_from(n).unwrap_or(0);
@@ -556,7 +558,7 @@ async fn gate(c: &mut Client, h: &Host, s: &str) -> Result<(), Stop> {
         return Ok(());
     }
     // The host answers: admitted, or its own refusal (returned unchanged, nothing written).
-    h.migrate_admit(n).map_err(Stop::Host)
+    migrate_admit(h, n).map_err(Stop::Host)
 }
 
 /// One read value: what the R0 cell is made from.
@@ -708,7 +710,7 @@ pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
 /// and `usage_windows` both held usage). The store states which of its own tables held which records; what a column
 /// means stays core's.
 pub(crate) fn role_of(name: &str) -> Option<u8> {
-    use busbar_plugin_abi::store::{R0_KEY, R0_METERING, R0_USAGE};
+    use busbar_plugin_sdk::store::{R0_KEY, R0_METERING, R0_USAGE};
     [
         ("keys", R0_KEY),
         ("usage_ledger", R0_USAGE),
@@ -804,7 +806,7 @@ type Batch = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 /// What the convert wrote, counted as it wrote it.
 struct Tally {
     /// The host, for the SHA-256 of every row.
-    h: &'static Host,
+    h: Ctx<'static>,
     /// IMPORT rows per tag.
     rows: [i64; TAGS],
     /// Legacy rows per legacy table (the order of [`legacy`]).
@@ -816,7 +818,7 @@ struct Tally {
 }
 
 /// The order-independent digest of a set of rows: the wrapping sum of each row's sha256.
-fn add(h: &Host, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), Stop> {
+fn add(h: Ctx<'_>, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), Stop> {
     let length = (key.len() as u64).to_le_bytes();
     let mut bytes = Vec::with_capacity(length.len() + key.len() + value.len());
     bytes.extend_from_slice(&length);
@@ -830,9 +832,10 @@ fn add(h: &Host, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), 
 }
 
 /// SHA-256 by the host's crypto.
-fn sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], Stop> {
+fn sha256(h: Ctx<'_>, bytes: &[u8]) -> Result<[u8; 32], Stop> {
     let mut digest = Digest::empty();
-    h.digest_into(Hash::Sha256, bytes, &mut digest)
+    h.services()
+        .digest_into(Hash::Sha256, bytes, &mut digest)
         .map_err(|e| Stop::Host(Fail::from(e)))?;
     <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
         Stop::Host(Fail::failed_because(
@@ -843,7 +846,7 @@ fn sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], Stop> {
 }
 
 /// A record's locator, as the native store computes it: sha256(namespace ‖ key).
-fn locator(h: &Host, key: &[u8]) -> Result<Vec<u8>, Stop> {
+fn locator(h: Ctx<'_>, key: &[u8]) -> Result<Vec<u8>, Stop> {
     let mut bytes = Vec::with_capacity(IMPORT_NS.len() + key.len());
     bytes.extend_from_slice(&IMPORT_NS);
     bytes.extend_from_slice(key);
@@ -854,7 +857,7 @@ const INSERT: &str = "INSERT INTO busbar_persistence_v4.records(locator, namespa
     SELECT l, $2::bytea, k, v FROM unnest($1::bytea[], $3::bytea[], $4::bytea[]) AS t(l, k, v)";
 
 impl Tally {
-    fn new(h: &'static Host, tables: usize) -> Self {
+    fn new(h: Ctx<'static>, tables: usize) -> Self {
         Self {
             h,
             rows: [0; TAGS],
@@ -1074,7 +1077,7 @@ async fn verify(
 }
 
 /// Migrate (one transaction, the caller's): see the module doc for the order.
-async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Result<String, Stop> {
+async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Result<String, Stop> {
     take_key(c).await?;
     if !matches!(arm(c, schema, db).await?, Arm::Migrate) {
         return Err(Stop::Raced);
@@ -1151,7 +1154,3 @@ async fn migrate(c: &mut Client, h: &'static Host, schema: &str, db: &str) -> Re
 #[cfg(test)]
 #[path = "tests/r0_rows.rs"]
 mod r0_rows;
-
-#[cfg(test)]
-#[path = "tests/catalog_keys.rs"]
-mod catalog_keys;

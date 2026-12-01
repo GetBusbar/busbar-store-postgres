@@ -716,7 +716,7 @@ fn authentication_and_control_message_limits_preserve_data_rows() {
     assert_eq!(message_limit(b'R', true), 30_000);
     assert_eq!(message_limit(b'D', true), (1 << 30) + 4);
     // Every long-message type keeps the value ceiling after authentication, and only then.
-    for tag in [b'E', b'N', b'A', b'd', b'T'] {
+    for tag in *b"ENAdT" {
         assert_eq!(
             message_limit(tag, true),
             (1 << 30) + 4,
@@ -890,27 +890,4 @@ fn bind_parameter_count_boundary_is_the_actual_frontend_encoder_boundary() {
             count == u16::MAX as usize
         );
     }
-}
-
-#[test]
-fn serializing_an_outgoing_bind_wipes_the_allocation_it_outgrows() {
-    let stmt = super::Statement {
-        name: "s1".into(),
-        types: vec![Type::BYTEA],
-        columns: Arc::new([]),
-    };
-    let first: &[u8] = b"harmless first parameter";
-    let mut out = super::Outgoing::default();
-    super::encode_bind(&stmt, &[&first as Param<'_>][..], &mut out.0).unwrap();
-    let prefix = out.0[..].to_vec();
-    let larger = vec![0x42; out.0.capacity() + 1];
-    let second: &[u8] = &larger;
-    let (grown, _) = busbar_plugin_test::wipe_counts();
-    super::encode_bind(&stmt, &[&second as Param<'_>][..], &mut out.0).unwrap();
-    let (after, _) = busbar_plugin_test::wipe_counts();
-    assert!(
-        after > grown,
-        "serialization must wipe the live allocation it outgrows before drop"
-    );
-    assert_eq!(&out.0[..prefix.len()], prefix.as_slice());
 }

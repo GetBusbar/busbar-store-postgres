@@ -105,7 +105,7 @@ where
     F: FnMut(T, &mut SecureVec) -> Result<IsNull, Box<dyn Error + Sync + Send>>,
     K: IntoIterator<Item = i16>,
 {
-    append(buf, &[b'B'])?;
+    append(buf, b"B")?;
     write_body(buf, |buf| {
         write_cstr(portal.as_bytes(), buf)?;
         write_cstr(statement.as_bytes(), buf)?;
@@ -136,7 +136,7 @@ where
 
 /// `Close` of a statement (`S`) or portal (`P`).
 pub(crate) fn close(variant: u8, name: &str, buf: &mut SecureVec) -> io::Result<()> {
-    append(buf, &[b'C'])?;
+    append(buf, b"C")?;
     write_body(buf, |buf| {
         append(buf, &[variant])?;
         write_cstr(name.as_bytes(), buf)
@@ -145,7 +145,7 @@ pub(crate) fn close(variant: u8, name: &str, buf: &mut SecureVec) -> io::Result<
 
 /// `Describe` of a statement (`S`) or portal (`P`).
 pub(crate) fn describe(variant: u8, name: &str, buf: &mut SecureVec) -> io::Result<()> {
-    append(buf, &[b'D'])?;
+    append(buf, b"D")?;
     write_body(buf, |buf| {
         append(buf, &[variant])?;
         write_cstr(name.as_bytes(), buf)
@@ -154,7 +154,7 @@ pub(crate) fn describe(variant: u8, name: &str, buf: &mut SecureVec) -> io::Resu
 
 /// `Execute` of a portal, at most `max_rows` rows (0: all).
 pub(crate) fn execute(portal: &str, max_rows: i32, buf: &mut SecureVec) -> io::Result<()> {
-    append(buf, &[b'E'])?;
+    append(buf, b"E")?;
     write_body(buf, |buf| {
         write_cstr(portal.as_bytes(), buf)?;
         append(buf, &max_rows.to_be_bytes())?;
@@ -172,7 +172,7 @@ pub(crate) fn parse<I>(
 where
     I: IntoIterator<Item = u32>,
 {
-    append(buf, &[b'P'])?;
+    append(buf, b"P")?;
     write_body(buf, |buf| {
         write_cstr(name.as_bytes(), buf)?;
         write_cstr(query.as_bytes(), buf)?;
@@ -189,7 +189,7 @@ where
 
 /// `Query`: a simple query.
 pub(crate) fn query(query: &str, buf: &mut SecureVec) -> io::Result<()> {
-    append(buf, &[b'Q'])?;
+    append(buf, b"Q")?;
     write_body(buf, |buf| write_cstr(query.as_bytes(), buf))
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn sasl_initial_response(
     data: &[u8],
     buf: &mut SecureVec,
 ) -> io::Result<()> {
-    append(buf, &[b'p'])?;
+    append(buf, b"p")?;
     write_body(buf, |buf| {
         write_cstr(mechanism.as_bytes(), buf)?;
         append(

@@ -71,3 +71,65 @@ fn escaped_url_scalars_round_trip_through_canonical_settings() {
         );
     }
 }
+
+/// Golden: the canonical bag writes the url's control characters and quotes as serde_json wrote them. Must pass
+/// before and after the JSON stack swap.
+#[test]
+fn the_canonical_bag_escapes_are_pinned() {
+    let bag = br#"{"x":1,"url":"host=db user=u password='a\"b\\c\n\t\u0001\u007f\u001f\b\f\r'"}"#;
+    let canonical = crate::settings::parse(bag).unwrap().canonical.unwrap();
+    assert_eq!(
+        canonical.as_slice(),
+        "{\"url\":\"host=db user=u password='a\\\"b\\\\c\\n\\t\\u0001\u{7f}\\u001f\\b\\f\\r'\"}"
+            .as_bytes()
+    );
+    let null = crate::settings::parse(br#"{"url":null,"x":1}"#)
+        .err()
+        .unwrap();
+    assert_eq!(
+        null,
+        "invalid postgres plugin config: `url` is required (a libpq connection string)"
+    );
+}
+
+/// Golden: a bag that is valid JSON but not an object, and one that is not JSON, keep their two refusal texts.
+#[test]
+fn the_two_bag_refusals_are_pinned() {
+    for bag in [&b"[1]"[..], b"7", b"\"host=db\"", b"true", b"null"] {
+        let err = crate::settings::parse(bag).err().unwrap();
+        let want = "invalid postgres plugin config: settings: expected an object";
+        assert_eq!(err, want, "{}", String::from_utf8_lossy(bag));
+    }
+    for bag in [
+        &b"nope"[..],
+        b"{",
+        br#"{"url":}"#,
+        br#"{"url":"a",}"#,
+        br#"{"url":"a"} x"#,
+        b"[1,",
+    ] {
+        let err = crate::settings::parse(bag).err().unwrap();
+        assert_eq!(
+            err,
+            "invalid postgres plugin config: settings: the bag is not valid JSON",
+            "{}",
+            String::from_utf8_lossy(bag)
+        );
+    }
+}
+
+/// JSON-STANDARD: the plugin's JSON is `busbar_plugin_sdk::json`; serde_json is a test oracle only.
+#[test]
+fn serde_json_is_not_a_normal_dependency() {
+    let manifest = include_str!("../Cargo.toml");
+    let normal = manifest
+        .split("\n[")
+        .find(|section| section.starts_with("dependencies]"))
+        .expect("the manifest has a [dependencies] table");
+    assert!(
+        !normal
+            .lines()
+            .any(|line| line.trim_start().starts_with("serde_json")),
+        "serde_json is declared under [dependencies]; use busbar_plugin_sdk::json"
+    );
+}

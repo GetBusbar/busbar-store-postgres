@@ -17,17 +17,16 @@ workspace = true
 # which exports the same header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["json"] }
 # Owner-side credential normalization and SCRAM public framing.
 base64 = { workspace = true }
 # SASLprep (credentials/saslprep.rs): the RFC 3454 tables and the NFKC character functions.
 stringprep = { workspace = true }
 unicode-normalization = { workspace = true }
-# The settings bag is JSON; `open` reads and canonicalizes it.
-serde_json = { workspace = true, features = ["raw_value"] }
+# The settings bag is JSON; `open` reads it with the SDK facade (RULE JSON-STANDARD, feature `json` on the ABI).
 serde = { workspace = true }
 # Credentials and what a peer echoes of them are wiped when dropped.
 zeroize = { workspace = true }
@@ -43,7 +42,12 @@ percent-encoding = { workspace = true }
 # Request-path hash maps (the prepared-statement cache, the kept sessions).
 foldhash = { workspace = true }
 
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
+# A test oracle only: not in the image.
+serde_json = { workspace = true, features = ["raw_value"] }
 jsonschema = { workspace = true }
-# The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }

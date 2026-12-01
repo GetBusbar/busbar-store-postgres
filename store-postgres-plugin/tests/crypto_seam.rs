@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE CRYPTO SEAM (core #289, busbar-store-postgres#11): the store hashes, MACs and draws random
-//! numbers only through the host (busbar-crypto, by way of busbar-plugin-abi). No crate this
+//! numbers only through the host (busbar-crypto, by way of busbar-plugin-sdk). No crate this
 //! repository resolves takes a hash, MAC or RNG crate of its own: SHA-2 and HMAC have no dependent
 //! at all, and MD5 and `rand` are reached only from busbar-crypto's own backend (the Q9a legacy
 //! MD5 exception, and the DTLS stack's RNG) or core's metrics. `deny.toml` bans the same set over
@@ -49,7 +49,7 @@ fn the_store_links_no_hash_mac_or_rng_outside_the_crypto_facade() {
     assert!(
         edges
             .iter()
-            .any(|(from, to)| *from == "busbar-store-postgres" && *to == "busbar-plugin-abi"),
+            .any(|(from, to)| *from == "busbar-store-postgres" && *to == "busbar-plugin-sdk"),
         "the lock reads as a lock (the store's own edge to the SDK is found)"
     );
     let outside: Vec<String> = edges
