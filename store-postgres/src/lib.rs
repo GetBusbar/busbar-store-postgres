@@ -7,7 +7,9 @@
 //! epochs belong to core. This crate is the LOGIC and its header ([`PLUGIN`], from `plugin!`); the dropped-in
 //! `cdylib` is the sibling `busbar-store-postgres-plugin` crate, which exports the same header as
 //! `busbar_plugin` (`export!`).
+
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod cells;
 mod credentials;
