@@ -689,7 +689,7 @@ fn captured_dsn_redaction_covers_raw_decoded_and_superseded_passwords() {
 impl Config {
     /// Every endpoint, in the order a connect tries them: `(name, dial host:port)`.
     #[must_use]
-    pub fn targets(&self) -> Vec<(&str, String)> {
+    fn targets(&self) -> Vec<(&str, String)> {
         self.endpoints
             .iter()
             .map(|e| (e.name.as_str(), target(&e.dial, e.port)))
