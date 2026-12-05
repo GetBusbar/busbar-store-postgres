@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# The Postgres store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` against the
-# built image in CI. Converted from store-postgres-plugin/tests/{conformance,endpoint_paths}.rs (see the MR inventory).
+# The Postgres store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` (busbar-release's
+# runner, crates/busbar-release-plugin-conformance) against the built image in CI. Converted from store-postgres-plugin/tests/{conformance,endpoint_paths}.rs (see the MR inventory).
 # A bad bag is refused as config before the store dials anything, so these need no server.
 format = "busbar.conformance.cases/1"
 kind = "store"
