@@ -411,7 +411,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// answered: the store sends the SASL initial response naming SCRAM-SHA-256 with its client-first message, then its
 /// client-final message with the proof (the server then refuses the role; nothing here depends on that).
 #[test]
-fn promise_pg_default_auth__scram_sha_256_is_answered() {
+fn promise_pg_default_auth_scram_sha_256_is_answered() {
     let mut server = Server::new(Auth::Scram);
     let (status, _) = open(&url(None), &mut server);
     let sent = server.password_messages();
@@ -439,7 +439,7 @@ fn promise_pg_default_auth__scram_sha_256_is_answered() {
 /// (AuthenticationOk at once) is admitted: the store sends no password message and goes on to run the open's data
 /// step on the connection (its first statement's Parse).
 #[test]
-fn promise_pg_default_auth__a_server_requiring_no_password_is_admitted() {
+fn promise_pg_default_auth_a_server_requiring_no_password_is_admitted() {
     let mut server = Server::new(Auth::Trust);
     let (status, _) = open(&url(None), &mut server);
     assert!(server.password_messages().is_empty(), "no password message");
@@ -458,7 +458,7 @@ fn promise_pg_default_auth__a_server_requiring_no_password_is_admitted() {
 /// clear or for MD5 gets nothing: no password message of any kind is sent, the password never crosses, no statement
 /// runs, and the open does not succeed.
 #[test]
-fn promise_pg_default_auth__cleartext_and_md5_get_nothing() {
+fn promise_pg_default_auth_cleartext_and_md5_get_nothing() {
     for auth in [Auth::Cleartext, Auth::Md5] {
         let mut server = Server::new(auth);
         let (status, _) = open(&url(None), &mut server);
@@ -482,7 +482,7 @@ fn promise_pg_default_auth__cleartext_and_md5_get_nothing() {
 /// PROM-d79c6f1e66f665d1 and PROM-d38df7a321288ad8 (migration): MD5 is answered only when the URL selects it with
 /// libpq's `require_auth`, alone or in a list: the store sends the MD5 password message (`md5` and 32 hex digits).
 #[test]
-fn promise_pg_explicit_require_auth__md5_is_answered_when_the_url_selects_it() {
+fn promise_pg_explicit_require_auth_md5_is_answered_when_the_url_selects_it() {
     for methods in ["md5", "md5,scram-sha-256"] {
         let mut server = Server::new(Auth::Md5);
         let _ = open(&url(Some(methods)), &mut server);
@@ -510,7 +510,7 @@ fn promise_pg_explicit_require_auth__md5_is_answered_when_the_url_selects_it() {
 /// PROM-d79c6f1e66f665d1 and PROM-d38df7a321288ad8 (migration): the password in clear is sent only when the URL selects
 /// it with `require_auth=password`: the store answers the cleartext request with the password and its NUL.
 #[test]
-fn promise_pg_explicit_require_auth__cleartext_is_answered_when_the_url_selects_it() {
+fn promise_pg_explicit_require_auth_cleartext_is_answered_when_the_url_selects_it() {
     let mut server = Server::new(Auth::Cleartext);
     let _ = open(&url(Some("password")), &mut server);
     let mut expected = PASSWORD.as_bytes().to_vec();
@@ -521,7 +521,7 @@ fn promise_pg_explicit_require_auth__cleartext_is_answered_when_the_url_selects_
 /// PROM-69d1a5c0d1581fe3 and PROM-202c1f3b029b1fe9 (Postgres clause, data step arm): a server error while the open
 /// runs its data step is reported with the server's SQLSTATE and message, not as a bare "db error".
 #[test]
-fn promise_pg_open_failure__a_server_error_names_its_sqlstate_and_message() {
+fn promise_pg_open_failure_a_server_error_names_its_sqlstate_and_message() {
     let mut server = Server::new(Auth::Trust);
     let (status, answer) = open(&url(None), &mut server);
     assert_eq!(status.0, Status::FAILED.0, "the open failed");
