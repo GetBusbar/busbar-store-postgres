@@ -48,6 +48,7 @@ allow-wildcard-paths = true
 # version outside the line(s) busbar's own Cargo.lock resolves it to, at the pin. A range a
 # [bans].deny row already bans is listed once, as that row.
 deny = [
+    { crate = "pin-project-lite:<0.2.19", reason = "Aikido 66266449: pin-project-lite below 0.2.19 is rejected fleet-wide" },
     # ONE Ed25519 = ed25519-dalek 2 (ARCHITECT ruling 2026-10-02; mirrors busbar deny.toml): no older
     # dalek and no other Ed25519 implementation may enter a plugin's closure.
     { crate = "ed25519-dalek@1", reason = "ONE Ed25519: ed25519-dalek 2" },
