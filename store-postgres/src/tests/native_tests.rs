@@ -319,3 +319,56 @@ fn a_continued_page_gives_back_rows_until_its_continuation_fits() {
     ));
     assert!(rows.is_empty());
 }
+
+/// Counts how many times `NsLocks` asks for a namespace's key (each ask is a host SHA-256 in `native`).
+fn asks(locks: &NsLocks, namespaces: &[[u8; 16]], rounds: usize) -> (usize, Vec<i64>) {
+    let n = std::cell::Cell::new(0usize);
+    let mut seen = Vec::new();
+    for _ in 0..rounds {
+        for ns in namespaces {
+            let key = locks
+                .get(ns, || {
+                    n.set(n.get() + 1);
+                    Ok(i64::from(ns[0]) * 1000 + 7)
+                })
+                .expect("a key");
+            seen.push(key);
+        }
+    }
+    (n.get(), seen)
+}
+
+#[test]
+fn a_namespace_lock_key_is_hashed_once_per_namespace_not_once_per_op() {
+    let locks = NsLocks::default();
+    let (n, seen) = asks(&locks, &[[1; 16], [2; 16], [3; 16]], 100);
+    eprintln!("namespace lock hashes for 100 ops over 3 namespaces: {n}");
+    // Golden: every answer is the namespace's own key, in order, every round.
+    for (i, key) in seen.iter().enumerate() {
+        let ns = u8::try_from(i % 3 + 1).unwrap();
+        assert_eq!(*key, i64::from(ns) * 1000 + 7);
+    }
+    assert_eq!(n, 3, "one hash per namespace, not one per op");
+}
+
+#[test]
+fn the_lock_key_cache_is_bounded_and_past_its_bound_still_answers_exactly() {
+    let locks = NsLocks::default();
+    let many: Vec<[u8; 16]> = (1..=40u8).map(|b| [b; 16]).collect();
+    let (n, seen) = asks(&locks, &many, 3);
+    eprintln!("namespace lock hashes for 3 rounds over 40 namespaces: {n}");
+    for (i, key) in seen.iter().enumerate() {
+        let ns = u8::try_from(i % 40 + 1).unwrap();
+        assert_eq!(*key, i64::from(ns) * 1000 + 7);
+    }
+    // 16 are kept (hashed once); the 24 past the bound are hashed on each of the 3 rounds.
+    assert_eq!(n, 16 + 24 * 3);
+}
+
+#[test]
+fn a_failed_hash_is_not_kept() {
+    let locks = NsLocks::default();
+    assert!(locks.get(&[9; 16], || Err(Failure::Unavailable)).is_err());
+    assert_eq!(locks.get(&[9; 16], || Ok(5)).unwrap(), 5);
+    assert_eq!(locks.get(&[9; 16], || Err(Failure::Corrupt)).unwrap(), 5);
+}
