@@ -89,6 +89,8 @@ pub(crate) struct Shared {
     /// The endpoint (an index into the DSN's list) that last connected: the next connect tries it
     /// first.
     pub(crate) endpoint: std::sync::atomic::AtomicUsize,
+    /// Each namespace's advisory-lock key, computed once.
+    pub(crate) ns_locks: native::NsLocks,
 }
 
 /// One op's connection: the store's bodies run on it.
@@ -124,6 +126,7 @@ impl ConnectionSettings {
                 config,
                 registry: Arc::default(),
                 endpoint: std::sync::atomic::AtomicUsize::new(0),
+                ns_locks: native::NsLocks::default(),
             }),
         }
     }
