@@ -22,7 +22,8 @@ The first-party, signed `kind: store` plugin for
 durable governance store, exported over the store C ABI. Drop the built
 `.so`/`.dylib`/`.dll` into the engine's plugins folder and set
 `store: { module: postgres, settings: { url: "postgres://..." } }`; the
-engine loads it in-process at boot.
+engine loads it in-process at boot. A database on a private address also takes
+`private_reach: ["tcp://db.internal:5432"]` beside `module` (see `url` below).
 One Postgres behind a fleet of busbar nodes means every record core
 commits through the store kind is shared across the cluster instead of
 siloed per node.
@@ -130,7 +131,7 @@ The store logic lives in
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
-| `url` | yes | — | A libpq connection string, URL (`postgres://user:pass@host:5432/busbar?sslmode=require`) or keyword form (`host=... user=... password=... dbname=...`). Connections go through busbar's connector. See the lists below. |
+| `url` | yes | — | A libpq connection string, URL (`postgres://user:pass@host:5432/busbar?sslmode=require`) or keyword form (`host=... user=... password=... dbname=...`). Connections go through busbar's connector. A database on a private, loopback or cluster address (the usual case) is reached only through the store's `private_reach`, which lists its exact `tcp://host:port` (core's key beside `module`, never in `settings`); without it the open is refused with BUSBAR-5051. See the lists below. |
 
 The store reads one setting, `url`. At open it logs and drops each extra top-level
 key, then returns a canonical bag containing the original URL. Empty input is
