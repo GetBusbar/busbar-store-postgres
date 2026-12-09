@@ -36,6 +36,9 @@ repository = "https://github.com/GetBusbar/busbar-store-postgres"
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.lints.clippy]
 needless_update = "allow"
 # Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
@@ -105,7 +108,6 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { version = "0.14", default-features = false, features = ["std"] }
 psl = "2.1"
 quote = "1"
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
