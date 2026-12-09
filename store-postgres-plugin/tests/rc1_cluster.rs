@@ -193,7 +193,7 @@ mod digest {
     }
 
     /// PBKDF2-HMAC-SHA256's first 32-byte block (the length SCRAM-SHA-256 derives).
-    pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    pub(super) fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
         let mut u = hmac(password, &[salt, &1u32.to_be_bytes()]);
         let mut out = u;
         for _ in 1..iterations {
@@ -230,14 +230,14 @@ mod live {
     /// One derived key: (password, salt, iterations) and the key.
     type Derived = ((Vec<u8>, Vec<u8>, u64), [u8; 32]);
 
-    pub fn wall_ns() -> u64 {
+    fn wall_ns() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0)
     }
 
-    pub fn mono_ns() -> u64 {
+    pub(super) fn mono_ns() -> u64 {
         let start = START.get_or_init(Instant::now);
         u64::try_from(start.elapsed().as_nanos())
             .unwrap_or(u64::MAX)
