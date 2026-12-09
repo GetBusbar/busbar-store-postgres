@@ -223,6 +223,45 @@ fn namespace_lock(h: Ctx<'_>, namespace: &[u8; 16]) -> Result<i64, Failure> {
     Ok(i64::from_le_bytes(head) & i64::MAX)
 }
 
+/// Each namespace's native advisory-lock key, kept by the instance so the host's SHA-256 of a namespace
+/// runs once per namespace, not once per op. Bounded: past `NS_LOCKS_KEPT` namespaces the rest are
+/// hashed on each ask, exactly.
+#[derive(Default)]
+pub(crate) struct NsLocks {
+    kept: std::sync::Mutex<Vec<([u8; 16], i64)>>,
+}
+
+/// How many namespaces' keys an instance keeps.
+const NS_LOCKS_KEPT: usize = 16;
+
+impl NsLocks {
+    /// `namespace`'s lock key: `compute` runs only when the key is not kept. A failed `compute` keeps nothing.
+    pub(crate) fn get(
+        &self,
+        namespace: &[u8; 16],
+        compute: impl Fn() -> Result<i64, Failure>,
+    ) -> Result<i64, Failure> {
+        {
+            let kept = self
+                .kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, key)) = kept.iter().find(|(ns, _)| ns == namespace) {
+                return Ok(*key);
+            }
+        }
+        let key = compute()?;
+        let mut kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.len() < NS_LOCKS_KEPT && !kept.iter().any(|(ns, _)| ns == namespace) {
+            kept.push((*namespace, key));
+        }
+        Ok(key)
+    }
+}
+
 /// Whether a lookup of `a` asks the server (a generation key is exactly a namespace, so any other
 /// length names nothing).
 fn queried(a: At<'_>) -> bool {
@@ -472,10 +511,14 @@ fn gets<'a, 'b>(ats: &'b [At<'a>]) -> impl Iterator<Item = Q<'a>> + Send + 'b {
 }
 
 /// The plan's native keys: the SDK's order, each namespace's hash as its key.
-fn plan_of(h: Ctx<'_>, order: &[([u8; 16], bool)]) -> Result<Vec<(i64, bool)>, Failure> {
+fn plan_of(
+    locks: &NsLocks,
+    h: Ctx<'_>,
+    order: &[([u8; 16], bool)],
+) -> Result<Vec<(i64, bool)>, Failure> {
     order
         .iter()
-        .map(|(ns, exclusive)| Ok((namespace_lock(h, ns)?, *exclusive)))
+        .map(|(ns, exclusive)| Ok((locks.get(ns, || namespace_lock(h, ns))?, *exclusive)))
         .collect()
 }
 
@@ -872,7 +915,7 @@ pub(crate) async fn read(
             "request names a dataset this instance did not open",
         ));
     }
-    let plan = plan_of(h, &r.lock_order())?;
+    let plan = plan_of(&s.ns_locks, h, &r.lock_order())?;
     let ats = r
         .addresses
         .iter()
@@ -978,7 +1021,11 @@ pub(crate) async fn scan(
     }
     // One shared lock on the scanned namespace (N12), even for `GENERATION_NS`: its own generation never
     // changes (G2), so the page's statements cannot disagree.
-    let plan = [(namespace_lock(h, &r.namespace)?, false)];
+    let plan = [(
+        s.ns_locks
+            .get(&r.namespace, || namespace_lock(h, &r.namespace))?,
+        false,
+    )];
     let generation_at = At::generation(h, &r.namespace)?;
     // The lock, the binding, the generation and the page: one round trip. The page is a read that
     // takes no lock, so one sent ahead of a stale answer changes nothing.
@@ -1339,7 +1386,7 @@ pub(crate) async fn commit(
     }
     let writer = c.head.id.writer;
     // Step 0: the locks, in `prelude_order`.
-    let plan = plan_of(h, order)?;
+    let plan = plan_of(&s.ns_locks, h, order)?;
     // Every record the checks read, each address made once: the fences, the predicates, and the
     // generation of each namespace the candidate mutates.
     let fences = ats_of(h, &c.head.fences)?;
