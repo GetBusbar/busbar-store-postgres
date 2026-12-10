@@ -590,13 +590,7 @@ pub(crate) async fn create(
 async fn admitted(tx: &mut Transaction<'_>) -> Result<Info, Failure> {
     // The physical version is read before the schema check: an earlier dataset has a different table
     // set, and its refusal names it rather than calling it corrupt (M4).
-    let rows = tx
-        .query(
-            "SELECT singleton, facts FROM busbar_persistence_v4.metadata",
-            &[],
-        )
-        .await
-        .map_err(db)?;
+    let rows = tx.query(BIND, &[]).await.map_err(db)?;
     if rows.len() != 1 || !rows[0].try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Corrupt);
     }
@@ -937,12 +931,18 @@ pub(crate) async fn read(
     let answer = if !permits(&r.guard, now)? {
         Read::GuardFailed { observed_at: now }
     } else {
+        let mut room_used = sized(std::mem::size_of::<wire::ReadDone>());
         let mut values = Vec::new();
         values
             .try_reserve_exact(ats.len())
             .map_err(|_| Failure::Overloaded)?;
         for a in &ats {
-            values.push(fetched(&mut tx, *a, |v| v.map(held).transpose())?);
+            let val = fetched(&mut tx, *a, |v| {
+                let len = v.map_or(0, <[u8]>::len);
+                room_used = read_admits(room_used, len).ok_or(Failure::Overloaded)?;
+                v.map(held).transpose()
+            })?;
+            values.push(val);
         }
         Read::Values {
             observed_at: now,
@@ -969,6 +969,15 @@ fn sized(body: usize) -> usize {
 /// What one ROW (`RowRec`, then the key and the value, `size` bytes together) costs the answer.
 fn row_room(size: usize) -> usize {
     sized(std::mem::size_of::<wire::RowRec>().saturating_add(size))
+}
+
+/// The room in a read answer once a `ValueRec` holding `value_len` bytes is added, or `None` when
+/// it exceeds [`ANSWER_MAX`].
+fn read_admits(room_used: usize, value_len: usize) -> Option<usize> {
+    let rec = std::mem::size_of::<wire::ValueRec>().checked_add(value_len)?;
+    room_used
+        .checked_add(sized(rec))
+        .filter(|&total| total <= ANSWER_MAX)
 }
 
 /// The answer's room once a row of `size` key and value bytes is added to `room`, or `None` when the
@@ -1215,7 +1224,12 @@ fn mutation_bind(m: &slot::Mut<'_>) -> Result<(&'static str, [usize; 5], usize),
     Ok(match m.tag {
         wire::MUTATION_PUT => (PUT, [32, 16, m.key.len(), m.value.len(), 0], 4),
         wire::MUTATION_DELETE => (DELETE, [32, 16, m.key.len(), 0, 0], 3),
-        _ if m.namespace == wire::SLOT_NS => (CLOSE_SLOTS, [16, 0, 0, 0, 0], 1),
+        wire::MUTATION_DELETE_RANGE if m.namespace == wire::SLOT_NS => {
+            if m.key.len() != 16 {
+                return Err(Failure::Invalid("slot delete_range key must be 16 bytes"));
+            }
+            (CLOSE_SLOTS, [16, 0, 0, 0, 0], 1)
+        }
         wire::MUTATION_DELETE_RANGE => {
             let (_, length) = length_text(&m.exact_length).map_err(|_| Failure::Unavailable)?;
             (
@@ -1515,6 +1529,8 @@ struct Effect<'a> {
     m: &'a slot::Mut<'a>,
     /// The record a put or delete touches; none for a range.
     at: Option<At<'a>>,
+    /// The writer id when closing a writer's slot rows (`SLOT_NS`).
+    writer: Option<[u8; 16]>,
 }
 
 /// The statements [`write_effects`] pipelines, in its order: each effect (a put, a delete after its
@@ -1526,14 +1542,12 @@ fn effect_stmts<'a>(
     record: Option<Q<'a>>,
 ) -> impl Iterator<Item = Q<'a>> + Send + 'a {
     let writes = effects.iter().flat_map(|e| {
-        let (check, effect) = match (e.m.tag, e.at) {
-            (wire::MUTATION_PUT, Some(at)) => (None, Q::Put(at, e.m.value)),
-            (wire::MUTATION_DELETE, Some(at)) => (Some(at), Q::Delete(at)),
-            _ if e.m.namespace == wire::SLOT_NS => (
-                None,
-                // The decode guarantees a 16-byte writer prefix (G2).
-                Q::CloseSlots(<[u8; 16]>::try_from(e.m.key).unwrap_or([0; 16])),
-            ),
+        let (check, effect) = match (e.m.tag, e.at, e.writer) {
+            (wire::MUTATION_PUT, Some(at), _) => (None, Q::Put(at, e.m.value)),
+            (wire::MUTATION_DELETE, Some(at), _) => (Some(at), Q::Delete(at)),
+            (wire::MUTATION_DELETE_RANGE, _, Some(writer)) if e.m.namespace == wire::SLOT_NS => {
+                (None, Q::CloseSlots(writer))
+            }
             _ => (
                 None,
                 Q::DeleteRange(&e.m.namespace, e.m.key, e.m.exact_length),
@@ -1576,11 +1590,19 @@ async fn write_effects(
     let effects = mutations
         .iter()
         .map(|m| {
-            let at = match m.tag {
-                wire::MUTATION_PUT | wire::MUTATION_DELETE => Some(At::new(h, m.namespace, m.key)?),
-                _ => None,
+            let (at, writer) = match m.tag {
+                wire::MUTATION_PUT | wire::MUTATION_DELETE => {
+                    (Some(At::new(h, m.namespace, m.key)?), None)
+                }
+                wire::MUTATION_DELETE_RANGE if m.namespace == wire::SLOT_NS => {
+                    let writer = <[u8; 16]>::try_from(m.key)
+                        .map_err(|_| Failure::Invalid("slot delete_range key must be 16 bytes"))?;
+                    (None, Some(writer))
+                }
+                wire::MUTATION_DELETE_RANGE => (None, None),
+                _ => return Err(Failure::Invalid("unknown mutation")),
             };
-            Ok(Effect { m, at })
+            Ok(Effect { m, at, writer })
         })
         .collect::<Result<Vec<_>, Failure>>()?;
     let record = match slot.row {

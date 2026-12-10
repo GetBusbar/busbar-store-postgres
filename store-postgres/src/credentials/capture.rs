@@ -43,7 +43,7 @@ pub(super) fn visit_postgres_keyword<'a>(
         while next(i).is_some_and(char::is_whitespace) {
             i += next(i).expect("character").len_utf8();
         }
-        let mut value = SecureString::with_capacity(text.len() - i);
+        let mut value = SecureString::new();
         if next(i) == Some('\'') {
             i += 1;
             loop {
@@ -140,18 +140,31 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
         .map_or((rest, None), |(m, q)| (m, Some(q)));
     let authority_end = main.find('/').unwrap_or(main.len());
     let authority = &main[..authority_end];
-    if !authority.contains('@') && !authority.starts_with('[') {
-        if let Some((_, port)) = authority.rsplit_once(':') {
-            if rest[authority.len()..].contains('@') && port.parse::<u16>().is_err() {
-                return Err(
-                    if query
-                        .is_some_and(|q| q.split('&').any(|p| !p.is_empty() && !p.contains('=')))
-                    {
-                        "invalid query parameter (expected key=value)"
-                    } else {
-                        "invalid value for option `port`"
-                    },
-                );
+    if !authority.contains('@') && !authority.is_empty() {
+        let port_or_query_err = || {
+            if query.is_some_and(|q| q.split('&').any(|p| !p.is_empty() && !p.contains('='))) {
+                "invalid query parameter (expected key=value)"
+            } else {
+                "invalid value for option `port`"
+            }
+        };
+        for one in authority.split(',') {
+            if let Some(v6) = one.strip_prefix('[') {
+                let Some((_, after)) = v6.split_once(']') else {
+                    return Err("unterminated IPv6 host");
+                };
+                if !after.is_empty() {
+                    let Some(port) = after.strip_prefix(':') else {
+                        return Err("unexpected text after bracketed IPv6 host");
+                    };
+                    if !port.is_empty() && port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                        return Err(port_or_query_err());
+                    }
+                }
+            } else if let Some((_, port)) = one.rsplit_once(':') {
+                if !port.is_empty() && port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                    return Err(port_or_query_err());
+                }
             }
         }
     }

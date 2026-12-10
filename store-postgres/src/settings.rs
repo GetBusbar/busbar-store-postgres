@@ -53,13 +53,14 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
             return Err(format!("{BAD}: url: invalid type, expected a string"));
         }
     };
-    let credentials = url
+    let (url, credentials) = url
         .map(|text| {
             CredUrl::parse_postgres(text.trim())
+                .map(|creds| (text, creds))
                 .map_err(|_| format!("{BAD}: url: invalid credential DSN"))
         })
         .transpose()?
-        .filter(|url| !url.public().trim().is_empty() || url.password().is_some())
+        .filter(|(_, creds)| !creds.public().trim().is_empty() || creds.password().is_some())
         .ok_or_else(|| format!("{BAD}: `url` is required (a libpq connection string)"))?;
     let dropped: Vec<String> = map.keys().filter(|key| *key != "url").cloned().collect();
     let canonical = if dropped.is_empty() {
@@ -68,10 +69,7 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         let mut out = SecureVec::new();
         // Borrow the original spelling (including whitespace); never clone a JSON value.
         out.extend_from_slice(br#"{"url":"#);
-        match url {
-            Some(text) => write_json_string(&mut out, text),
-            None => out.extend_from_slice(b"null"),
-        }
+        write_json_string(&mut out, url);
         out.extend_from_slice(b"}");
         Some(out)
     };

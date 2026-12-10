@@ -25,9 +25,11 @@
 use crate::cells::{self, table, Cell, IMPORT_NS};
 use crate::native::{metadata, PHYSICAL_VERSION, UNINDEXED_VERSION};
 use crate::pgwire::{Client, Error as PgError, Param};
+use crate::secure::{SecureString, SecureVec};
 use crate::Session;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{level, Digest, Hash, HostExt};
+use busbar_plugin_sdk::secure::Overflow;
 use busbar_plugin_sdk::typed::store::migrate_admit;
 use busbar_plugin_sdk::typed::store::plumbing::RECEIPT_ERA_REFUSAL;
 use busbar_plugin_sdk::typed::Ctx;
@@ -173,17 +175,16 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
         Marker::Unindexed => return index(c, h).await,
         Marker::Absent(schema, db) => (schema, db),
     };
-    let fresh = match arm(c, &schema, &db).await? {
-        Arm::Native => return Err(Stop::Raced),
-        Arm::Fresh => true,
-        Arm::Migrate => false,
-    };
     c.batch_execute(MIGRATION_BEGIN).await?;
-    let done = if fresh {
-        create_fresh(c, &schema, &db).await
-    } else {
-        migrate(c, h, &schema, &db).await
-    };
+    let done = async {
+        take_key(c).await?;
+        match arm(c, &schema, &db).await? {
+            Arm::Native => Err(Stop::Raced),
+            Arm::Fresh => create_fresh(c, &schema).await,
+            Arm::Migrate => migrate(c, h, &schema, &db).await,
+        }
+    }
+    .await;
     match done {
         Ok(report) => {
             c.batch_execute("COMMIT").await?;
@@ -191,7 +192,7 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
             Ok(())
         }
         Err(stop) => {
-            let _ = c.batch_execute("ROLLBACK").await;
+            c.batch_execute("ROLLBACK").await?;
             if !matches!(stop, Stop::Locked) {
                 return Err(stop);
             }
@@ -402,12 +403,9 @@ async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
     }
     let s = ident(schema);
     let row = c
-        .query_one(
-            &format!("SELECT count(*), max(version) FROM {s}.busbar_schema"),
-            &[],
-        )
+        .query_one(&format!("SELECT max(version) FROM {s}.busbar_schema"), &[])
         .await?;
-    let version: Option<i64> = row.try_get(1)?;
+    let version: Option<i64> = row.try_get(0)?;
     match version {
         None => refuse(format!(
             "UNKNOWN: `{schema}.busbar_schema` holds no version row: a busbar 1.6 stub without \
@@ -477,11 +475,7 @@ fn native_failed(f: crate::native::Failure) -> Stop {
 }
 
 /// Fresh (r21): the native store, its marker bound to S, and the stub; one transaction.
-async fn create_fresh(c: &mut Client, schema: &str, db: &str) -> Result<String, Stop> {
-    take_key(c).await?;
-    if !matches!(arm(c, schema, db).await?, Arm::Fresh) {
-        return Err(Stop::Raced);
-    }
+async fn create_fresh(c: &mut Client, schema: &str) -> Result<String, Stop> {
     crate::native::create(c, schema)
         .await
         .map_err(native_failed)?;
@@ -566,8 +560,10 @@ async fn gate(c: &mut Client, h: Ctx<'_>, s: &str) -> Result<(), Stop> {
 enum V {
     Null,
     I(i64),
+    #[cfg(test)]
     T(String),
-    B(Vec<u8>),
+    SecretText(SecureString),
+    SecretBlob(SecureVec),
 }
 
 static NULL: Option<i64> = None;
@@ -577,16 +573,20 @@ impl V {
         match self {
             Self::Null => Cell::Null,
             Self::I(v) => Cell::Int(*v),
+            #[cfg(test)]
             Self::T(t) => Cell::Text(t),
-            Self::B(b) => Cell::Blob(b),
+            Self::SecretText(t) => Cell::Text(t.as_str()),
+            Self::SecretBlob(b) => Cell::Blob(b.as_slice()),
         }
     }
     fn param(&self) -> Param<'_> {
         match self {
             Self::Null => &NULL,
             Self::I(v) => v,
+            #[cfg(test)]
             Self::T(t) => t,
-            Self::B(b) => b,
+            Self::SecretText(t) => t,
+            Self::SecretBlob(b) => b,
         }
     }
 }
@@ -601,8 +601,12 @@ fn owned(rows: &[crate::pgwire::Row], kinds: &[u8]) -> Result<Vec<Vec<V>>, PgErr
                 .map(|(i, kind)| {
                     Ok(match kind {
                         b'i' => r.try_get::<_, Option<i64>>(i)?.map_or(V::Null, V::I),
-                        b'b' => r.try_get::<_, Option<Vec<u8>>>(i)?.map_or(V::Null, V::B),
-                        _ => r.try_get::<_, Option<String>>(i)?.map_or(V::Null, V::T),
+                        b'b' => r
+                            .try_get::<_, Option<&[u8]>>(i)?
+                            .map_or(V::Null, |b| V::SecretBlob(SecureVec::from(b))),
+                        _ => r
+                            .try_get::<_, Option<&str>>(i)?
+                            .map_or(V::Null, |t| V::SecretText(SecureString::from(t))),
                     })
                 })
                 .collect()
@@ -619,9 +623,8 @@ fn cast(kind: u8) -> &'static str {
     }
 }
 
-/// One core-kind R0 table read straight from one 1.5.5 table: `cols` are the value's cells in R0 order
-/// (1.5.5's read semantics in SQL: `enabled` 0/1, `updated_at` = `created_at` where 1.5.5 kept none), then the
-/// primary key's columns for the keyset; `kinds` covers both; `key` indexes the value cells of the R0 key.
+/// One core-kind R0 table read straight from one 1.5.5 table: `cols` are the value's cells in R0 order,
+/// then the primary key's columns for the keyset; `kinds` covers both; `key` indexes the value cells of the R0 key.
 struct Spec {
     tag: u8,
     from: &'static str,
@@ -686,15 +689,31 @@ struct Legacy {
     pk: Vec<usize>,
 }
 
+fn overflow(_: Overflow) -> Stop {
+    Stop::Host(Fail::failed(failed::F_LIMIT))
+}
+
 impl Legacy {
     /// One row's legacy row (`R0_ROW`): key = the tag, the table id and the primary-key cells; value = the table id,
     /// then every column's cell as read, in table order. Nothing is clamped, grouped or dropped.
+    #[cfg(test)]
     fn encode(&self, row: &[V]) -> (Vec<u8>, Vec<u8>) {
         let mut key = vec![Cell::Text(self.name)];
         key.extend(self.pk.iter().map(|i| row[*i].cell()));
         let mut value = vec![Cell::Text(self.name)];
         value.extend(row.iter().map(V::cell));
         (cells::key(table::ROW, &key), cells::value(&value))
+    }
+
+    fn encode_secure(&self, row: &[V]) -> Result<(SecureVec, SecureVec), Stop> {
+        let mut key = vec![Cell::Text(self.name)];
+        key.extend(self.pk.iter().map(|i| row[*i].cell()));
+        let mut value = vec![Cell::Text(self.name)];
+        value.extend(row.iter().map(V::cell));
+        Ok((
+            cells::key_secure(table::ROW, &key).map_err(overflow)?,
+            cells::value_secure(&value).map_err(overflow)?,
+        ))
     }
 }
 
@@ -724,6 +743,7 @@ pub(crate) fn role_of(name: &str) -> Option<u8> {
 
 /// One legacy table's `R0_HEAD`: key = the tag and the TEXT table id; value = the TEXT table id, INT role, INT
 /// `pk_cells`, then the name of every cell that follows the table id in each of its rows.
+#[cfg(test)]
 pub(crate) fn head_row(
     name: &str,
     role: u8,
@@ -740,6 +760,24 @@ pub(crate) fn head_row(
         cells::key(table::HEAD, &[Cell::Text(name)]),
         cells::value(&value),
     )
+}
+
+fn head_row_secure(
+    name: &str,
+    role: u8,
+    pk_cells: usize,
+    names: &[&str],
+) -> Result<(SecureVec, SecureVec), Stop> {
+    let mut value = vec![
+        Cell::Text(name),
+        Cell::Int(i64::from(role)),
+        Cell::Int(i64::try_from(pk_cells).unwrap_or(i64::MAX)),
+    ];
+    value.extend(names.iter().map(|n| Cell::Text(n)));
+    Ok((
+        cells::key_secure(table::HEAD, &[Cell::Text(name)]).map_err(overflow)?,
+        cells::value_secure(&value).map_err(overflow)?,
+    ))
 }
 
 /// The legacy tables in S: every 1.5.5 relation no core-kind spec reads, other than the bookkeeping. A table
@@ -800,8 +838,8 @@ async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
 /// The R0 tags SUMMARY counts, 0 (SUMMARY itself) through [`table::LAST`].
 const TAGS: usize = table::LAST as usize + 1;
 
-/// The rows a copy batches before one INSERT: three columns of byte strings.
-type Batch = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
+/// The rows a copy batches before one INSERT: locators, wiping keys, and wiping values.
+type Batch = (Vec<Vec<u8>>, Vec<SecureVec>, Vec<SecureVec>);
 
 /// What the convert wrote, counted as it wrote it.
 struct Tally {
@@ -820,10 +858,15 @@ struct Tally {
 /// The order-independent digest of a set of rows: the wrapping sum of each row's sha256.
 fn add(h: Ctx<'_>, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), Stop> {
     let length = (key.len() as u64).to_le_bytes();
-    let mut bytes = Vec::with_capacity(length.len() + key.len() + value.len());
-    bytes.extend_from_slice(&length);
-    bytes.extend_from_slice(key);
-    bytes.extend_from_slice(value);
+    let total = length
+        .len()
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or_else(|| Stop::Host(Fail::failed(failed::F_LIMIT)))?;
+    let mut bytes = SecureVec::with_capacity(total).map_err(overflow)?;
+    bytes.extend(&length).map_err(overflow)?;
+    bytes.extend(key).map_err(overflow)?;
+    bytes.extend(value).map_err(overflow)?;
     let sum = sha256(h, &bytes)?;
     for (limb, word) in digest.iter_mut().zip(sum.as_chunks::<8>().0) {
         *limb = limb.wrapping_add(u64::from_le_bytes(*word));
@@ -867,7 +910,7 @@ impl Tally {
             batch: (Vec::new(), Vec::new(), Vec::new()),
         }
     }
-    fn push(&mut self, tag: u8, key: Vec<u8>, value: Vec<u8>) -> Result<(), Stop> {
+    fn push(&mut self, tag: u8, key: SecureVec, value: SecureVec) -> Result<(), Stop> {
         match self.rows.get_mut(usize::from(tag)) {
             Some(n) => *n += 1,
             None => self.heads += 1,
@@ -936,7 +979,11 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
             let value = &row[..row.len() - spec.pk.len()];
             let key: Vec<Cell<'_>> = spec.key.iter().map(|i| value[*i].cell()).collect();
             let cells: Vec<Cell<'_>> = value.iter().map(V::cell).collect();
-            out.push(spec.tag, cells::key(spec.tag, &key), cells::value(&cells))?;
+            out.push(
+                spec.tag,
+                cells::key_secure(spec.tag, &key).map_err(overflow)?,
+                cells::value_secure(&cells).map_err(overflow)?,
+            )?;
         }
         out.flush(c).await?;
         if rows.len() < PAGE {
@@ -961,7 +1008,7 @@ async fn copy_legacy(
         .map(|i| (table.cols[*i].as_str(), table.kinds[*i]))
         .collect();
     let names: Vec<&str> = table.names.iter().map(String::as_str).collect();
-    let (key, value) = head_row(table.name, table.role, table.pk.len(), &names);
+    let (key, value) = head_row_secure(table.name, table.role, table.pk.len(), &names)?;
     out.push(table::HEAD, key, value)?;
     let (order, after) = keyset(&pk);
     let mut cursor: Option<Vec<V>> = None;
@@ -977,7 +1024,7 @@ async fn copy_legacy(
             owned(c.query(&sql, &params).await?, &table.kinds)?
         };
         for row in &rows {
-            let (key, value) = table.encode(row);
+            let (key, value) = table.encode_secure(row)?;
             out.per_table[at] += 1;
             out.push(table::ROW, key, value)?;
         }
@@ -1078,10 +1125,6 @@ async fn verify(
 
 /// Migrate (one transaction, the caller's): see the module doc for the order.
 async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Result<String, Stop> {
-    take_key(c).await?;
-    if !matches!(arm(c, schema, db).await?, Arm::Migrate) {
-        return Err(Stop::Raced);
-    }
     live(c, db, 10).await?;
     let s = ident(schema);
     let all = RELATIONS.iter().map(|(t, _)| format!("{s}.{}", ident(t)));
@@ -1112,8 +1155,8 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
     }
     let digest: Vec<u8> = out.digest.iter().flat_map(|l| l.to_le_bytes()).collect();
     summary.extend([Cell::Int(0), Cell::Int(0), Cell::Blob(&digest)]);
-    let key = cells::key(table::SUMMARY, &[]);
-    let value = cells::value(&summary);
+    let key = cells::key_secure(table::SUMMARY, &[]).map_err(overflow)?;
+    let value = cells::value_secure(&summary).map_err(overflow)?;
     let sql = "INSERT INTO busbar_persistence_v4.records(locator, namespace, key, value) VALUES \
                ($1, $2, $3, $4)";
     c.execute(sql, &[&locator(h, &key)?, &&IMPORT_NS[..], &key, &value])
