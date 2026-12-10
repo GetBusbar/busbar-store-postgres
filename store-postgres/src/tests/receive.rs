@@ -270,3 +270,61 @@ fn fixed_frames_parse_as_their_owned_copies_and_erase_what_was_received() {
         );
     }
 }
+
+#[test]
+fn data_row_ranges_and_error_fields_validate_null_truncation_and_trailing_bytes() {
+    // DataRow with 2 columns: field 0 is NULL (-1), field 1 is b"ok".
+    let mut null_and_ok = Vec::new();
+    null_and_ok.push(b'D');
+    null_and_ok.extend_from_slice(&16_u32.to_be_bytes());
+    null_and_ok.extend_from_slice(&2_u16.to_be_bytes());
+    null_and_ok.extend_from_slice(&(-1_i32).to_be_bytes());
+    null_and_ok.extend_from_slice(&2_i32.to_be_bytes());
+    null_and_ok.extend_from_slice(b"ok");
+    let Message::DataRow(body) = Message::parse_owned(Bytes::from(null_and_ok)).unwrap() else {
+        panic!("data row");
+    };
+    let ranges: Vec<_> = body.ranges().collect().unwrap();
+    assert_eq!(ranges, [None, Some(8..10)]);
+    assert_eq!(&body.buffer()[8..10], b"ok");
+
+    // Truncated field length (claims 5 bytes, only 2 present).
+    let mut truncated = Vec::new();
+    truncated.push(b'D');
+    truncated.extend_from_slice(&12_u32.to_be_bytes());
+    truncated.extend_from_slice(&1_u16.to_be_bytes());
+    truncated.extend_from_slice(&5_i32.to_be_bytes());
+    truncated.extend_from_slice(b"ab");
+    let Message::DataRow(body) = Message::parse_owned(Bytes::from(truncated)).unwrap() else {
+        panic!("data row");
+    };
+    assert!(body.ranges().next().is_err());
+
+    // Extra trailing bytes after declared column count.
+    let mut trailing = Vec::new();
+    trailing.push(b'D');
+    trailing.extend_from_slice(&13_u32.to_be_bytes());
+    trailing.extend_from_slice(&1_u16.to_be_bytes());
+    trailing.extend_from_slice(&2_i32.to_be_bytes());
+    trailing.extend_from_slice(b"ok!");
+    let Message::DataRow(body) = Message::parse_owned(Bytes::from(trailing)).unwrap() else {
+        panic!("data row");
+    };
+    let mut it = body.ranges();
+    assert_eq!(it.next().unwrap(), Some(Some(4..6)));
+    assert!(it.next().is_err());
+
+    // ErrorFields with trailing bytes after terminating 0 byte.
+    let mut err_frame = Vec::new();
+    err_frame.push(b'E');
+    let err_body = b"Mmsg\0\0extra";
+    err_frame.extend_from_slice(&((err_body.len() + 4) as u32).to_be_bytes());
+    err_frame.extend_from_slice(err_body);
+    let Message::ErrorResponse(err_body) = Message::parse_owned(Bytes::from(err_frame)).unwrap()
+    else {
+        panic!("error response");
+    };
+    let mut fields = err_body.fields();
+    assert_eq!(fields.next().unwrap().unwrap().value_bytes(), b"msg");
+    assert!(fields.next().is_err());
+}

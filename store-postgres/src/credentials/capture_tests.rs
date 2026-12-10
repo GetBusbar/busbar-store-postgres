@@ -132,3 +132,27 @@ fn redact_echo_bounds_expansion_on_repeated_secret() {
         redacted.len()
     );
 }
+
+#[test]
+fn unterminated_ipv6_invalid_ports_and_overlapping_password_redaction() {
+    for bad in [
+        "postgres://[::1/db?user=u",
+        "postgres://db:abc/db?user=u",
+        "postgres://db:65536/db?user=u",
+    ] {
+        assert!(CredUrl::parse_postgres(bad).is_err(), "{bad}");
+    }
+    for bad in [
+        "postgres://u@[::1/db",
+        "postgres://u@db:abc/db",
+        "postgres://u@db:65536/db",
+    ] {
+        assert!(crate::pgwire::Config::parse(bad).is_err(), "{bad}");
+    }
+
+    let overlapping = CredUrl::parse_postgres("host=db password='secret' password='sec'").unwrap();
+    assert_eq!(
+        overlapping.redact_echo("secret sec secret_tail"),
+        "<redacted> <redacted> <redacted>_tail"
+    );
+}
