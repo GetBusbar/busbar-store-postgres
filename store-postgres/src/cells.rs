@@ -11,6 +11,8 @@
 //! name), then the row's primary-key cells; value = the TEXT table id, then every cell of the row in the table's
 //! column order, as stored. Core's migrate gives it meaning; this store converts, clamps and groups nothing.
 
+use crate::secure::SecureVec;
+use busbar_plugin_sdk::secure::Overflow;
 use busbar_plugin_sdk::typed::store as wire;
 
 pub(crate) use wire::IMPORT_NS;
@@ -53,8 +55,27 @@ impl std::fmt::Debug for Cell<'_> {
     }
 }
 
-/// Append `cells` to `out`, each as one record.
-fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
+const ZEROS: [u8; 8] = [0; 8];
+
+/// Exact encoded byte length of `cells`.
+fn encoded_size(cells: &[Cell<'_>]) -> usize {
+    cells.iter().fold(0usize, |acc, cell| {
+        let tail = match cell {
+            Cell::Null => 0,
+            Cell::Int(_) => 8,
+            Cell::Text(text) => text.len(),
+            Cell::Blob(bytes) => bytes.len(),
+        };
+        acc.saturating_add(16)
+            .saturating_add(tail.next_multiple_of(8))
+    })
+}
+
+/// Append `cells` through `out`, each as one record.
+fn encode_with(
+    cells: &[Cell<'_>],
+    out: &mut impl FnMut(&[u8]) -> Result<(), Overflow>,
+) -> Result<(), Overflow> {
     for cell in cells {
         let scalar;
         let (kind, tail): (u32, &[u8]) = match cell {
@@ -67,28 +88,57 @@ fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
             Cell::Blob(bytes) => (wire::CELL_BLOB, bytes),
         };
         let len = 8 + tail.len();
-        out.extend_from_slice(&wire::CELL_RECORD.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
-        out.extend_from_slice(&kind.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(tail);
-        out.resize(out.len() + (8 - len % 8) % 8, 0);
+        let pad = (8 - len % 8) % 8;
+        out(&wire::CELL_RECORD.to_le_bytes())?;
+        out(&0u16.to_le_bytes())?;
+        out(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes())?;
+        out(&kind.to_le_bytes())?;
+        out(&0u32.to_le_bytes())?;
+        out(tail)?;
+        if pad > 0 {
+            out(&ZEROS[..pad])?;
+        }
     }
+    Ok(())
 }
 
 /// An R0 key: the table `tag`, then the primary-key cells.
+#[cfg(test)]
 pub(crate) fn key(tag: u8, primary: &[Cell<'_>]) -> Vec<u8> {
-    let mut out = vec![tag];
-    encode(primary, &mut out);
+    let mut out = Vec::with_capacity(1usize.saturating_add(encoded_size(primary)));
+    out.push(tag);
+    let _ = encode_with(primary, &mut |bytes| {
+        out.extend_from_slice(bytes);
+        Ok(())
+    });
     out
 }
 
 /// An R0 value: the row's cells in its table's order.
+#[cfg(test)]
 pub(crate) fn value(cells: &[Cell<'_>]) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode(cells, &mut out);
+    let mut out = Vec::with_capacity(encoded_size(cells));
+    let _ = encode_with(cells, &mut |bytes| {
+        out.extend_from_slice(bytes);
+        Ok(())
+    });
     out
+}
+
+/// An R0 key in wiping custody: the table `tag`, then the primary-key cells.
+pub(crate) fn key_secure(tag: u8, primary: &[Cell<'_>]) -> Result<SecureVec, Overflow> {
+    let cap = 1usize.checked_add(encoded_size(primary)).ok_or(Overflow)?;
+    let mut out = SecureVec::with_capacity(cap)?;
+    out.push(tag)?;
+    encode_with(primary, &mut |bytes| out.extend(bytes))?;
+    Ok(out)
+}
+
+/// An R0 value in wiping custody: the row's cells in its table's order.
+pub(crate) fn value_secure(cells: &[Cell<'_>]) -> Result<SecureVec, Overflow> {
+    let mut out = SecureVec::with_capacity(encoded_size(cells))?;
+    encode_with(cells, &mut |bytes| out.extend(bytes))?;
+    Ok(out)
 }
 
 /// The table tag of an R0 key (`None` for an empty key).

@@ -294,4 +294,45 @@ mod tests {
             "\u{0627}\u{0628}"
         );
     }
+
+    #[test]
+    fn c12_non_ascii_spaces_prohibited_tables_bidi_and_capture_fallback() {
+        for (input, expected) in [
+            ("\u{00a0}", " "),
+            ("a\u{1680}b\u{2003}c\u{3000}d", "a b c d"),
+        ] {
+            assert_eq!(password(input.as_bytes()).unwrap().as_str(), expected);
+        }
+        for prohibited_input in [
+            "\u{0085}",         // C.2.2 non-ASCII control (NEL)
+            "\u{2028}",         // C.2.2 non-ASCII control (line separator)
+            "\u{fdd0}",         // C.4 non-character
+            "\u{ffff}",         // C.4 non-character
+            "\u{fffd}",         // C.6 inappropriate for plain text
+            "\u{2ff0}",         // C.7 inappropriate for canonical representation
+            "\u{200e}",         // C.8 change display properties
+            "\u{e0001}",        // C.9 tagging character
+            "\u{0627}\u{0300}", // trailing combining mark fails D.1 end-char check
+        ] {
+            assert!(
+                password(prohibited_input.as_bytes()).is_none(),
+                "{prohibited_input:?}"
+            );
+        }
+        // C.5 UTF-8 encoded surrogate bytes fail UTF-8 decoding and fall back cleanly.
+        assert!(password(&[0xed, 0xa0, 0x80]).is_none());
+
+        let prepared = super::super::Password::capture(SecureVec::from("\u{2168}".as_bytes()));
+        assert_eq!(prepared.original.as_slice(), "\u{2168}".as_bytes());
+        assert_eq!(prepared.prepared.as_slice(), b"IX");
+
+        let spaced = super::super::Password::capture(SecureVec::from("a\u{00a0}b".as_bytes()));
+        assert_eq!(spaced.prepared.as_slice(), b"a b");
+
+        let fallback = super::super::Password::capture(SecureVec::from("\u{0007}".as_bytes()));
+        assert_eq!(fallback.prepared.as_slice(), fallback.original.as_slice());
+
+        let non_utf8 = super::super::Password::capture(SecureVec::from(&[0xff_u8][..]));
+        assert_eq!(non_utf8.prepared.as_slice(), &[0xff]);
+    }
 }

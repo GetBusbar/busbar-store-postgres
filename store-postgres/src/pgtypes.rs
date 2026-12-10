@@ -18,7 +18,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
-use crate::secure::SecureVec;
+use crate::secure::{SecureString, SecureVec};
 
 /// Append without discarding allocation failure at fallible encoding boundaries.
 pub(crate) fn append(out: &mut SecureVec, bytes: &[u8]) -> io::Result<()> {
@@ -294,6 +294,18 @@ impl ToSql for Vec<u8> {
     to_sql_checked!();
 }
 
+impl ToSql for SecureVec {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
+        <&[u8] as ToSql>::to_sql(&self.as_slice(), ty, out)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::BYTEA
+    }
+
+    to_sql_checked!();
+}
+
 impl ToSql for &str {
     fn to_sql(&self, _: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         append(out, self.as_bytes())?;
@@ -310,6 +322,18 @@ impl ToSql for &str {
 impl ToSql for String {
     fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         <&str as ToSql>::to_sql(&&**self, ty, out)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <&str as ToSql>::accepts(ty)
+    }
+
+    to_sql_checked!();
+}
+
+impl ToSql for SecureString {
+    fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
+        <&str as ToSql>::to_sql(&self.as_str(), ty, out)
     }
 
     fn accepts(ty: &Type) -> bool {

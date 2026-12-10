@@ -107,3 +107,52 @@ fn redaction_covers_encoded_spellings_and_expanding_intermediate_outputs() {
     );
     assert_eq!(p.redact_echo("nothing sensitive"), "nothing sensitive");
 }
+
+#[test]
+fn parse_postgres_accepts_multihost_trailing_ipv6_and_empty_port_with_at_in_query() {
+    for dsn in [
+        "postgres://host1:5432,host2/db?user=u&password=p@ss",
+        "postgres://host1,[::1]/db?user=u&password=p@ss",
+        "postgres://host1:/db?user=u&password=p@ss",
+    ] {
+        let parsed = CredUrl::parse_postgres(dsn).unwrap_or_else(|e| panic!("{dsn}: {e}"));
+        assert_eq!(password(&parsed).as_deref(), Some(&b"p@ss"[..]), "{dsn}");
+    }
+}
+
+#[test]
+fn redact_echo_bounds_expansion_on_repeated_secret() {
+    let p = CredUrl::parse_postgres("host=db password=z").unwrap();
+    let input = "z".repeat(10_000);
+    let redacted = p.redact_echo(&input);
+    assert!(!redacted.contains('z'));
+    assert!(
+        redacted.len() <= 64 * 1024,
+        "redacted len exceeded bound: {}",
+        redacted.len()
+    );
+}
+
+#[test]
+fn unterminated_ipv6_invalid_ports_and_overlapping_password_redaction() {
+    for bad in [
+        "postgres://[::1/db?user=u",
+        "postgres://db:abc/db?user=u",
+        "postgres://db:65536/db?user=u",
+    ] {
+        assert!(CredUrl::parse_postgres(bad).is_err(), "{bad}");
+    }
+    for bad in [
+        "postgres://u@[::1/db",
+        "postgres://u@db:abc/db",
+        "postgres://u@db:65536/db",
+    ] {
+        assert!(crate::pgwire::Config::parse(bad).is_err(), "{bad}");
+    }
+
+    let overlapping = CredUrl::parse_postgres("host=db password='secret' password='sec'").unwrap();
+    assert_eq!(
+        overlapping.redact_echo("secret sec secret_tail"),
+        "<redacted> <redacted> <redacted>_tail"
+    );
+}

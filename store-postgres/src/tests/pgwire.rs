@@ -714,15 +714,11 @@ fn authentication_and_control_message_limits_preserve_data_rows() {
     assert_eq!(message_limit(b'R', false), 30_000);
     assert_eq!(message_limit(b'D', false), 30_000);
     assert_eq!(message_limit(b'R', true), 30_000);
-    assert_eq!(message_limit(b'D', true), (1 << 30) + 4);
-    // Every long-message type keeps the value ceiling after authentication, and only then.
+    assert!(message_limit(b'D', true) > MAX_CONTROL_MESSAGE_LEN);
+    assert!(message_limit(b'D', true) <= 32 * 1024 * 1024);
+    // Diagnostic and description frames stay bounded well below 1 GiB after authentication.
     for tag in *b"ENAdT" {
-        assert_eq!(
-            message_limit(tag, true),
-            (1 << 30) + 4,
-            "{}",
-            char::from(tag)
-        );
+        assert!(message_limit(tag, true) <= 1_048_576, "{}", char::from(tag));
         assert_eq!(message_limit(tag, false), 30_000, "{}", char::from(tag));
     }
     // ParameterDescription: the length word, the u16 count and 65,535 OIDs.
@@ -769,8 +765,9 @@ fn an_empty_server_message_preserves_its_sqlstate() {
 #[test]
 fn a_long_row_description_keeps_the_data_ceiling_after_authentication() {
     // libpq's VALID_LONG_MESSAGE_TYPE includes RowDescription: a wide result's description may
-    // exceed the 30,000-byte control cap.
-    assert_eq!(message_limit(b'T', true), MAX_MESSAGE_LEN);
+    // exceed the 30,000-byte control cap, while staying bounded below 1 MiB.
+    assert!(message_limit(b'T', true) > MAX_CONTROL_MESSAGE_LEN);
+    assert!(message_limit(b'T', true) <= 1_048_576);
     assert_eq!(message_limit(b'T', false), MAX_CONTROL_MESSAGE_LEN);
 }
 
@@ -890,4 +887,72 @@ fn bind_parameter_count_boundary_is_the_actual_frontend_encoder_boundary() {
             count == u16::MAX as usize
         );
     }
+}
+
+#[test]
+fn frontend_encoders_reject_embedded_nul_bytes() {
+    let mut out = SecureVec::new();
+    assert!(frontend::parse("s\0", "SELECT 1", std::iter::empty(), &mut out).is_err());
+    assert!(frontend::parse("s1", "SELECT\x001", std::iter::empty(), &mut out).is_err());
+    assert!(frontend::query("SELECT\x001", &mut out).is_err());
+    assert!(frontend::close(b'S', "s\0", &mut out).is_err());
+    assert!(frontend::describe(b'S', "s\0", &mut out).is_err());
+    assert!(frontend::execute("p\0", 0, &mut out).is_err());
+    assert!(frontend::startup_message([("user", "a\0b")], &mut out).is_err());
+    assert!(frontend::startup_message([("u\0ser", "a")], &mut out).is_err());
+    assert!(frontend::sasl_initial_response("SCRAM\0", b"data", &mut out).is_err());
+    assert!(frontend::bind(
+        "p\0",
+        "s1",
+        std::iter::empty(),
+        std::iter::empty::<u8>(),
+        |_, _| Ok(IsNull::Yes),
+        std::iter::empty(),
+        &mut out,
+    )
+    .is_err());
+    assert!(frontend::bind(
+        "p",
+        "s\0",
+        std::iter::empty(),
+        std::iter::empty::<u8>(),
+        |_, _| Ok(IsNull::Yes),
+        std::iter::empty(),
+        &mut out,
+    )
+    .is_err());
+}
+
+#[test]
+fn scram_server_final_distinguishes_refusal_from_malformed_and_handles_short_values() {
+    for refused in ["e=invalid-proof", "e="] {
+        let err = super::scram_server_final(refused.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the server refused SCRAM authentication"),
+            "{refused}: {err}"
+        );
+    }
+    for malformed in [
+        "v=QUJD,e=invalid-proof",
+        "e=invalid-proof,v=QUJD",
+        "e=a=b",
+        "e=a\0b",
+    ] {
+        let err = super::scram_server_final(malformed.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("malformed SCRAM server-final"),
+            "{malformed}: {err}"
+        );
+    }
+    assert_eq!(
+        super::scram_server_first(b"r=nonce,s=,i=4096").unwrap(),
+        "r=nonce,s=,i=4096"
+    );
+    assert_eq!(
+        super::scram_server_first(b"r=nonce,s=A,i=4096").unwrap(),
+        "r=nonce,s=A,i=4096"
+    );
+    assert_eq!(super::scram_server_final(b"v=").unwrap(), "v=");
+    assert_eq!(super::scram_server_final(b"v=A").unwrap(), "v=A");
 }

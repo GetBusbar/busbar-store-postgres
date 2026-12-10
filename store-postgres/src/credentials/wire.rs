@@ -133,8 +133,13 @@ fn concat(parts: &[&[u8]]) -> SecureVec {
 }
 
 /// A frontend `p` message around `body`, wiped on drop.
-fn message(body: &[u8]) -> SecureVec {
-    concat(&[b"p", &((body.len() + 4) as i32).to_be_bytes(), body])
+fn message(body: &[u8]) -> Result<SecureVec, Refused> {
+    let total = body
+        .len()
+        .checked_add(4)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or(Refused("credential message exceeds PostgreSQL frame limit"))?;
+    Ok(concat(&[b"p", &total.to_be_bytes(), body]))
 }
 
 fn hex_lower(bytes: &[u8]) -> SecureVec {
@@ -179,7 +184,7 @@ impl Password {
             return Err(Refused("NUL byte in PostgreSQL cleartext password"));
         }
         let body = concat(&[&self.original, &[0]]);
-        Ok(message(&body))
+        message(&body)
     }
 
     pub(crate) fn pg_md5_message(
@@ -200,7 +205,7 @@ impl Password {
             .map_err(crypto)?;
         let outer = hex_lower(digest.as_slice());
         let body = concat(&[b"md5", &outer, &[0]]);
-        Ok(message(&body))
+        message(&body)
     }
 
     pub(crate) fn pg_scram_sha256_postgres(
@@ -307,7 +312,7 @@ impl Password {
             b",p=",
             &proof,
         ]);
-        Ok(message(&body))
+        message(&body)
     }
 }
 

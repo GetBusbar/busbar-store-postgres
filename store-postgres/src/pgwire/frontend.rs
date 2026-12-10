@@ -4,8 +4,8 @@
 // Copyright (c) 2016 Steven Fackler), cut to the messages this store sends.
 
 //! Frontend (client to server) message encoding, onto the caller's buffer. Credential-bearing
-//! messages (password, MD5 and SCRAM answers) are not here: the host builds them sealed
-//! (`credentials`), and the store sends them as they are.
+//! messages (password, MD5 and SCRAM answers) are built in wiping buffers by `crate::credentials`
+//! using the host's crypto primitives, and the store sends them as they are.
 
 use std::error::Error;
 use std::io;

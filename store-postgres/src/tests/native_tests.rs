@@ -372,3 +372,184 @@ fn a_failed_hash_is_not_kept() {
     assert_eq!(locks.get(&[9; 16], || Ok(5)).unwrap(), 5);
     assert_eq!(locks.get(&[9; 16], || Err(Failure::Corrupt)).unwrap(), 5);
 }
+
+#[test]
+fn mutation_bind_rejects_unknown_tag_in_slot_ns() {
+    let mutation = slot::Mut {
+        namespace: wire::SLOT_NS,
+        tag: 99,
+        key: &[7; 16],
+        value: &[],
+        exact_length: 16,
+    };
+    assert!(matches!(mutation_bind(&mutation), Err(Failure::Invalid(_))));
+    let bad_len = slot::Mut {
+        namespace: wire::SLOT_NS,
+        tag: wire::MUTATION_DELETE_RANGE,
+        key: &[7; 15],
+        value: &[],
+        exact_length: 16,
+    };
+    assert!(matches!(mutation_bind(&bad_len), Err(Failure::Invalid(_))));
+}
+
+#[test]
+fn time_guard_permits_bounds_and_rejects_unknown_flags() {
+    let unguarded = wire::TimeGuard {
+        flags: 0,
+        _r: 0,
+        not_before: 100,
+        before: 50,
+    };
+    assert_eq!(permits(&unguarded, 0), Ok(true));
+    assert_eq!(permits(&unguarded, u64::MAX), Ok(true));
+
+    let lower = wire::TimeGuard {
+        flags: wire::TIME_NOT_BEFORE,
+        _r: 0,
+        not_before: 10,
+        before: 0,
+    };
+    assert_eq!(permits(&lower, 9), Ok(false));
+    assert_eq!(permits(&lower, 10), Ok(true));
+
+    let upper = wire::TimeGuard {
+        flags: wire::TIME_BEFORE,
+        _r: 0,
+        not_before: 0,
+        before: 20,
+    };
+    assert_eq!(permits(&upper, 19), Ok(true));
+    assert_eq!(permits(&upper, 20), Ok(false));
+
+    let window = wire::TimeGuard {
+        flags: wire::TIME_NOT_BEFORE | wire::TIME_BEFORE,
+        _r: 0,
+        not_before: 10,
+        before: 20,
+    };
+    assert_eq!(permits(&window, 9), Ok(false));
+    assert_eq!(permits(&window, 10), Ok(true));
+    assert_eq!(permits(&window, 19), Ok(true));
+    assert_eq!(permits(&window, 20), Ok(false));
+
+    let invalid_flag = wire::TimeGuard {
+        flags: wire::TIME_NOT_BEFORE | 0x80,
+        _r: 0,
+        not_before: 0,
+        before: 0,
+    };
+    assert!(matches!(
+        permits(&invalid_flag, 10),
+        Err(Failure::Invalid(_))
+    ));
+}
+
+#[test]
+fn lock_plan_orders_and_upgrades_shared_to_exclusive_per_namespace() {
+    let ns_a = [1_u8; 16];
+    let ns_b = [2_u8; 16];
+    let ns_c = [3_u8; 16];
+    let commit = slot::Commit {
+        head: slot::CommitHead {
+            id: wire::AttemptId {
+                dataset: [0x11; 16],
+                writer: [0x22; 16],
+                operation: [0x33; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: 0,
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+            slot: slot::CommitSlot::SelfFenced,
+            fences: vec![slot::Cond {
+                namespace: ns_c,
+                tag: wire::PREDICATE_ABSENT,
+                key: b"k1",
+                expected: b"",
+            }],
+        },
+        predicates: vec![slot::Cond {
+            namespace: ns_a,
+            tag: wire::PREDICATE_ABSENT,
+            key: b"k2",
+            expected: b"",
+        }],
+        mutations: vec![
+            slot::Mut {
+                namespace: ns_b,
+                tag: wire::MUTATION_PUT,
+                key: b"k3",
+                value: b"v3",
+                exact_length: 0,
+            },
+            slot::Mut {
+                namespace: ns_a,
+                tag: wire::MUTATION_DELETE,
+                key: b"k2",
+                value: b"",
+                exact_length: 0,
+            },
+        ],
+        result: b"",
+    };
+    let plan = lock_plan(&commit).unwrap();
+    assert_eq!(plan, [(ns_a, true), (ns_b, true), (ns_c, false)]);
+}
+
+#[test]
+fn metadata_decode_checks_identities_and_durability_values() {
+    let good = metadata::encode(&info()).unwrap();
+    for offset in [24_usize, 40] {
+        let mut zero_id = good;
+        zero_id[offset..offset + 16].fill(0);
+        assert!(metadata::decode(&zero_id).is_none());
+    }
+    for (durability, expected_local) in [
+        (0_u8, Some(false)),
+        (1, Some(true)),
+        (2, Some(false)),
+        (3, None),
+    ] {
+        let mut buf = good;
+        buf[60] = durability;
+        assert_eq!(
+            metadata::decode(&buf).map(|f| f.local),
+            expected_local,
+            "durability {durability}"
+        );
+    }
+}
+
+#[test]
+fn give_back_pops_multiple_trailing_long_key_rows_and_read_admits_bounds_answer() {
+    let key = |len: usize| held(&vec![7_u8; len]).unwrap();
+    let start = sized(std::mem::size_of::<wire::ScanDone>());
+    let long1 = ANSWER_MAX / 2;
+    let long2 = ANSWER_MAX / 4;
+    let mut rows = vec![
+        (key(8), key(8)),
+        (key(16), key(16)),
+        (key(long1), key(0)),
+        (key(long2), key(0)),
+    ];
+    let room = [16_usize, 32, long1, long2]
+        .into_iter()
+        .try_fold(start, answer_admits)
+        .expect("four rows fit");
+    give_back(&mut rows, room).expect("pops both long-key rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0.as_slice().len(), 8);
+    assert_eq!(rows[1].0.as_slice().len(), 16);
+
+    let read_start = sized(std::mem::size_of::<wire::ReadDone>());
+    assert!(read_admits(read_start, ANSWER_MAX).is_none());
+    let mut used = read_start;
+    used = read_admits(used, 1024).expect("1 KiB value fits");
+    assert!(read_admits(used, ANSWER_MAX).is_none());
+}
