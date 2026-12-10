@@ -714,15 +714,11 @@ fn authentication_and_control_message_limits_preserve_data_rows() {
     assert_eq!(message_limit(b'R', false), 30_000);
     assert_eq!(message_limit(b'D', false), 30_000);
     assert_eq!(message_limit(b'R', true), 30_000);
-    assert_eq!(message_limit(b'D', true), (1 << 30) + 4);
-    // Every long-message type keeps the value ceiling after authentication, and only then.
+    assert!(message_limit(b'D', true) > MAX_CONTROL_MESSAGE_LEN);
+    assert!(message_limit(b'D', true) <= 32 * 1024 * 1024);
+    // Diagnostic and description frames stay bounded well below 1 GiB after authentication.
     for tag in *b"ENAdT" {
-        assert_eq!(
-            message_limit(tag, true),
-            (1 << 30) + 4,
-            "{}",
-            char::from(tag)
-        );
+        assert!(message_limit(tag, true) <= 1_048_576, "{}", char::from(tag));
         assert_eq!(message_limit(tag, false), 30_000, "{}", char::from(tag));
     }
     // ParameterDescription: the length word, the u16 count and 65,535 OIDs.
@@ -769,8 +765,9 @@ fn an_empty_server_message_preserves_its_sqlstate() {
 #[test]
 fn a_long_row_description_keeps_the_data_ceiling_after_authentication() {
     // libpq's VALID_LONG_MESSAGE_TYPE includes RowDescription: a wide result's description may
-    // exceed the 30,000-byte control cap.
-    assert_eq!(message_limit(b'T', true), MAX_MESSAGE_LEN);
+    // exceed the 30,000-byte control cap, while staying bounded below 1 MiB.
+    assert!(message_limit(b'T', true) > MAX_CONTROL_MESSAGE_LEN);
+    assert!(message_limit(b'T', true) <= 1_048_576);
     assert_eq!(message_limit(b'T', false), MAX_CONTROL_MESSAGE_LEN);
 }
 

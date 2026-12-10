@@ -372,3 +372,15 @@ fn a_failed_hash_is_not_kept() {
     assert_eq!(locks.get(&[9; 16], || Ok(5)).unwrap(), 5);
     assert_eq!(locks.get(&[9; 16], || Err(Failure::Corrupt)).unwrap(), 5);
 }
+
+#[test]
+fn mutation_bind_rejects_unknown_tag_in_slot_ns() {
+    let mutation = slot::Mut {
+        namespace: wire::SLOT_NS,
+        tag: 99,
+        key: &[7; 16],
+        value: &[],
+        exact_length: 16,
+    };
+    assert!(matches!(mutation_bind(&mutation), Err(Failure::Invalid(_))));
+}
