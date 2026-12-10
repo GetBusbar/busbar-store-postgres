@@ -28,7 +28,7 @@ impl Config {
         Self::captured(CredUrl::parse_postgres(s).map_err(config_err)?)
     }
 
-    /// Parse only public connection text, after the SDK has captured every password spelling.
+    /// Parse only public connection text, after `credentials` has captured every password spelling.
     pub(crate) fn captured(captured: CredUrl) -> Result<Self, Error> {
         let s = captured.public();
         let mut pairs: Vec<(String, String)> = Vec::new();

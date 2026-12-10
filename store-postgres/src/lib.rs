@@ -4,7 +4,7 @@
 //! THE POSTGRES STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-sdk`): a
 //! driver that runs STORE-TRANSACTIONS M1 over PostgreSQL and reports facts. It reaches its server only through
 //! the host's Need steps (OPEN, STARTTLS, WRITE, READ, CLOSE); domain records, claims, retention, fences and
-//! epochs belong to core. This crate is the LOGIC and its header ([`PLUGIN`], from `plugin!`); the dropped-in
+//! epochs belong to core. This crate is the LOGIC and its header ([`PLUGIN`], from `typed_plugin!`); the dropped-in
 //! `cdylib` is the sibling `busbar-store-postgres-plugin` crate, which exports the same header as
 //! `busbar_plugin` (`export!`).
 
@@ -49,27 +49,35 @@ use std::sync::Arc;
 
 pub use door::PostgresStore;
 
-/// Render a driver error with its CAUSE: `Display` for a server-side failure is just "db error".
+/// Maximum number of source characters retained by [`render_pg_error`] before truncation.
+const MAX_ERROR_CHARS: usize = 4096;
+
+/// Render a driver error with its CAUSE: `Display` for a server-side failure prints
+/// `"db error: <severity>: <message>"`, omitting the SQLSTATE code, constraint, control-character
+/// escaping, and length bound that this helper adds.
 fn render_pg_error(e: &pgwire::Error) -> String {
+    use std::fmt::Write as _;
+
     let rendered = match e.as_db_error() {
         Some(db) => {
             let mut out = format!("{}: {}", db.code().code(), db.message());
             if let Some(constraint) = db.constraint() {
-                out.push_str(&format!(" (constraint {constraint})"));
+                let _ = write!(out, " (constraint {constraint})");
             }
             out
         }
         None => e.to_string(),
     };
     let mut safe = String::new();
-    for ch in rendered.chars().take(4096) {
+    let mut chars = rendered.chars();
+    for ch in chars.by_ref().take(MAX_ERROR_CHARS) {
         if ch.is_control() {
             safe.extend(ch.escape_default());
         } else {
             safe.push(ch);
         }
     }
-    if rendered.chars().count() > 4096 {
+    if chars.next().is_some() {
         safe.push_str(" [truncated]");
     }
     safe

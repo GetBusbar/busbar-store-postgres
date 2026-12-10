@@ -117,8 +117,8 @@ pub struct Config {
     /// last connected first, then the rest in this order.
     pub(crate) endpoints: Vec<Endpoint>,
     pub user: String,
-    /// Public connection text and SDK-sealed passwords, including redaction aliases: one copy,
-    /// shared with every connection's client.
+    /// Public connection text and captured passwords in wiping buffers, including redaction aliases:
+    /// one copy, shared with every connection's client.
     pub(crate) credentials: Arc<CredUrl>,
     pub dbname: Option<String>,
     pub application_name: Option<String>,
@@ -143,14 +143,26 @@ pub(crate) fn config_err(what: impl Into<String>) -> Error {
     Error::new(Kind_::Config(what.into()))
 }
 
-/// The most a message may declare: Postgres' own ceiling on a value (1 GiB) plus the four bytes
-/// of the length word, which the declared length counts.
+/// The most a data row may declare (`32 MiB`), keeping large rows bounded near `ANSWER_MAX`.
+const MAX_DATA_MESSAGE_LEN: u32 = 32 * 1024 * 1024;
+/// The most a diagnostic or description frame may declare (`1 MiB`) after authentication.
+const MAX_DIAGNOSTIC_MESSAGE_LEN: u32 = 1_048_576;
+/// The most a message may declare in unit proof bounds: Postgres' 1 GiB ceiling plus length word.
+#[cfg(test)]
 const MAX_MESSAGE_LEN: u32 = (1 << 30) + 4;
 const MAX_CONTROL_MESSAGE_LEN: u32 = 30_000;
+/// Maximum consecutive asynchronous messages skipped in [`Client::read`] without making progress.
+const MAX_ASYNC_MESSAGES: usize = 4096;
+/// Maximum non-terminal messages accepted during startup before authentication completes or `ReadyForQuery`.
+const MAX_STARTUP_MESSAGES: usize = 1024;
+/// Maximum bytes retained per [`DbError`] field (`4 * MAX_ERROR_CHARS` plus redaction headroom).
+const MAX_DB_ERROR_FIELD_BYTES: usize = 16 * 1024;
 
 fn message_limit(tag: u8, authenticated: bool) -> u32 {
-    if authenticated && matches!(tag, b'D' | b'E' | b'N' | b'A' | b'd' | b'T') {
-        MAX_MESSAGE_LEN
+    if authenticated && tag == b'D' {
+        MAX_DATA_MESSAGE_LEN
+    } else if authenticated && matches!(tag, b'E' | b'N' | b'A' | b'd' | b'T') {
+        MAX_DIAGNOSTIC_MESSAGE_LEN
     } else if authenticated && tag == b't' {
         // ParameterDescription: length word, u16 count, then one u32 OID per parameter.
         4 + 2 + 4 * u32::from(u16::MAX)
@@ -160,7 +172,7 @@ fn message_limit(tag: u8, authenticated: bool) -> u32 {
 }
 
 impl Config {
-    /// Scrub a peer's echoed password without exposing the sealed credential to the store.
+    /// Scrub a peer's echoed password using the captured wiping credential spellings.
     pub(crate) fn redact(&self, text: String) -> String {
         let text = SecureString::from(text);
         self.credentials.redact_echo(text.as_str())
@@ -196,6 +208,26 @@ impl fmt::Debug for DbError {
     }
 }
 
+/// Decode `bytes` straight into a bounded [`SecureString`] without unzeroized intermediate copies.
+fn decode_error_field(bytes: &[u8]) -> SecureString {
+    let bounded = &bytes[..bytes.len().min(MAX_DB_ERROR_FIELD_BYTES)];
+    let mut len = 0usize;
+    for chunk in bounded.utf8_chunks() {
+        len += chunk.valid().len();
+        if !chunk.invalid().is_empty() {
+            len += '\u{fffd}'.len_utf8();
+        }
+    }
+    let mut out = SecureString::with_capacity(len);
+    for chunk in bounded.utf8_chunks() {
+        out.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            out.push('\u{fffd}');
+        }
+    }
+    out
+}
+
 impl DbError {
     fn parse(body: &ErrorResponseBody) -> Result<Self, Error> {
         let mut e = DbError {
@@ -207,14 +239,12 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            // Only the fields kept here are converted (an ErrorResponse may be up to the value
-            // ceiling); each moves into custody as read, and a replaced value is wiped as it drops.
+            // Only the fields kept here are converted; each moves straight into wiping custody
+            // bounded to `MAX_DB_ERROR_FIELD_BYTES`.
             if !matches!(f.type_(), b'S' | b'C' | b'M' | b'n') {
                 continue;
             }
-            let v = SecureString::from(crate::cold::rendered(&String::from_utf8_lossy(
-                f.value_bytes(),
-            )));
+            let v = decode_error_field(f.value_bytes());
             match f.type_() {
                 b'S' => e.severity = v,
                 b'C' => e.code = SqlState(v.into_string()),
@@ -908,6 +938,7 @@ impl Client {
                 .ok_or_else(|| config_err("password missing"))
         };
         let mut authenticated = false;
+        let mut notices = 0usize;
         loop {
             match self.read().await? {
                 Message::AuthenticationOk => {
@@ -919,11 +950,17 @@ impl Client {
                     break;
                 }
                 Message::AuthenticationCleartextPassword => {
+                    if authenticated {
+                        return Err(auth_err("unexpected duplicate authentication challenge"));
+                    }
                     let message = password()?.pg_password_message().map_err(auth_err)?;
                     self.send_sealed(message).await?;
                     authenticated = true;
                 }
                 Message::AuthenticationMd5Password(b) => {
+                    if authenticated {
+                        return Err(auth_err("unexpected duplicate authentication challenge"));
+                    }
                     let message = password()?
                         .pg_md5_message(self.h, &cfg.user, b.salt())
                         .map_err(auth_err)?;
@@ -931,6 +968,9 @@ impl Client {
                     authenticated = true;
                 }
                 Message::AuthenticationSasl(b) => {
+                    if authenticated {
+                        return Err(auth_err("unexpected duplicate authentication challenge"));
+                    }
                     let mut scram = false;
                     let mut mechs = b.mechanisms();
                     while let Some(m) = mechs.next().map_err(parse_err)? {
@@ -981,19 +1021,25 @@ impl Client {
                     authenticated = true;
                 }
                 Message::ErrorResponse(e) => return Err(self.response(&e)),
-                Message::NoticeResponse => {}
+                Message::NoticeResponse => {
+                    notices += 1;
+                    if notices > MAX_STARTUP_MESSAGES {
+                        return Err(parse_err("too many notice messages during startup"));
+                    }
+                }
                 _ => {
                     return Err(auth_err("unsupported authentication method"));
                 }
             }
         }
-        loop {
+        for _ in 0..MAX_STARTUP_MESSAGES {
             match self.read().await? {
                 Message::ReadyForQuery(_) => return Ok(()),
                 Message::ErrorResponse(e) => return Err(self.response(&e)),
                 _ => {}
             }
         }
+        Err(parse_err("too many startup messages before ReadyForQuery"))
     }
     /// An authentication message, a server failure answered as one.
     async fn read_auth(&mut self) -> Result<Message, Error> {
@@ -1063,6 +1109,7 @@ impl Client {
 
     /// The next message the server sent; asynchronous notices and parameter changes skipped.
     pub(crate) async fn read(&mut self) -> Result<Message, Error> {
+        let mut skipped = 0usize;
         loop {
             if let Some(h) = self.buf.get(1..5) {
                 let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
@@ -1077,7 +1124,14 @@ impl Client {
                     Message::ParameterStatus
                     | Message::NoticeResponse
                     | Message::NotificationResponse,
-                ) => {}
+                ) => {
+                    skipped += 1;
+                    if skipped > MAX_ASYNC_MESSAGES {
+                        return Err(parse_err(
+                            "protocol error: too many consecutive asynchronous messages",
+                        ));
+                    }
+                }
                 Some(m) => {
                     if let Message::ReadyForQuery(b) = &m {
                         self.status = b.status();
@@ -1144,6 +1198,18 @@ impl Client {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn invalidate_if_stale(&self, sql: &str, e: &Error) -> bool {
+        if !is_stale_statement(e) {
+            return false;
+        }
+        if e.code().map(SqlState::code) == Some("26000") {
+            self.cache().forget_all();
+        } else {
+            self.cache().forget(sql);
+        }
+        true
+    }
+
     /// Run one statement with `params`: its rows go to `rows`, and the rows it affected are
     /// returned. A statement the connection has prepared runs in one round trip; one it has not
     /// is prepared first.
@@ -1160,12 +1226,7 @@ impl Client {
             return self.bind_execute(&stmt, params, rows).await;
         };
         match self.bind_execute(&stmt, params, rows).await {
-            Err(e) if is_stale_statement(&e) => {
-                if e.code().map(SqlState::code) == Some("26000") {
-                    self.cache().forget_all();
-                } else {
-                    self.cache().forget(sql);
-                }
+            Err(e) if self.invalidate_if_stale(sql, &e) => {
                 if !(self.at_ready && self.status == b'I') {
                     return Err(e);
                 }
@@ -1390,6 +1451,8 @@ impl Client {
     }
 
     /// Send and consume only the prefix belonging to the pending batch; retain the next statement.
+    /// `false`: the connection failed or a statement in the batch returned an error (do not send
+    /// subsequent statements).
     async fn flush_pipeline_prefix(
         &mut self,
         out: &mut Outgoing,
@@ -1405,6 +1468,7 @@ impl Client {
             return false;
         }
         out.0.consume(bytes);
+        let mut failed = false;
         for (sql, prepared) in s.sent.drain(..) {
             // Until this answer's `ReadyForQuery`, the session is not at rest: more is owed.
             self.at_ready = false;
@@ -1422,13 +1486,7 @@ impl Client {
                         )
                         .await;
                     if let Err(e) = &ran {
-                        if is_stale_statement(e) {
-                            if e.code().map(SqlState::code) == Some("26000") {
-                                self.cache().forget_all();
-                            } else {
-                                self.cache().forget(sql);
-                            }
-                        }
+                        self.invalidate_if_stale(sql, e);
                     }
                     let count = s.rows.len() - start;
                     ran.map(|n| (count, n))
@@ -1436,12 +1494,15 @@ impl Client {
             };
             // An answer cut short (I/O, a malformed message) leaves the session unread.
             let whole = answer.is_ok() || self.at_ready;
+            if answer.is_err() {
+                failed = true;
+            }
             s.answers.push_back(answer);
             if !whole {
                 return false;
             }
         }
-        true
+        !failed
     }
 
     /// The last pipeline's next answer: how many rows it carries (taken with [`Client::row`]) and

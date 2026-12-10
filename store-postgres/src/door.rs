@@ -23,7 +23,7 @@ use busbar_plugin_sdk::typed::store::{
 use busbar_plugin_sdk::typed::store::{ReadDone, ScanDone};
 use busbar_plugin_sdk::typed::{egress, Ctx, Describe, Endpoints, Full, Plugin, Settled};
 
-use crate::native::{self, Failure, Info, Page, Read};
+use crate::native::{self, Info, Page, Read};
 use crate::{settings, ConnectionSettings, Session};
 
 /// The JSON Schema of the settings bag. It covers every shape `open` accepts (round 31): the current one and a
@@ -63,7 +63,7 @@ impl PostgresStore {
     async fn session(&self, cx: Ctx<'static>) -> Result<Session, Fail> {
         Session::open(cx, self.store.shared())
             .await
-            .map_err(|_| Fail::from(Failure::Unavailable))
+            .map_err(connect_fail)
     }
 
     fn info_of(&self) -> Result<Info, Fail> {
