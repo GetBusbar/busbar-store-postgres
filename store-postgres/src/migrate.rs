@@ -911,6 +911,12 @@ impl Tally {
         }
     }
     fn push(&mut self, tag: u8, key: SecureVec, value: SecureVec) -> Result<(), Stop> {
+        if !crate::native::scan_row_fits(key.len(), value.len()) {
+            let name = NAMES.get(usize::from(tag)).copied().unwrap_or("HEAD");
+            return refuse(format!(
+                "UNKNOWN: R0 table {name} row exceeds the scan reply limit; rolled back, nothing was written"
+            ));
+        }
         match self.rows.get_mut(usize::from(tag)) {
             Some(n) => *n += 1,
             None => self.heads += 1,

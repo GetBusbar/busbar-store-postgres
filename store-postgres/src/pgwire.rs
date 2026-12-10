@@ -483,6 +483,25 @@ impl Row {
         let raw = range.map(|r| &self.body.buffer()[r]);
         T::from_sql_nullable(raw).map_err(|e| from_sql_err(name, e))
     }
+
+    /// Byte length of column `idx` when present and non-null.
+    pub(crate) fn field_len(&self, idx: usize) -> Option<usize> {
+        if idx >= self.fields {
+            return None;
+        }
+        self.body
+            .ranges()
+            .nth(idx)
+            .ok()
+            .flatten()
+            .flatten()
+            .map(|r| r.len())
+    }
+
+    /// Raw wire bytes retained by this row's receive buffer slice.
+    pub(crate) fn wire_bytes(&self) -> usize {
+        self.body.buffer().len()
+    }
 }
 
 /// A statement prepared on the connection: its name there, and what its Describe answered.
@@ -533,6 +552,8 @@ struct Scratch {
     sent: Vec<(&'static str, Option<Arc<Statement>>)>,
     /// The rows of the last [`Client::query`].
     queried: Vec<Row>,
+    /// Whether the last budgeted pipeline overflowed its row-retention budget.
+    budget_overflowed: bool,
 }
 
 impl Scratch {
@@ -544,6 +565,7 @@ impl Scratch {
         self.owed = 0;
         self.sent.clear();
         self.queried.clear();
+        self.budget_overflowed = false;
         // The room is kept with the connection, for up to `KEPT_SESSIONS` connections: an
         // unusually large answer does not keep its room past the op that needed it.
         self.answers.shrink_to(KEPT_ROWS);
@@ -1362,13 +1384,23 @@ impl Client {
     /// [`PIPELINE_BYTES`], so a write never waits on a server that is itself waiting for its
     /// answers to be read.
     pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: &mut (dyn Iterator<Item = Q> + Send)) {
+        self.pipeline_budgeted(stmts, None).await;
+    }
+
+    pub(crate) async fn pipeline_budgeted<Q: Query>(
+        &mut self,
+        stmts: &mut (dyn Iterator<Item = Q> + Send),
+        mut budget: Option<ReadBudget>,
+    ) {
         // The connection's buffers, out of `self` while the pipeline runs on it.
         let mut s = std::mem::take(&mut self.scratch);
         s.answers.clear();
         s.rows.clear();
         s.owed = 0;
         s.sent.clear();
-        self.pipeline_into(&mut s, stmts).await;
+        s.budget_overflowed = false;
+        self.pipeline_into(&mut s, stmts, &mut budget).await;
+        s.budget_overflowed = budget.is_some_and(|b| b.overflowed);
         s.sent.clear();
         self.scratch = s;
     }
@@ -1377,6 +1409,7 @@ impl Client {
         &mut self,
         s: &mut Scratch,
         stmts: &mut (dyn Iterator<Item = Q> + Send),
+        budget: &mut Option<ReadBudget>,
     ) {
         if let Err(e) = self.settle().await {
             // Running in turn stops at the first statement's settle.
@@ -1385,6 +1418,9 @@ impl Client {
         }
         let mut out = Outgoing::default();
         for stmt in stmts {
+            if budget.as_ref().is_some_and(ReadBudget::stop_sending) {
+                break;
+            }
             let (sql, prepared) = match stmt.sql() {
                 Sql::Simple(sql) => (sql, None),
                 Sql::Bound(sql) => {
@@ -1393,24 +1429,27 @@ impl Client {
                         Some(p) => (sql, Some(p)),
                         None => {
                             // Not prepared here yet: flush, then prepare and run it on its own.
-                            if !self.flush_pipeline(&mut out, s).await {
+                            if !self.flush_pipeline(&mut out, s, budget).await
+                                || budget.as_ref().is_some_and(ReadBudget::stop_sending)
+                            {
                                 return;
                             }
                             let start = s.rows.len();
-                            let ran = self
-                                .run(
-                                    sql,
-                                    &stmt,
-                                    &mut Queued {
-                                        rows: &mut s.rows,
-                                        start,
-                                    },
-                                )
-                                .await;
+                            let mut queued = Queued {
+                                rows: &mut s.rows,
+                                start,
+                                budget: budget.as_mut(),
+                                stmt_rows: 0,
+                            };
+                            let ran = self.run(sql, &stmt, &mut queued).await;
+                            let stmt_rows = queued.stmt_rows;
+                            if let Some(b) = budget.as_mut() {
+                                b.finish_bound(ran.is_ok(), stmt_rows, &mut s.rows);
+                            }
                             let failed = ran.is_err();
-                            let count = s.rows.len() - start;
+                            let count = s.rows.len().saturating_sub(start);
                             s.answers.push_back(ran.map(|n| (count, n)));
-                            if failed {
+                            if failed || budget.as_ref().is_some_and(ReadBudget::stop_sending) {
                                 // Running in turn stops here: nothing after it is sent.
                                 return;
                             }
@@ -1426,7 +1465,7 @@ impl Client {
             };
             if let Err(e) = encoded {
                 out.cut(base);
-                if self.flush_pipeline(&mut out, s).await {
+                if self.flush_pipeline(&mut out, s, budget).await {
                     s.answers.push_back(Err(e));
                 }
                 return;
@@ -1434,20 +1473,28 @@ impl Client {
             if base > 0 && out.0.len() > PIPELINE_BYTES {
                 // Over the bound with this statement: send the batch before it, then start the
                 // next batch with it.
-                if !self.flush_pipeline_prefix(&mut out, base, s).await {
+                if !self.flush_pipeline_prefix(&mut out, base, s, budget).await
+                    || budget.as_ref().is_some_and(ReadBudget::stop_sending)
+                {
+                    out.0.clear();
                     return;
                 }
             }
             s.sent.push((sql, prepared));
         }
-        self.flush_pipeline(&mut out, s).await;
+        self.flush_pipeline(&mut out, s, budget).await;
     }
 
     /// Send the batch in `out` and read its answers onto `s`. `false`: the connection failed (its
     /// later answers are not read; the session is no longer whole).
-    async fn flush_pipeline(&mut self, out: &mut Outgoing, s: &mut Scratch) -> bool {
+    async fn flush_pipeline(
+        &mut self,
+        out: &mut Outgoing,
+        s: &mut Scratch,
+        budget: &mut Option<ReadBudget>,
+    ) -> bool {
         let bytes = out.0.len();
-        self.flush_pipeline_prefix(out, bytes, s).await
+        self.flush_pipeline_prefix(out, bytes, s, budget).await
     }
 
     /// Send and consume only the prefix belonging to the pending batch; retain the next statement.
@@ -1458,6 +1505,7 @@ impl Client {
         out: &mut Outgoing,
         bytes: usize,
         s: &mut Scratch,
+        budget: &mut Option<ReadBudget>,
     ) -> bool {
         if s.sent.is_empty() {
             return true;
@@ -1473,22 +1521,30 @@ impl Client {
             // Until this answer's `ReadyForQuery`, the session is not at rest: more is owed.
             self.at_ready = false;
             let answer = match &prepared {
-                None => self.read_simple().await.map(|()| (0, 0)),
+                None => {
+                    let ran = self.read_simple().await;
+                    if let Some(b) = budget.as_mut() {
+                        b.record_simple(s.rows.len());
+                    }
+                    ran.map(|()| (0, 0))
+                }
                 Some(stmt) => {
                     let start = s.rows.len();
-                    let ran = self
-                        .read_bound(
-                            &stmt.columns,
-                            &mut Queued {
-                                rows: &mut s.rows,
-                                start,
-                            },
-                        )
-                        .await;
+                    let mut queued = Queued {
+                        rows: &mut s.rows,
+                        start,
+                        budget: budget.as_mut(),
+                        stmt_rows: 0,
+                    };
+                    let ran = self.read_bound(&stmt.columns, &mut queued).await;
+                    let stmt_rows = queued.stmt_rows;
+                    if let Some(b) = budget.as_mut() {
+                        b.finish_bound(ran.is_ok(), stmt_rows, &mut s.rows);
+                    }
                     if let Err(e) = &ran {
                         self.invalidate_if_stale(sql, e);
                     }
-                    let count = s.rows.len() - start;
+                    let count = s.rows.len().saturating_sub(start);
                     ran.map(|n| (count, n))
                 }
             };
@@ -1561,12 +1617,16 @@ impl Client {
     /// Begin a READ COMMITTED transaction, with `then` pipelined behind the `BEGIN` inside it:
     /// the transaction, whose next answers ([`Transaction::answer`]) are those to `then`. A failed
     /// `BEGIN` is the error, and no transaction is open.
-    pub(crate) async fn transaction_then<Q: Query + Send>(
+    pub(crate) async fn transaction_then_budgeted<Q: Query + Send>(
         &mut self,
         then: &mut (dyn Iterator<Item = Q> + Send),
+        budget: Option<ReadBudget>,
     ) -> Result<Transaction<'_>, Error> {
-        self.pipeline(&mut std::iter::once(Led::Begin).chain(then.map(Led::Then)))
-            .await;
+        self.pipeline_budgeted(
+            &mut std::iter::once(Led::Begin).chain(then.map(Led::Then)),
+            budget,
+        )
+        .await;
         self.answer().unwrap_or(Err(Error::new(Kind_::Closed)))?;
         Ok(Transaction {
             client: self,
@@ -1730,18 +1790,142 @@ impl Rows for Vec<Row> {
     }
 }
 
+/// Streaming row-retention budget for a pipelined READ.
+///
+/// Leading `skip` statements (BEGIN, Durable, locks, Bind, Now) are control rows and always
+/// retained. Every subsequent bound statement (`GET`) is charged against both the READ answer
+/// framing ceiling (`answer_limit`) and a retained wire-byte ceiling (`retained_limit`). On
+/// overflow, previously retained value rows are released immediately and subsequent value rows
+/// are discarded while in-flight answers drain to `ReadyForQuery`.
+pub(crate) struct ReadBudget {
+    skip: usize,
+    seen: usize,
+    prefix_rows: usize,
+    answer_used: usize,
+    answer_limit: usize,
+    value_rec_overhead: usize,
+    retained_bytes: usize,
+    retained_limit: usize,
+    overflowed: bool,
+}
+
+impl ReadBudget {
+    pub(crate) fn new(
+        skip: usize,
+        answer_used: Option<usize>,
+        answer_limit: usize,
+        value_rec_overhead: usize,
+        retained_limit: usize,
+    ) -> Self {
+        Self {
+            skip,
+            seen: 0,
+            prefix_rows: 0,
+            answer_used: answer_used.unwrap_or(answer_limit),
+            answer_limit,
+            value_rec_overhead,
+            retained_bytes: 0,
+            retained_limit,
+            overflowed: answer_used.is_none(),
+        }
+    }
+
+    fn stop_sending(&self) -> bool {
+        self.overflowed && self.seen >= self.skip
+    }
+
+    fn record_simple(&mut self, rows_len: usize) {
+        if self.seen < self.skip {
+            self.seen += 1;
+            self.prefix_rows = rows_len;
+        }
+    }
+
+    fn admit_row(&mut self, row: &Row) -> bool {
+        if self.seen < self.skip {
+            return true;
+        }
+        if self.overflowed {
+            return false;
+        }
+        let value_len = row.field_len(2).unwrap_or_else(|| row.wire_bytes());
+        let Some(rec) = self
+            .value_rec_overhead
+            .checked_add(value_len)
+            .map(busbar_plugin_sdk::typed::store::room)
+        else {
+            return false;
+        };
+        let Some(next_answer) = self
+            .answer_used
+            .checked_add(rec)
+            .filter(|&total| total <= self.answer_limit)
+        else {
+            return false;
+        };
+        let Some(next_retained) = self
+            .retained_bytes
+            .checked_add(row.wire_bytes())
+            .filter(|&total| total <= self.retained_limit)
+        else {
+            return false;
+        };
+        self.answer_used = next_answer;
+        self.retained_bytes = next_retained;
+        true
+    }
+
+    fn finish_bound(&mut self, ok: bool, stmt_rows: usize, rows: &mut VecDeque<Row>) {
+        if self.seen < self.skip {
+            self.seen += 1;
+            self.prefix_rows = rows.len();
+            return;
+        }
+        self.seen += 1;
+        if ok && !self.overflowed && stmt_rows == 0 {
+            let rec = busbar_plugin_sdk::typed::store::room(self.value_rec_overhead);
+            if let Some(next_answer) = self
+                .answer_used
+                .checked_add(rec)
+                .filter(|&total| total <= self.answer_limit)
+            {
+                self.answer_used = next_answer;
+            } else {
+                self.overflow(rows);
+            }
+        }
+    }
+
+    fn overflow(&mut self, rows: &mut VecDeque<Row>) {
+        self.overflowed = true;
+        self.retained_bytes = 0;
+        rows.truncate(self.prefix_rows);
+    }
+}
+
 /// One pipelined answer's rows, appended to the connection's row queue after `start`.
 struct Queued<'a> {
     rows: &'a mut VecDeque<Row>,
     start: usize,
+    budget: Option<&'a mut ReadBudget>,
+    stmt_rows: usize,
 }
 
 impl Rows for Queued<'_> {
     fn row(&mut self, row: Row) {
+        self.stmt_rows += 1;
+        if let Some(budget) = self.budget.as_deref_mut() {
+            if budget.seen >= budget.skip
+                && (!budget.admit_row(&row) || self.rows.try_reserve(1).is_err())
+            {
+                budget.overflow(self.rows);
+                return;
+            }
+        }
         self.rows.push_back(row);
     }
     fn clear(&mut self) {
-        self.rows.truncate(self.start);
+        self.rows.truncate(self.start.min(self.rows.len()));
     }
 }
 
@@ -1816,6 +2000,17 @@ impl Transaction<'_> {
         }
         last.unwrap_or(Err(Error::new(Kind_::Closed)))?;
         self.done = true;
+        Ok(())
+    }
+
+    pub(crate) fn budget_overflowed(&self) -> bool {
+        self.client.scratch.budget_overflowed
+    }
+
+    pub(crate) fn drain_answers(&mut self) -> Result<(), Error> {
+        while let Some(answer) = self.client.answer() {
+            answer?;
+        }
         Ok(())
     }
 
