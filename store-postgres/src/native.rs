@@ -28,7 +28,7 @@ use busbar_plugin_sdk::typed::store::{self as wire, room};
 use busbar_plugin_sdk::typed::Ctx;
 
 use crate::pgtypes::IsNull;
-use crate::pgwire::{Converted, Param, Params, Query, Row, Sql, Transaction};
+use crate::pgwire::{Converted, Param, Params, Query, ReadBudget, Row, Sql, Transaction};
 use crate::Session;
 use busbar_plugin_sdk::secure::SecureVec as Held;
 
@@ -536,9 +536,17 @@ async fn begin<'s>(
     s: &'s mut Session,
     first: &mut (dyn Iterator<Item = Q<'_>> + Send),
 ) -> Result<Transaction<'s>, Failure> {
+    begin_budgeted(s, first, None).await
+}
+
+async fn begin_budgeted<'s>(
+    s: &'s mut Session,
+    first: &mut (dyn Iterator<Item = Q<'_>> + Send),
+    budget: Option<ReadBudget>,
+) -> Result<Transaction<'s>, Failure> {
     let mut tx = s
         .client()
-        .transaction_then(&mut std::iter::once(Q::Durable).chain(first))
+        .transaction_then_budgeted(&mut std::iter::once(Q::Durable).chain(first), budget)
         .await
         .map_err(db)?;
     if !one(&mut tx)?.try_get::<_, bool>(0).map_err(db)? {
@@ -917,40 +925,72 @@ pub(crate) async fn read(
         .collect::<Result<Vec<_>, _>>()?;
     // The locks, the binding, the clock and every value: one round trip. The values are read
     // behind the clock a time guard is judged at; a failed guard answers none of them.
-    let mut tx = begin(
+    // Charge retained value rows and answer framing as frames arrive so oversized READs stop
+    // retaining rows before exhausting memory.
+    let skip = 4usize.saturating_add(plan.len());
+    let mut answer_start = Some(sized(std::mem::size_of::<wire::ReadDone>()));
+    let mut queried_count = 0usize;
+    let mut total_key_bytes = 0usize;
+    for &a in &ats {
+        if queried(a) {
+            queried_count += 1;
+            total_key_bytes = total_key_bytes.saturating_add(a.key.len());
+        } else {
+            answer_start = answer_start.and_then(|used| read_admits(used, 0));
+        }
+    }
+    let retained_limit = ANSWER_MAX
+        .saturating_add(total_key_bytes)
+        .saturating_add(queried_count.saturating_mul(32));
+    let budget = ReadBudget::new(
+        skip,
+        answer_start,
+        ANSWER_MAX,
+        std::mem::size_of::<wire::ValueRec>(),
+        retained_limit,
+    );
+    let mut tx = begin_budgeted(
         s,
         &mut lock_stmts(&plan)
             .chain([Q::Bind, Q::Now])
             .chain(gets(&ats))
             .chain([Q::Commit]),
+        Some(budget),
     )
     .await?;
     locked(&mut tx, &plan)?;
     bound(&mut tx, info)?;
     let now = observed(&one(&mut tx)?)?;
-    let answer = if !permits(&r.guard, now)? {
-        Read::GuardFailed { observed_at: now }
-    } else {
-        let mut room_used = sized(std::mem::size_of::<wire::ReadDone>());
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(ats.len())
-            .map_err(|_| Failure::Overloaded)?;
-        for a in &ats {
-            let val = fetched(&mut tx, *a, |v| {
-                let len = v.map_or(0, <[u8]>::len);
-                room_used = read_admits(room_used, len).ok_or(Failure::Overloaded)?;
-                v.map(held).transpose()
-            })?;
-            values.push(val);
+    if !permits(&r.guard, now)? {
+        if tx.budget_overflowed() {
+            tx.drain_answers().map_err(db)?;
+        } else {
+            tx.committed().map_err(db)?;
         }
-        Read::Values {
-            observed_at: now,
-            values,
-        }
-    };
+        return Ok(Read::GuardFailed { observed_at: now });
+    }
+    if tx.budget_overflowed() {
+        tx.drain_answers().map_err(db)?;
+        return Err(Failure::Overloaded);
+    }
+    let mut room_used = sized(std::mem::size_of::<wire::ReadDone>());
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(ats.len())
+        .map_err(|_| Failure::Overloaded)?;
+    for a in &ats {
+        let val = fetched(&mut tx, *a, |v| {
+            let len = v.map_or(0, <[u8]>::len);
+            room_used = read_admits(room_used, len).ok_or(Failure::Overloaded)?;
+            v.map(held).transpose()
+        })?;
+        values.push(val);
+    }
     tx.committed().map_err(db)?;
-    Ok(answer)
+    Ok(Read::Values {
+        observed_at: now,
+        values,
+    })
 }
 
 /// The answer's own bound, `describe`'s `max_out`: one `read` answer or `scan` page, framing included,
@@ -985,6 +1025,23 @@ fn read_admits(room_used: usize, value_len: usize) -> Option<usize> {
 fn answer_admits(room: usize, size: usize) -> Option<usize> {
     room.checked_add(row_room(size))
         .filter(|total| *total <= ANSWER_MAX)
+}
+
+/// Whether a single `(key, value)` row fits in a one-row scan page with continuation space.
+pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
+    if key_len > ANSWER_MAX || value_len > ANSWER_MAX || u32::try_from(key_len).is_err() {
+        return false;
+    }
+    let Some(size) = key_len.checked_add(value_len) else {
+        return false;
+    };
+    let done = sized(std::mem::size_of::<wire::ScanDone>());
+    let Some(with_row) = answer_admits(done, size) else {
+        return false;
+    };
+    with_row
+        .checked_add(sized(key_len))
+        .is_some_and(|total| total <= ANSWER_MAX)
 }
 
 /// When rows remain, NEXT (the page's last key) must fit the answer too: give back the page's last rows
