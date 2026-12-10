@@ -172,31 +172,72 @@ impl CredUrl {
         // Longest first, so a spelling that contains another is replaced whole.
         spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
         spellings.dedup_by(|a, b| a.as_slice() == b.as_slice());
-        let mut out = SecureVec::from(text.as_bytes());
-        for spelling in &spellings {
-            out = replace_all(&out, spelling, b"<redacted>");
+        if spellings.is_empty() {
+            let mut cap = text.len().min(MAX_REDACT_BYTES);
+            while !text.is_char_boundary(cap) {
+                cap -= 1;
+            }
+            return text[..cap].to_owned();
         }
+        let mut out: Option<SecureVec> = None;
+        for spelling in &spellings {
+            let src = match &out {
+                Some(buf) => buf.as_slice(),
+                None => text.as_bytes(),
+            };
+            match replace_all(src, spelling, b"<redacted>") {
+                Ok(next) => out = Some(next),
+                Err(_) => return "<redacted>".to_owned(),
+            }
+        }
+        let out = out.unwrap_or_default();
         String::from_utf8_lossy(&out).into_owned()
     }
 }
 
-/// Every occurrence of `needle` in `haystack` replaced by `with`.
-fn replace_all(haystack: &[u8], needle: &[u8], with: &[u8]) -> SecureVec {
+/// Maximum bytes emitted by [`CredUrl::redact_echo`] / [`replace_all`], bounding memory growth
+/// when a short secret repeats across a large message.
+const MAX_REDACT_BYTES: usize = 64 * 1024;
+
+/// Every occurrence of `needle` in `haystack` replaced by `with`, copying non-matching spans in
+/// slices and bounding the redacted output to [`MAX_REDACT_BYTES`].
+fn replace_all(
+    haystack: &[u8],
+    needle: &[u8],
+    with: &[u8],
+) -> Result<SecureVec, busbar_plugin_sdk::secure::Overflow> {
+    let limit = haystack.len().min(MAX_REDACT_BYTES);
     if needle.is_empty() || haystack.len() < needle.len() {
-        return SecureVec::from(haystack);
+        return Ok(SecureVec::from(&haystack[..limit]));
     }
-    let mut out = SecureVec::with_capacity(haystack.len()).expect("redaction allocation");
+    let mut out = SecureVec::with_capacity(limit)?;
     let mut at = 0;
-    while at < haystack.len() {
-        if haystack[at..].starts_with(needle) {
-            out.extend_from_slice(with);
+    while at < haystack.len() && out.len() < MAX_REDACT_BYTES {
+        let room = MAX_REDACT_BYTES - out.len();
+        if let Some(rel) = haystack[at..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        {
+            if rel > 0 {
+                let copy_len = rel.min(room);
+                out.extend(&haystack[at..at + copy_len])?;
+                if copy_len < rel {
+                    break;
+                }
+                at += rel;
+            }
+            if MAX_REDACT_BYTES - out.len() < with.len() {
+                break;
+            }
+            out.extend(with)?;
             at += needle.len();
         } else {
-            out.push(haystack[at]).expect("redaction allocation");
-            at += 1;
+            let copy_len = (haystack.len() - at).min(room);
+            out.extend(&haystack[at..at + copy_len])?;
+            break;
         }
     }
-    out
+    Ok(out)
 }
 
 fn captured(public: String, found: Option<Bytes>, echoes: Vec<Bytes>) -> CredUrl {
