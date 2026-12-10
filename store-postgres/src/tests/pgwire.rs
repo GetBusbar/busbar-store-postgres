@@ -888,3 +888,71 @@ fn bind_parameter_count_boundary_is_the_actual_frontend_encoder_boundary() {
         );
     }
 }
+
+#[test]
+fn frontend_encoders_reject_embedded_nul_bytes() {
+    let mut out = SecureVec::new();
+    assert!(frontend::parse("s\0", "SELECT 1", std::iter::empty(), &mut out).is_err());
+    assert!(frontend::parse("s1", "SELECT\x001", std::iter::empty(), &mut out).is_err());
+    assert!(frontend::query("SELECT\x001", &mut out).is_err());
+    assert!(frontend::close(b'S', "s\0", &mut out).is_err());
+    assert!(frontend::describe(b'S', "s\0", &mut out).is_err());
+    assert!(frontend::execute("p\0", 0, &mut out).is_err());
+    assert!(frontend::startup_message([("user", "a\0b")], &mut out).is_err());
+    assert!(frontend::startup_message([("u\0ser", "a")], &mut out).is_err());
+    assert!(frontend::sasl_initial_response("SCRAM\0", b"data", &mut out).is_err());
+    assert!(frontend::bind(
+        "p\0",
+        "s1",
+        std::iter::empty(),
+        std::iter::empty::<u8>(),
+        |_, _| Ok(IsNull::Yes),
+        std::iter::empty(),
+        &mut out,
+    )
+    .is_err());
+    assert!(frontend::bind(
+        "p",
+        "s\0",
+        std::iter::empty(),
+        std::iter::empty::<u8>(),
+        |_, _| Ok(IsNull::Yes),
+        std::iter::empty(),
+        &mut out,
+    )
+    .is_err());
+}
+
+#[test]
+fn scram_server_final_distinguishes_refusal_from_malformed_and_handles_short_values() {
+    for refused in ["e=invalid-proof", "e="] {
+        let err = super::scram_server_final(refused.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the server refused SCRAM authentication"),
+            "{refused}: {err}"
+        );
+    }
+    for malformed in [
+        "v=QUJD,e=invalid-proof",
+        "e=invalid-proof,v=QUJD",
+        "e=a=b",
+        "e=a\0b",
+    ] {
+        let err = super::scram_server_final(malformed.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("malformed SCRAM server-final"),
+            "{malformed}: {err}"
+        );
+    }
+    assert_eq!(
+        super::scram_server_first(b"r=nonce,s=,i=4096").unwrap(),
+        "r=nonce,s=,i=4096"
+    );
+    assert_eq!(
+        super::scram_server_first(b"r=nonce,s=A,i=4096").unwrap(),
+        "r=nonce,s=A,i=4096"
+    );
+    assert_eq!(super::scram_server_final(b"v=").unwrap(), "v=");
+    assert_eq!(super::scram_server_final(b"v=A").unwrap(), "v=A");
+}
