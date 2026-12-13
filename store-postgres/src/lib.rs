@@ -52,13 +52,12 @@ pub use door::PostgresStore;
 /// Maximum number of source characters retained by [`render_pg_error`] before truncation.
 const MAX_ERROR_CHARS: usize = 4096;
 
-/// Render a driver error with its CAUSE: `Display` for a server-side failure prints
-/// `"db error: <severity>: <message>"`, omitting the SQLSTATE code, constraint, control-character
-/// escaping, and length bound that this helper adds.
-fn render_pg_error(e: &pgwire::Error) -> String {
+/// Render a driver error with its CAUSE before control-character escaping and truncation so
+/// credential redaction can match complete spellings across boundaries.
+fn render_pg_error_raw(e: &pgwire::Error) -> String {
     use std::fmt::Write as _;
 
-    let rendered = match e.as_db_error() {
+    match e.as_db_error() {
         Some(db) => {
             let mut out = format!("{}: {}", db.code().code(), db.message());
             if let Some(constraint) = db.constraint() {
@@ -67,7 +66,10 @@ fn render_pg_error(e: &pgwire::Error) -> String {
             out
         }
         None => e.to_string(),
-    };
+    }
+}
+
+fn escape_and_bound_error(rendered: &str) -> String {
     let mut safe = String::new();
     let mut chars = rendered.chars();
     for ch in chars.by_ref().take(MAX_ERROR_CHARS) {
@@ -81,6 +83,13 @@ fn render_pg_error(e: &pgwire::Error) -> String {
         safe.push_str(" [truncated]");
     }
     safe
+}
+
+/// Render a driver error with its CAUSE: `Display` for a server-side failure prints
+/// `"db error: <severity>: <message>"`, omitting the SQLSTATE code, constraint, control-character
+/// escaping, and length bound that this helper adds.
+fn render_pg_error(e: &pgwire::Error) -> String {
+    escape_and_bound_error(&render_pg_error_raw(e))
 }
 
 /// Parsed connection settings and what the instance keeps between ops; no business schema or migration
@@ -157,7 +166,7 @@ impl Session {
             Ok(client) => Ok(Self { client, shared }),
             Err(e) => Err(format!(
                 "postgres store: failed to connect: {}",
-                shared.config.redact(render_pg_error(&e))
+                escape_and_bound_error(&shared.config.redact(render_pg_error_raw(&e)))
             )),
         }
     }

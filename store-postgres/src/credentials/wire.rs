@@ -114,6 +114,9 @@ impl ScramLink {
             }
             seen[b[0] as usize] = true;
         }
+        if v.len() != 44 {
+            return false;
+        }
         let Ok(got) = base64::engine::general_purpose::STANDARD.decode(v) else {
             return false;
         };
@@ -231,21 +234,41 @@ impl Password {
         let h = cx.services();
         self.allows(PgAuth::ScramSha256, PG_SCRAM_REFUSED)?;
         const BAD: Refused = Refused("the SCRAM server-first message is malformed");
-        fn attr<'m>(msg: &'m str, k: &str) -> Option<&'m str> {
-            msg.split(',').find_map(|a| a.strip_prefix(k))
-        }
-        let cnonce = attr(client_first_bare, "r=")
+        let cnonce = client_first_bare
+            .split(',')
+            .find_map(|a| a.strip_prefix("r="))
             .ok_or(Refused("the SCRAM client-first message has no nonce"))?;
-        let nonce = attr(server_first, "r=").ok_or(BAD)?;
+        let mut seen = [false; 128];
+        let mut nonce = None;
+        let mut salt_b64 = None;
+        let mut iteration_text = None;
+        for part in server_first.split(',') {
+            let b = part.as_bytes();
+            if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b'=' {
+                return Err(BAD);
+            }
+            if b[0] == b'm' || seen[b[0] as usize] {
+                return Err(BAD);
+            }
+            seen[b[0] as usize] = true;
+            let value = &part[2..];
+            match b[0] {
+                b'r' => nonce = Some(value),
+                b's' => salt_b64 = Some(value),
+                b'i' => iteration_text = Some(value),
+                _ => {}
+            }
+        }
+        let nonce = nonce.ok_or(BAD)?;
         if !nonce.starts_with(cnonce) || nonce.len() <= cnonce.len() {
             return Err(Refused(
                 "the SCRAM server nonce does not extend the client nonce",
             ));
         }
         let salt = base64::engine::general_purpose::STANDARD
-            .decode(attr(server_first, "s=").ok_or(BAD)?)
+            .decode(salt_b64.ok_or(BAD)?)
             .map_err(|_| BAD)?;
-        let iteration_text = attr(server_first, "i=").ok_or(BAD)?;
+        let iteration_text = iteration_text.ok_or(BAD)?;
         if !matches!(iteration_text.as_bytes().first(), Some(b'1'..=b'9'))
             || !iteration_text.bytes().all(|b| b.is_ascii_digit())
         {
