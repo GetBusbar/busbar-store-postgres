@@ -82,17 +82,19 @@ pub(super) fn visit_postgres_keyword<'a>(
     }
 }
 
-fn postgres_policy(mut url: CredUrl, require_auth: Option<Bytes>) -> CredUrl {
-    let floor = require_auth
-        .as_ref()
-        .and_then(|v| core::str::from_utf8(v).ok())
-        .and_then(|v| RequireAuth::parse(v).ok())
-        .unwrap_or(RequireAuth::DEFAULT);
+fn postgres_policy(mut url: CredUrl, require_auth: Option<Bytes>) -> Result<CredUrl, &'static str> {
+    let floor = match require_auth {
+        None => RequireAuth::DEFAULT,
+        Some(v) => {
+            let text = core::str::from_utf8(&v).map_err(|_| "invalid require_auth policy")?;
+            RequireAuth::parse(text).map_err(|_| "invalid require_auth policy")?
+        }
+    };
     url.floor = floor;
     if let Some(password) = &mut url.password {
         password.floor = floor;
     }
-    url
+    Ok(url)
 }
 
 pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
@@ -130,10 +132,7 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
             }
             Ok(())
         })?;
-        return Ok(postgres_policy(
-            captured(kept.join(" "), found, echoes),
-            require_auth,
-        ));
+        return postgres_policy(captured(kept.join(" "), found, echoes), require_auth);
     };
     let (main, query) = rest
         .split_once('?')
@@ -219,8 +218,5 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
             public.push_str(&kept.join("&"));
         }
     }
-    Ok(postgres_policy(
-        captured(public, found, echoes),
-        require_auth,
-    ))
+    postgres_policy(captured(public, found, echoes), require_auth)
 }
