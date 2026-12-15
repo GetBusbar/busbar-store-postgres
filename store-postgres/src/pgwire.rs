@@ -1227,9 +1227,9 @@ impl Client {
                 Ok(Message::CommandComplete(c)) => match c.tag() {
                     Ok("COMMIT") => committed = true,
                     Ok(_) if failed.is_none() => {
-                        failed = Some(Error::new(Kind_::Parse(
-                            "COMMIT did not commit transaction".to_owned(),
-                        )));
+                        failed = Some(Error::new(Kind_::Parse(crate::cold::rendered(
+                            &"COMMIT did not commit transaction",
+                        ))));
                     }
                     Ok(_) => {}
                     Err(e) if failed.is_none() => failed = Some(parse_err(e)),
@@ -1243,9 +1243,9 @@ impl Client {
             return Err(e);
         }
         if !committed {
-            return Err(Error::new(Kind_::Parse(
-                "COMMIT completed without a COMMIT command tag".to_owned(),
-            )));
+            return Err(Error::new(Kind_::Parse(crate::cold::rendered(
+                &"COMMIT completed without a COMMIT command tag",
+            ))));
         }
         Ok(())
     }
