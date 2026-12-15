@@ -1210,6 +1210,48 @@ impl Client {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Run `COMMIT` through the simple query protocol and require the server's `CommandComplete`
+    /// tag to confirm `COMMIT` (PostgreSQL answers `COMMIT` in an aborted transaction with a
+    /// `ROLLBACK` tag and no `ErrorResponse`).
+    async fn commit_simple(&mut self) -> Result<(), Error> {
+        self.settle().await?;
+        let mut out = SecureVec::new();
+        frontend::query("COMMIT", &mut out).map_err(parse_err)?;
+        self.send(&out).await?;
+        let mut failed = None;
+        let mut committed = false;
+        loop {
+            match self.read().await {
+                Ok(Message::ReadyForQuery(_)) => break,
+                Ok(Message::ErrorResponse(e)) if failed.is_none() => {
+                    failed = Some(self.response(&e));
+                }
+                Ok(Message::CommandComplete(c)) => match c.tag() {
+                    Ok("COMMIT") => committed = true,
+                    Ok(_) if failed.is_none() => {
+                        failed = Some(Error::new(Kind_::Parse(crate::cold::rendered(
+                            &"COMMIT did not commit transaction",
+                        ))));
+                    }
+                    Ok(_) => {}
+                    Err(e) if failed.is_none() => failed = Some(parse_err(e)),
+                    Err(_) => {}
+                },
+                Ok(_) => {}
+                Err(e) => return Err(failed.unwrap_or(e)),
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if !committed {
+            return Err(Error::new(Kind_::Parse(crate::cold::rendered(
+                &"COMMIT completed without a COMMIT command tag",
+            ))));
+        }
+        Ok(())
+    }
+
     /// Run `sql` (one or more statements, no parameters) through the simple query protocol.
     pub async fn batch_execute(&mut self, sql: &str) -> Result<(), Error> {
         self.settle().await?;
@@ -1987,7 +2029,7 @@ impl Transaction<'_> {
     /// Commit.
     pub async fn commit(mut self) -> Result<(), Error> {
         self.done = true;
-        self.client.batch_execute("COMMIT").await
+        self.client.commit_simple().await
     }
 
     /// The transaction's `COMMIT` went out as the last statement of its pipeline: its answer,

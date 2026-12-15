@@ -145,7 +145,7 @@ impl CredUrl {
         for secret in self
             .password
             .iter()
-            .map(|password| &password.original)
+            .flat_map(|password| [&password.original, &password.prepared])
             .chain(self.echoes.iter())
         {
             if secret.is_empty() {
