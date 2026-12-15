@@ -956,3 +956,26 @@ fn scram_server_final_distinguishes_refusal_from_malformed_and_handles_short_val
     assert_eq!(super::scram_server_final(b"v=").unwrap(), "v=");
     assert_eq!(super::scram_server_final(b"v=A").unwrap(), "v=A");
 }
+
+#[test]
+fn malformed_sqlstate_stays_rejected_without_exposing_payload() {
+    for body in [
+        b"SERROR\0Cechoed-secret\0Mmsg\0\0".as_slice(),
+        b"SERROR\0C2351a\0Mmsg\0\0".as_slice(),
+        b"SERROR\0C\xff\xfe\xfd\xfa\xfb\0Mmsg\0\0".as_slice(),
+        b"SERROR\0C23514\0Cechoed-secret\0Mmsg\0\0".as_slice(),
+    ] {
+        let mut frame = BytesMut::new();
+        frame.extend_from_slice(b"E");
+        frame.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        frame.extend_from_slice(body);
+        let Message::ErrorResponse(body) = Message::parse(&mut frame).unwrap().unwrap() else {
+            panic!("error response");
+        };
+        let error = Error::response(&body);
+        assert!(error.as_db_error().is_none());
+        assert!(error.code().is_none());
+        assert!(!error.to_string().contains("echoed-secret"));
+        assert!(!format!("{error:?}").contains("echoed-secret"));
+    }
+}

@@ -328,3 +328,51 @@ fn data_row_ranges_and_error_fields_validate_null_truncation_and_trailing_bytes(
     assert_eq!(fields.next().unwrap().unwrap().value_bytes(), b"msg");
     assert!(fields.next().is_err());
 }
+
+#[test]
+fn data_row_rejects_negative_field_lengths_below_minus_one() {
+    for bad_len in [-2_i32, -100, i32::MIN] {
+        let mut frame = Vec::new();
+        frame.push(b'D');
+        frame.extend_from_slice(&10_u32.to_be_bytes());
+        frame.extend_from_slice(&1_u16.to_be_bytes());
+        frame.extend_from_slice(&bad_len.to_be_bytes());
+        let Message::DataRow(body) = Message::parse_owned(Bytes::from(frame)).unwrap() else {
+            panic!("data row");
+        };
+        assert!(
+            body.ranges().next().is_err(),
+            "field length {bad_len} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn small_trailing_row_does_not_retain_large_consumed_receive_allocation() {
+    let large = data_row(&[b'L'; 4096]);
+    let small = data_row(b"tiny");
+    let (mut buffer, log) = observed();
+    buffer.append(&large);
+    buffer.append(&small);
+
+    let Message::DataRow(first) = buffer.message().unwrap().unwrap() else {
+        panic!("first row");
+    };
+    let Message::DataRow(second) = buffer.message().unwrap().unwrap() else {
+        panic!("second row");
+    };
+    assert!(buffer.is_empty());
+    assert_eq!(&second.buffer()[4..], b"tiny");
+
+    drop(first);
+    let before = log.lock().unwrap().len();
+    drop(second);
+    let after = log.lock().unwrap();
+    assert_eq!(after.len(), before + 1);
+    assert_eq!(
+        after[before].length,
+        small.len(),
+        "small trailing row must own only its right-sized frame"
+    );
+    assert!(after.iter().all(|e| e.zero));
+}

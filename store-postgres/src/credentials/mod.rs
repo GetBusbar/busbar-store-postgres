@@ -169,8 +169,13 @@ impl CredUrl {
             encoded.truncate(len);
             spellings.push(encoded);
         }
-        // Longest first, so a spelling that contains another is replaced whole.
-        spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        // Longest first, then lexicographically so equal-length duplicate aliases sort adjacent
+        // and collapse under deduplication.
+        spellings.sort_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_slice().cmp(b.as_slice()))
+        });
         spellings.dedup_by(|a, b| a.as_slice() == b.as_slice());
         if spellings.is_empty() {
             let mut cap = text.len().min(MAX_REDACT_BYTES);
@@ -179,65 +184,64 @@ impl CredUrl {
             }
             return text[..cap].to_owned();
         }
-        let mut out: Option<SecureVec> = None;
-        for spelling in &spellings {
-            let src = match &out {
-                Some(buf) => buf.as_slice(),
-                None => text.as_bytes(),
-            };
-            match replace_all(src, spelling, b"<redacted>") {
-                Ok(next) => out = Some(next),
-                Err(_) => return "<redacted>".to_owned(),
-            }
-        }
-        let out = out.unwrap_or_default();
-        String::from_utf8_lossy(&out).into_owned()
+        redact_covered(text, &spellings)
     }
 }
 
-/// Maximum bytes emitted by [`CredUrl::redact_echo`] / [`replace_all`], bounding memory growth
+/// Marker substituted for each covered run of secret spellings.
+const REDACTED: &str = "<redacted>";
+
+/// Maximum bytes emitted by [`CredUrl::redact_echo`] / [`redact_covered`], bounding memory growth
 /// when a short secret repeats across a large message.
 const MAX_REDACT_BYTES: usize = 64 * 1024;
 
-/// Every occurrence of `needle` in `haystack` replaced by `with`, copying non-matching spans in
-/// slices and bounding the redacted output to [`MAX_REDACT_BYTES`].
-fn replace_all(
-    haystack: &[u8],
-    needle: &[u8],
-    with: &[u8],
-) -> Result<SecureVec, busbar_plugin_sdk::secure::Overflow> {
-    let limit = haystack.len().min(MAX_REDACT_BYTES);
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return Ok(SecureVec::from(&haystack[..limit]));
-    }
-    let mut out = SecureVec::with_capacity(limit)?;
-    let mut at = 0;
-    while at < haystack.len() && out.len() < MAX_REDACT_BYTES {
-        let room = MAX_REDACT_BYTES - out.len();
-        if let Some(rel) = haystack[at..]
-            .windows(needle.len())
-            .position(|w| w == needle)
-        {
-            if rel > 0 {
-                let copy_len = rel.min(room);
-                out.extend(&haystack[at..at + copy_len])?;
-                if copy_len < rel {
-                    break;
-                }
-                at += rel;
-            }
-            if MAX_REDACT_BYTES - out.len() < with.len() {
-                break;
-            }
-            out.extend(with)?;
-            at += needle.len();
-        } else {
-            let copy_len = (haystack.len() - at).min(room);
-            out.extend(&haystack[at..at + copy_len])?;
-            break;
+/// Match every UTF-8 spelling against the original `text` using linear standard string search,
+/// keep the coverage mask and intermediate output in wiping custody, and emit one [`REDACTED`]
+/// marker for each contiguous covered run without re-scanning emitted markers.
+fn redact_covered(text: &str, spellings: &[Bytes]) -> String {
+    let mut covered = SecureVec::zeroed(text.len());
+    for spelling in spellings {
+        let Ok(needle) = std::str::from_utf8(spelling) else {
+            continue;
+        };
+        if needle.is_empty() {
+            continue;
+        }
+        for (start, matched) in text.match_indices(needle) {
+            covered[start..start + matched.len()].fill(1);
         }
     }
-    Ok(out)
+    let mut out = SecureString::with_capacity(text.len().min(MAX_REDACT_BYTES));
+    let mut at = 0;
+    while at < text.len() && out.len() < MAX_REDACT_BYTES {
+        if covered[at] != 0 {
+            while at < covered.len() && covered[at] != 0 {
+                at += 1;
+            }
+            if MAX_REDACT_BYTES - out.len() < REDACTED.len() {
+                break;
+            }
+            out.push_str(REDACTED);
+        } else {
+            let start = at;
+            while at < covered.len() && covered[at] == 0 {
+                at += 1;
+            }
+            let room = MAX_REDACT_BYTES - out.len();
+            let slice = &text[start..at];
+            if slice.len() <= room {
+                out.push_str(slice);
+            } else {
+                let mut cap = room;
+                while !slice.is_char_boundary(cap) {
+                    cap -= 1;
+                }
+                out.push_str(&slice[..cap]);
+                break;
+            }
+        }
+    }
+    out.into_string()
 }
 
 fn captured(public: String, found: Option<Bytes>, echoes: Vec<Bytes>) -> CredUrl {
