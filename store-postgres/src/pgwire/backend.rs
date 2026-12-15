@@ -405,8 +405,11 @@ impl FallibleIterator for DataRowRanges<'_> {
         }
         self.remaining -= 1;
         let len = i32::from_be_bytes(take(&mut self.buf)?);
-        let Ok(len) = usize::try_from(len) else {
+        if len == -1 {
             return Ok(Some(None));
+        }
+        let Ok(len) = usize::try_from(len) else {
+            return Err(invalid("invalid DataRow field length"));
         };
         if self.buf.len() < len {
             return Err(eof());
