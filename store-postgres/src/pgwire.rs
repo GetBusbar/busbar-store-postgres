@@ -230,12 +230,10 @@ fn decode_error_field(bytes: &[u8]) -> SecureString {
 
 impl DbError {
     fn parse(body: &ErrorResponseBody) -> Result<Self, Error> {
-        let mut e = DbError {
-            severity: SecureString::new(),
-            code: SqlState(String::new()),
-            message: SecureString::new(),
-            constraint: None,
-        };
+        let mut severity = SecureString::new();
+        let mut code = SecureString::new();
+        let mut message = SecureString::new();
+        let mut constraint = None;
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
@@ -246,30 +244,34 @@ impl DbError {
             }
             let v = decode_error_field(f.value_bytes());
             match f.type_() {
-                b'S' => e.severity = v,
-                b'C' => e.code = SqlState(v.into_string()),
+                b'S' => severity = v,
+                b'C' => code = v,
                 b'M' => {
                     has_message = true;
-                    e.message = v;
+                    message = v;
                 }
-                b'n' => e.constraint = Some(v),
+                b'n' => constraint = Some(v),
                 _ => {}
             }
         }
-        if e.code.0.len() != 5
-            || !e
-                .code
-                .0
-                .bytes()
+        if code.len() != 5
+            || !code
+                .as_bytes()
+                .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            || e.severity.is_empty()
+            || severity.is_empty()
             || !has_message
         {
             return Err(parse_err(
                 "malformed ErrorResponse: missing or invalid required fields",
             ));
         }
-        Ok(e)
+        Ok(DbError {
+            severity,
+            code: SqlState(code.into_string()),
+            message,
+            constraint,
+        })
     }
 
     /// The SQLSTATE.

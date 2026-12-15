@@ -156,3 +156,35 @@ fn unterminated_ipv6_invalid_ports_and_overlapping_password_redaction() {
         "<redacted> <redacted> <redacted>_tail"
     );
 }
+
+#[test]
+fn redact_echo_collapses_aliases_without_rescanning_markers_or_quadratic_search() {
+    // Alternating equal-length overridden aliases and aliases that collide with `<redacted>`
+    // must never amplify or re-redact emitted markers.
+    let marker_aliases = CredUrl::parse_postgres(
+        "host=db password=redacted password=aaaa password=bbbb password=aaaa password=bbbb password=secret",
+    )
+    .unwrap();
+    assert_eq!(marker_aliases.redact_echo("secret"), "<redacted>");
+    assert_eq!(
+        marker_aliases.redact_echo("aaaa bbbb redacted secret"),
+        "<redacted> <redacted> <redacted> <redacted>"
+    );
+    assert_eq!(marker_aliases.redact_echo("aaaabbbb"), "<redacted>");
+
+    // Partially overlapping spellings merge into one covered run without leaking the tail.
+    let overlap = CredUrl::parse_postgres("host=db password=ab password=bc").unwrap();
+    assert_eq!(
+        overlap.redact_echo("prefix abc suffix"),
+        "prefix <redacted> suffix"
+    );
+
+    // Repeated-prefix needle in a long repeated-prefix haystack uses linear standard search.
+    let needle = format!("{}b", "a".repeat(256));
+    let dsn = format!("host=db password={needle}");
+    let p = CredUrl::parse_postgres(&dsn).unwrap();
+    let haystack = format!("{} {needle} tail", "a".repeat(32_768));
+    let redacted = p.redact_echo(&haystack);
+    assert!(redacted.ends_with(" <redacted> tail"));
+    assert!(!redacted.contains(&needle));
+}

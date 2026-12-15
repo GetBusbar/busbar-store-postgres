@@ -132,7 +132,7 @@ impl ReceiveBuffer {
 
     fn frame(&mut self, length: usize) -> Bytes {
         assert!(length <= self.len());
-        if length == self.len() {
+        if length == self.len() && self.allocation.bytes.capacity() <= length.saturating_mul(2) {
             let replacement = self.allocation.replacement(0);
             let allocation = std::mem::replace(&mut self.allocation, replacement);
             let start = std::mem::take(&mut self.start);

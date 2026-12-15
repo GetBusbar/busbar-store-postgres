@@ -169,6 +169,73 @@ fn fail_of(text: String) -> Fail {
     }
 }
 
+/// Refuse a server that would not keep a migration commit durably, matching [`crate::native::open`].
+fn admit_durability(durable: bool) -> Result<(), Stop> {
+    if !durable {
+        return Err(native_failed(crate::native::Failure::Invalid(
+            crate::native::NOT_DURABLE,
+        )));
+    }
+    Ok(())
+}
+
+async fn durable(c: &mut Client) -> Result<(), Stop> {
+    admit_durability(c.query_one(crate::native::DURABLE, &[]).await?.try_get(0)?)
+}
+
+fn live_writer_locked_refusal(schema: &str, db: &str, held: &[String]) -> String {
+    format!(
+        "LIVE_WRITER: the 1.5.5 tables in schema `{}` of database `{}` stayed \
+         locked by another session for 10 s; stop every 1.5.5 instance and close the \
+         listed sessions, then start 1.6.0 again; nothing was written: {}",
+        escaped(schema),
+        escaped(db),
+        held.join("; ")
+    )
+}
+
+fn schema_mismatch_refusal(db: &str, source: &str, current: Option<&str>) -> String {
+    let db = escaped(db);
+    let source = escaped(source);
+    let current = current.map(escaped);
+    let b = current.as_deref().unwrap_or("<none>");
+    format!(
+        "CONFIG: database `{db}` holds the busbar 1.6 store migrated from schema `{source}`; \
+         this deployment's url resolves to schema `{b}`. If this is that deployment, set its \
+         url's search_path to `{source}`; otherwise give it its own database"
+    )
+}
+
+fn fresh_report(schema: &str) -> String {
+    format!(
+        "postgres store: created a new store, arm fresh, schema `{}`",
+        escaped(schema)
+    )
+}
+
+fn migrate_report(schema: &str, source: &[i64; TAGS], rows: &[i64; TAGS]) -> String {
+    let schema = escaped(schema);
+    let mut report =
+        format!("postgres store: migrated the 1.5.5 data, arm migrate, schema `{schema}`:");
+    let written = [
+        table::CREDENTIAL,
+        table::REVISION,
+        table::DENY,
+        table::AUDIT,
+        table::ROW,
+    ];
+    for tag in written {
+        let t = usize::from(tag);
+        let _ = write!(report, " {} {}/{},", NAMES[t], source[t], rows[t]);
+    }
+    let _ = write!(
+        report,
+        " (source rows/IMPORT rows); 0 ignored; the 1.5.5 tables are kept as `busbar155_*` in `{schema}` \
+         for rollback"
+    );
+    report
+}
+
 async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
     let (schema, db) = match detect(c).await? {
         Marker::Current => return Ok(()),
@@ -177,6 +244,7 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
     };
     c.batch_execute(MIGRATION_BEGIN).await?;
     let done = async {
+        durable(c).await?;
         take_key(c).await?;
         match arm(c, &schema, &db).await? {
             Arm::Native => Err(Stop::Raced),
@@ -197,12 +265,7 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
                 return Err(stop);
             }
             let held = sessions(c, HOLDERS, &[&schema]).await?;
-            refuse(format!(
-                "LIVE_WRITER: the 1.5.5 tables in schema `{schema}` of database `{db}` stayed \
-                 locked by another session for 10 s; stop every 1.5.5 instance and close the \
-                 listed sessions, then start 1.6.0 again; nothing was written: {}",
-                held.join("; ")
-            ))
+            refuse(live_writer_locked_refusal(&schema, &db, &held))
         }
     }
 }
@@ -213,6 +276,7 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
 async fn index(c: &mut Client, h: Ctx<'_>) -> Result<(), Stop> {
     c.batch_execute(MIGRATION_BEGIN).await?;
     let done = async {
+        durable(c).await?;
         take_key(c).await?;
         let facts: Vec<u8> = c
             .query_one(
@@ -299,9 +363,10 @@ async fn detect(c: &mut Client) -> Result<Marker, Stop> {
         return match schema {
             Some(schema) => Ok(Marker::Absent(schema, db)),
             None => refuse(format!(
-                "CONFIG: database `{db}`: the url's search_path names no existing schema \
+                "CONFIG: database `{}`: the url's search_path names no existing schema \
                  (current_schema() is NULL), so busbar 1.5.5 cannot have created its store there; \
-                 fix the url's search_path"
+                 fix the url's search_path",
+                escaped(&db)
             )),
         };
     };
@@ -313,12 +378,7 @@ async fn detect(c: &mut Client) -> Result<Marker, Stop> {
         ));
     };
     if current.as_deref() != Some(source.as_str()) {
-        let b = current.as_deref().unwrap_or("<none>");
-        return refuse(format!(
-            "CONFIG: database `{db}` holds the busbar 1.6 store migrated from schema `{source}`; \
-             this deployment's url resolves to schema `{b}`. If this is that deployment, set its \
-             url's search_path to `{source}`; otherwise give it its own database"
-        ));
+        return refuse(schema_mismatch_refusal(db, source, current.as_deref()));
     }
     let Some(info) = metadata::decode(facts) else {
         return refuse(
@@ -378,6 +438,8 @@ async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
         .iter()
         .find(|(n, r)| n != schema && r == "busbar_schema")
     {
+        let db = escaped(db);
+        let t = escaped(t);
         return refuse(format!(
             "CONFIG: database `{db}` also holds a busbar store in schema `{t}` (`busbar_schema`); \
              busbar 1.6 keeps one store per database: move one deployment to its own database \
@@ -387,17 +449,20 @@ async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
     let here: BTreeSet<&str> = found.iter().map(|(_, r)| r.as_str()).collect();
     if let Some(saved) = here.iter().find(|r| r.starts_with("busbar155_")) {
         return refuse(format!(
-            "UNKNOWN: schema `{schema}` already holds `{saved}`, a 1.5.5 table an earlier upgrade \
+            "UNKNOWN: schema `{}` already holds `{}`, a 1.5.5 table an earlier upgrade \
              set aside, but no busbar 1.6 store; finish the rollback (rename the `busbar155_*` \
-             tables back) or restore a backup; nothing was written"
+             tables back) or restore a backup; nothing was written",
+            escaped(schema),
+            escaped(saved)
         ));
     }
     if !here.contains("busbar_schema") {
         return match RELATIONS.iter().find(|(t, _)| here.contains(t)) {
             None => Ok(Arm::Fresh),
             Some((t, _)) => refuse(format!(
-                "UNKNOWN: schema `{schema}` holds `{t}` but no `busbar_schema`: not a busbar \
-                 1.5.5 store; nothing was written"
+                "UNKNOWN: schema `{}` holds `{t}` but no `busbar_schema`: not a busbar \
+                 1.5.5 store; nothing was written",
+                escaped(schema)
             )),
         };
     }
@@ -408,24 +473,28 @@ async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
     let version: Option<i64> = row.try_get(0)?;
     match version {
         None => refuse(format!(
-            "UNKNOWN: `{schema}.busbar_schema` holds no version row: a busbar 1.6 stub without \
-             native data, or a damaged store; restore a backup"
+            "UNKNOWN: `{}.busbar_schema` holds no version row: a busbar 1.6 stub without \
+             native data, or a damaged store; restore a backup",
+            escaped(schema)
         )),
         Some(v @ 1..=5) if v < 5 && LEGACY.iter().any(|t| here.contains(t)) => refuse(format!(
-            "UNSUPPORTED: this postgres store (schema `{schema}`) is schema v{v}, from before \
+            "UNSUPPORTED: this postgres store (schema `{}`) is schema v{v}, from before \
              busbar 1.5.0. busbar 1.5.5 deletes these tables when it opens the database, and \
              1.6.0 cannot read them, so 'upgrade to 1.5.5 first' would erase this data. Back up \
              the database now and export what you need with your own tools; then start 1.5.5 on \
-             it, or start 1.6.0 on a new store"
+             it, or start 1.6.0 on a new store",
+            escaped(schema)
         )),
         Some(v @ 1..=5) => refuse(format!(
-            "UNSUPPORTED: postgres schema v{v} (schema `{schema}`) is busbar 1.5.0-1.5.4: start \
-             1.5.5 once on this database, stop it, then start 1.6.0"
+            "UNSUPPORTED: postgres schema v{v} (schema `{}`) is busbar 1.5.0-1.5.4: start \
+             1.5.5 once on this database, stop it, then start 1.6.0",
+            escaped(schema)
         )),
         Some(6) => columns(c, schema).await.map(|()| Arm::Migrate),
         Some(v) => refuse(format!(
-            "UNKNOWN: `{schema}.busbar_schema` holds version {v}, which no busbar 1.5 wrote; \
-             nothing was written"
+            "UNKNOWN: `{}.busbar_schema` holds version {v}, which no busbar 1.5 wrote; \
+             nothing was written",
+            escaped(schema)
         )),
     }
 }
@@ -448,8 +517,9 @@ async fn columns(c: &mut Client, schema: &str) -> Result<(), Stop> {
             .find(|col| !have.contains(&format!("{t}.{col}")))
         {
             return refuse(format!(
-                "UNKNOWN: `{schema}.{t}` has no column `{col}`: not the busbar 1.5.5 catalog; \
-                 nothing was written"
+                "UNKNOWN: `{}.{t}` has no column `{col}`: not the busbar 1.5.5 catalog; \
+                 nothing was written",
+                escaped(schema)
             ));
         }
     }
@@ -480,9 +550,7 @@ async fn create_fresh(c: &mut Client, schema: &str) -> Result<String, Stop> {
         .await
         .map_err(native_failed)?;
     c.batch_execute(&stub(&ident(schema))).await?;
-    Ok(format!(
-        "postgres store: created a new store, arm fresh, schema `{schema}`"
-    ))
+    Ok(fresh_report(schema))
 }
 
 /// Every session on this database that is not a 1.6.0 connection: not named `busbar-1.6`, and not
@@ -534,7 +602,8 @@ async fn live(c: &mut Client, db: &str, mut tries: u32) -> Result<(), Stop> {
         if tries == 0 {
             return refuse(format!(
                 "LIVE_WRITER: stop every 1.5.5 instance and close the listed sessions on database \
-                 `{db}`, then start 1.6.0 again; nothing was written: {}",
+                 `{}`, then start 1.6.0 again; nothing was written: {}",
+                escaped(db),
                 found.join("; ")
             ));
         }
@@ -795,7 +864,8 @@ async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
     for name in legacy_names() {
         let Some(role) = role_of(name) else {
             return refuse(format!(
-                "UNKNOWN: `{schema}.{name}` has no legacy role; nothing was written"
+                "UNKNOWN: `{}.{name}` has no legacy role; nothing was written",
+                escaped(schema)
             ));
         };
         let rows = c.query(sql, &[&schema, &name]).await?;
@@ -827,7 +897,8 @@ async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
         table.pk = keyed.into_iter().map(|(_, i)| i).collect();
         if table.cols.is_empty() || table.pk.is_empty() {
             return refuse(format!(
-                "UNKNOWN: `{schema}.{name}` has no columns or no primary key; nothing was written"
+                "UNKNOWN: `{}.{name}` has no columns or no primary key; nothing was written",
+                escaped(schema)
             ));
         }
         out.push(table);
@@ -1179,25 +1250,7 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
     ddl.push_str(&stub(&s));
     c.batch_execute(&ddl).await?;
     live(c, db, 1).await?;
-    let mut report =
-        format!("postgres store: migrated the 1.5.5 data, arm migrate, schema `{schema}`:");
-    let written = [
-        table::CREDENTIAL,
-        table::REVISION,
-        table::DENY,
-        table::AUDIT,
-        table::ROW,
-    ];
-    for tag in written {
-        let t = usize::from(tag);
-        let _ = write!(report, " {} {}/{},", NAMES[t], source[t], out.rows[t]);
-    }
-    let _ = write!(
-        report,
-        " (source rows/IMPORT rows); 0 ignored; the 1.5.5 tables are kept as `busbar155_*` in `{schema}` \
-         for rollback"
-    );
-    Ok(report)
+    Ok(migrate_report(schema, &source, &out.rows))
 }
 
 #[cfg(test)]
