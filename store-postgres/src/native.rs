@@ -272,7 +272,8 @@ fn queried(a: At<'_>) -> bool {
 const LOCK_EXCLUSIVE: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1)";
 const LOCK_SHARED: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)";
 // The transaction's `BEGIN` already set READ COMMITTED and synchronous commit (`pgwire`).
-const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
+pub(crate) const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
+pub(crate) const NOT_DURABLE: &str = "the postgres server would not keep a commit durably (fsync, full_page_writes, synchronous_commit, recovery or read-only)";
 const BIND: &str = "SELECT singleton,facts FROM busbar_persistence_v4.metadata";
 const NOW: &str = "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint";
 const BOUND_CLOCK: &str = "SELECT singleton,facts,floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint FROM busbar_persistence_v4.metadata";
@@ -550,10 +551,7 @@ async fn begin_budgeted<'s>(
         .await
         .map_err(db)?;
     if !one(&mut tx)?.try_get::<_, bool>(0).map_err(db)? {
-        return Err(Failure::Invalid(
-            "the postgres server would not keep a commit durably (fsync, full_page_writes, \
-             synchronous_commit, recovery or read-only)",
-        ));
+        return Err(Failure::Invalid(NOT_DURABLE));
     }
     Ok(tx)
 }

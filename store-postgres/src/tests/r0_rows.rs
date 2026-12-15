@@ -192,3 +192,47 @@ fn the_live_writer_check_leaves_out_waiters_on_the_migration_key() {
         assert!(super::SESSIONS.contains(&part), "{part}");
     }
 }
+
+#[test]
+fn migration_durability_check_matches_native_open_refusal() {
+    use busbar_plugin_sdk::fail::refused;
+
+    for setting in [
+        "current_setting('fsync') = 'on'",
+        "current_setting('full_page_writes') = 'on'",
+        "current_setting('synchronous_commit') = 'on'",
+        "NOT pg_catalog.pg_is_in_recovery()",
+        "current_setting('transaction_read_only') = 'off'",
+    ] {
+        assert!(crate::native::DURABLE.contains(setting), "{setting}");
+    }
+    assert!(super::admit_durability(true).is_ok());
+    let fail = match super::admit_durability(false) {
+        Err(super::Stop::Host(fail)) => fail,
+        other => panic!("expected Host refusal, got {}", other.is_ok()),
+    };
+    assert_eq!(fail.code(), refused::R_INVALID);
+    assert_eq!(fail.text(), crate::native::NOT_DURABLE);
+}
+
+#[test]
+fn migration_diagnostic_identifiers_escape_control_characters() {
+    let bad_schema = "pub\x1b[2J\nlic";
+    let bad_db = "db\r\x07name";
+    let bad_source = "src\x1b]0;title\x07";
+    let held = vec!["pid 7".to_owned()];
+    let counts = [0_i64; super::TAGS];
+
+    for diagnostic in [
+        super::fresh_report(bad_schema),
+        super::migrate_report(bad_schema, &counts, &counts),
+        super::live_writer_locked_refusal(bad_schema, bad_db, &held),
+        super::schema_mismatch_refusal(bad_db, bad_source, Some(bad_schema)),
+    ] {
+        assert!(
+            !diagnostic.chars().any(char::is_control),
+            "unescaped control character in diagnostic: {diagnostic:?}"
+        );
+    }
+    assert_eq!(super::ident(bad_schema), "\"pub\x1b[2J\nlic\"");
+}
