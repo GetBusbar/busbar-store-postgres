@@ -24,18 +24,21 @@ fn r0_rows_head_names_every_cell() {
     assert_eq!(super::role_of("usage_windows"), Some(R0_USAGE));
     assert_eq!(super::role_of("usage_metering"), Some(R0_METERING));
     let columns = ["bucket_id", "window_start", "model"];
-    let (key, value) = super::head_row("usage_ledger", R0_USAGE, 3, &columns);
+    let Ok((key, value)) = super::head_row_secure("usage_ledger", R0_USAGE, 3, &columns) else {
+        panic!("a head row encodes");
+    };
     let mut want = vec![
         Cell::Text("usage_ledger"),
         Cell::Int(i64::from(R0_USAGE)),
         Cell::Int(3),
     ];
     want.extend(columns.map(Cell::Text));
-    assert_eq!(key[0], R0_HEAD);
-    assert_eq!(key, cells::key(R0_HEAD, &[Cell::Text("usage_ledger")]));
+    let want_key = cells::key_secure(R0_HEAD, &[Cell::Text("usage_ledger")]).expect("a key");
+    assert_eq!(key.as_slice()[0], R0_HEAD);
+    assert_eq!(key.as_slice(), want_key.as_slice());
     assert_eq!(
-        value,
-        cells::value(&want),
+        value.as_slice(),
+        cells::value_secure(&want).expect("a value").as_slice(),
         "the table id, role, pk_cells, then one name per cell that follows the table id in each row"
     );
 }
@@ -104,16 +107,20 @@ fn r0_rows_round_trip_totals_exact() {
     ];
     let (mut copied, mut want) = ([0_i128; 4], [0_i128; 4]);
     for row in &source {
-        let (key, value) = legacy.encode(row);
+        let Ok((key, value)) = legacy.encode_secure(row) else {
+            panic!("a legacy row encodes");
+        };
         let cells: Vec<Cell<'_>> = row.iter().map(V::cell).collect();
         let mut want_key = vec![Cell::Text("usage_ledger")];
         want_key.extend_from_slice(&cells[..3]);
         assert_eq!(
-            key,
-            cells::key(table::ROW, &want_key),
+            key.as_slice(),
+            cells::key_secure(table::ROW, &want_key)
+                .expect("a key")
+                .as_slice(),
             "the key: the tag, the table id, the primary-key cells"
         );
-        let read = read_back(&value);
+        let read = read_back(value.as_slice());
         assert_eq!(
             read.len(),
             1 + names.len(),
