@@ -765,15 +765,6 @@ fn overflow(_: Overflow) -> Stop {
 impl Legacy {
     /// One row's legacy row (`R0_ROW`): key = the tag, the table id and the primary-key cells; value = the table id,
     /// then every column's cell as read, in table order. Nothing is clamped, grouped or dropped.
-    #[cfg(test)]
-    fn encode(&self, row: &[V]) -> (Vec<u8>, Vec<u8>) {
-        let mut key = vec![Cell::Text(self.name)];
-        key.extend(self.pk.iter().map(|i| row[*i].cell()));
-        let mut value = vec![Cell::Text(self.name)];
-        value.extend(row.iter().map(V::cell));
-        (cells::key(table::ROW, &key), cells::value(&value))
-    }
-
     fn encode_secure(&self, row: &[V]) -> Result<(SecureVec, SecureVec), Stop> {
         let mut key = vec![Cell::Text(self.name)];
         key.extend(self.pk.iter().map(|i| row[*i].cell()));
@@ -812,25 +803,6 @@ pub(crate) fn role_of(name: &str) -> Option<u8> {
 
 /// One legacy table's `R0_HEAD`: key = the tag and the TEXT table id; value = the TEXT table id, INT role, INT
 /// `pk_cells`, then the name of every cell that follows the table id in each of its rows.
-#[cfg(test)]
-pub(crate) fn head_row(
-    name: &str,
-    role: u8,
-    pk_cells: usize,
-    names: &[&str],
-) -> (Vec<u8>, Vec<u8>) {
-    let mut value = vec![
-        Cell::Text(name),
-        Cell::Int(i64::from(role)),
-        Cell::Int(i64::try_from(pk_cells).unwrap_or(i64::MAX)),
-    ];
-    value.extend(names.iter().map(|n| Cell::Text(n)));
-    (
-        cells::key(table::HEAD, &[Cell::Text(name)]),
-        cells::value(&value),
-    )
-}
-
 fn head_row_secure(
     name: &str,
     role: u8,
