@@ -6,6 +6,8 @@
 
 use super::*;
 
+use busbar_plugin_sdk::types::Status;
+
 fn info() -> Info {
     Info {
         dataset: [1; 16],
@@ -73,6 +75,53 @@ fn a_failure_maps_to_the_class_core_acts_on() {
     let old = Fail::from(Failure::Version(slot::RECEIPT_ERA_REFUSAL));
     assert_eq!(old.code(), refused::R_VERSION);
     assert_eq!(old.text(), slot::RECEIPT_ERA_REFUSAL);
+}
+
+/// A server's `ErrorResponse` keeps its SQLSTATE: a refused role or grant, a read-only standby and a full server
+/// are not a lost connection, so core does not retry them as one; every other class stays unavailable and names
+/// its SQLSTATE; a driver error with no SQLSTATE (the connection) is unavailable as before. No server text.
+#[test]
+fn a_server_error_keeps_its_sqlstate_and_a_permanent_one_is_not_unavailable() {
+    for (code, status, class) in [
+        (*b"42501", Status::REFUSED, refused::R_DENIED),
+        (*b"28P01", Status::REFUSED, refused::R_DENIED),
+        (*b"25006", Status::REFUSED, refused::R_CONFLICT),
+        (*b"53100", Status::FAILED, failed::F_UPSTREAM),
+        (*b"40001", Status::FAILED, failed::F_UNAVAILABLE),
+        (*b"57P01", Status::FAILED, failed::F_UNAVAILABLE),
+    ] {
+        let fail = Fail::from(Failure::Server(SqlCode(code)));
+        let name = std::str::from_utf8(&code).unwrap();
+        assert_eq!(
+            (fail.status().0, fail.code()),
+            (status.0, class),
+            "SQLSTATE {name}"
+        );
+        assert!(
+            fail.text().ends_with(&format!("(SQLSTATE {name})")),
+            "{name}: {}",
+            fail.text()
+        );
+    }
+    assert_eq!(
+        db(crate::pgwire::Error::connect("reset by peer")),
+        Failure::Unavailable
+    );
+}
+
+/// A scan page's statement does the work of the rows it returns: it walks the index one probe per row and
+/// takes the next row only after one that fits both bounds, instead of summing a window over every candidate
+/// up to the row bound (`LIMIT $7`) under the namespace lock. The statement runs against a live server in QA.
+#[test]
+fn a_scan_page_walks_only_the_rows_it_returns() {
+    assert!(SCAN.starts_with("WITH RECURSIVE walk"), "{SCAN}");
+    assert!(!SCAN.contains(" OVER "), "no window over the candidates");
+    assert!(!SCAN.contains("LIMIT $7"), "no row-bound candidate set");
+    assert_eq!(SCAN.matches("LIMIT 1\n").count(), 2, "one probe per row");
+    assert!(
+        SCAN.contains("WHERE w.position<$7 AND w.total<=$8::text::numeric\n"),
+        "a step follows only a row inside both bounds"
+    );
 }
 
 #[test]

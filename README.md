@@ -84,7 +84,7 @@ The JSON schema for the settings bag is [`store-postgres/src/settings.schema.jso
 - **One key.** The store reads only `url`. At open, it logs and drops every other top-level key once, then returns a canonical bag that contains the original URL.
 - **Shape.** Empty input is treated as `{}`. Settings must be a JSON object with a nonempty `url` string.
 - **When validated.** The DSN is validated at `check` and at `open`.
-- **Error messages.** Invalid settings produce errors that start with `invalid postgres plugin config: `. Connection failures normally report `postgres connection unavailable`. Transport-policy failures that contain BUSBAR-3142 include an explanation for the operator.
+- **Error messages.** Invalid settings produce errors that start with `invalid postgres plugin config: `. Connection failures normally report `postgres connection unavailable`, and the host log records the cause at WARN (SQLSTATE or transport error, password redacted). A statement the server refuses names its SQLSTATE: a refused role or grant (28xxx, 42501) is `R_DENIED`, a read-only standby or other invalid transaction state (25xxx) is `R_CONFLICT`, insufficient resources (53xxx) is `F_UPSTREAM`, and any other server error stays `postgres connection unavailable (SQLSTATE …)`. Transport-policy failures that contain BUSBAR-3142 include an explanation for the operator.
 
 ### TLS
 
