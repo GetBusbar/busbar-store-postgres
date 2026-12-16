@@ -56,7 +56,7 @@ migration/restore qualification passed; those still require exact coordinator-ow
 
 ## Not carried
 
-`declares.json` (inert). `testing/settings/integer_token*.rs` (an orphan helper nothing includes) is left as it was.
+`declares.json` (inert). `testing/settings/integer_token*.rs` (an orphan helper nothing included) is deleted.
 
 ## Shared Store custody and preparation
 
