@@ -9,14 +9,15 @@ use busbar_plugin_sdk::records::Records;
 /// What the SDK's own reader sees in a value: every cell a well-formed `CellRec` record.
 #[test]
 fn a_value_is_a_run_of_cell_records_the_sdk_reads_back() {
-    let bytes = value(&[
+    let bytes = value_secure(&[
         Cell::Int(-5),
         Cell::Null,
         Cell::Text("abc"),
         Cell::Blob(&[1, 2, 3, 4, 5, 6, 7, 8]),
-    ]);
-    assert_eq!(bytes.len() % 8, 0);
-    let mut recs = Records::new(&bytes);
+    ])
+    .expect("a value");
+    assert_eq!(bytes.as_slice().len() % 8, 0);
+    let mut recs = Records::new(bytes.as_slice());
     let mut kinds = Vec::new();
     while let Some(rec) = recs.next_rec() {
         let (head, tail) = rec
@@ -38,7 +39,7 @@ fn a_value_is_a_run_of_cell_records_the_sdk_reads_back() {
 
 #[test]
 fn a_key_leads_with_its_table_tag() {
-    let k = key(table::DENY, &[Cell::Text("sub")]);
-    assert_eq!(tag_of(&k), Some(table::DENY));
+    let k = key_secure(table::DENY, &[Cell::Text("sub")]).expect("a key");
+    assert_eq!(tag_of(k.as_slice()), Some(table::DENY));
     assert_eq!(tag_of(&[]), None);
 }
