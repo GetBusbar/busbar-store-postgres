@@ -12,19 +12,20 @@
 use std::collections::HashMap;
 
 use busbar_plugin_sdk::fail::{failed, refused};
-use busbar_plugin_sdk::ffi::host::{ChainBufs, Instance, OpenAnswer, OutLease, Resumed, Started};
+use busbar_plugin_sdk::ffi::host::{ChainBufs, Instance, OpenAnswer, Resumed, Started};
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::host_side::driver::{decode_need, Need};
-use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::watch::{ENTRY_OPEN, ENTRY_RESUME};
-use busbar_plugin_sdk::need::need_status;
 use busbar_plugin_sdk::records::{tag, FailRec, Records, Reply, Writer};
 use busbar_plugin_sdk::store as kind;
 use busbar_plugin_sdk::types::Status;
+use common::{cross, need_res, MAX_OUT};
 
-const MAX_OUT: usize = 16 << 20;
-const SLOT: u32 = 1;
+mod common;
+#[path = "common/det.rs"]
+mod det;
+
 const MAX_STEPS: usize = 16_384;
 
 const DATASET: [u8; 16] = [1; 16];
@@ -69,96 +70,6 @@ const RELATIONS: [(&str, &str); 9] = [
         "bucket_id window_start requests billable_requests",
     ),
 ];
-
-mod det {
-    use std::cell::Cell;
-
-    use busbar_plugin_sdk::ffi::{Ctx, HostFns};
-    use busbar_plugin_sdk::host::{alg, Host};
-    use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
-
-    const NOW_NS: u64 = 1_767_225_600_000_000_000;
-
-    std::thread_local! {
-        static DRAWS: Cell<u64> = const { Cell::new(0) };
-    }
-
-    pub fn reset() {
-        DRAWS.set(0);
-    }
-
-    fn mix(alg: u32, key: &[u8], data: &[u8], out: &mut [u8]) {
-        for (lane, chunk) in out.chunks_mut(8).enumerate() {
-            let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ lane as u64;
-            for byte in alg
-                .to_le_bytes()
-                .iter()
-                .chain(key)
-                .chain(&[0xff])
-                .chain(data)
-            {
-                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            chunk.copy_from_slice(&hash.to_le_bytes()[..chunk.len()]);
-        }
-    }
-
-    fn out_len(number: u32) -> usize {
-        match number {
-            alg::MD5 => 16,
-            alg::SHA1 | alg::HMAC_SHA1 => 20,
-            alg::SHA384 | alg::HMAC_SHA384 => 48,
-            alg::SHA512 | alg::HMAC_SHA512 => 64,
-            _ => 32,
-        }
-    }
-
-    pub struct Det;
-
-    impl HostCrypto for Det {
-        fn crypto(r: &Req<'_>) -> CryptoOut {
-            CryptoOut::written(out_len(r.alg), |out| {
-                mix(r.alg, r.key, r.data, out);
-                Ok(())
-            })
-        }
-        fn random(out: &mut [u8]) -> Result<(), u32> {
-            let draw = DRAWS.get() + 1;
-            DRAWS.set(draw);
-            mix(0, &draw.to_le_bytes(), b"random", out);
-            Ok(())
-        }
-        fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], u32> {
-            let mut out = [0; 32];
-            mix(alg::HMAC_SHA256, key, &parts.concat(), &mut out);
-            Ok(out)
-        }
-        fn digest_stream(_: u32) -> Result<Box<dyn StreamDigest>, u32> {
-            Err(1)
-        }
-    }
-
-    extern "C" fn now(_: Ctx<'_>) -> u64 {
-        NOW_NS
-    }
-
-    const BASE: Host = host::<Det>();
-
-    pub static HOST: Host = Host::new(
-        0,
-        HostFns {
-            now: Some(now),
-            mono: Some(now),
-            random: BASE.fns().random,
-            crypto: BASE.fns().crypto,
-            log: BASE.fns().log,
-            log_level: BASE.fns().log_level,
-            grow: BASE.fns().grow,
-            deployment: BASE.fns().deployment,
-            service: BASE.fns().service,
-        },
-    );
-}
 
 fn facts_bytes() -> [u8; 64] {
     let mut b = [0u8; 64];
@@ -237,23 +148,6 @@ fn cmd_complete(out: &mut Vec<u8>, tag: &str) {
 
 fn ready(out: &mut Vec<u8>, in_tx: bool) {
     pg_msg(out, b'Z', &[if in_tx { b'T' } else { b'I' }]);
-}
-
-fn need_res(out: &mut Vec<u8>, op: u32, a: u64, b: u64, data0: &[u8], data1: &[u8]) {
-    let len = u32::try_from(40 + data0.len() + data1.len()).expect("small result");
-    out.extend_from_slice(&tag::NEED_RES.to_ne_bytes());
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&len.to_ne_bytes());
-    out.extend_from_slice(&op.to_ne_bytes());
-    out.extend_from_slice(&need_status::OK.to_ne_bytes());
-    out.extend_from_slice(&a.to_ne_bytes());
-    out.extend_from_slice(&b.to_ne_bytes());
-    out.extend_from_slice(&u32::try_from(data0.len()).unwrap().to_ne_bytes());
-    out.extend_from_slice(&u32::try_from(data1.len()).unwrap().to_ne_bytes());
-    out.extend_from_slice(&0_u64.to_ne_bytes());
-    out.extend_from_slice(data0);
-    out.extend_from_slice(data1);
-    out.resize(out.len().next_multiple_of(8), 0);
 }
 
 type SqlDesc = (Vec<i32>, Option<Vec<(&'static str, i32)>>);
@@ -765,15 +659,6 @@ impl MockPg {
         }
         out
     }
-}
-
-fn cross(entry_index: u8, f: impl FnOnce(&mut OutLease) -> Status) -> (Status, Vec<u8>) {
-    let mut block = vec![0; MAX_OUT];
-    entry::guard_fixed(SLOT, entry_index, &mut block, |lease| {
-        let status = f(lease);
-        (status, lease.with_answer(<[u8]>::to_vec))
-    })
-    .expect("entry guard")
 }
 
 fn open_plugin(server: &mut MockPg) -> (Status, Vec<u8>, Option<Instance<kind::Marker>>) {
