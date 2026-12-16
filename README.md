@@ -1,341 +1,283 @@
-<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-store-postgres
 
-First-party signed kind:store plugin cdylib: the Postgres backend for busbar's durable governance store, exported over the store C ABI. Drop the built library into the plugins folder and set store.module: postgres to share virtual keys, budgets, and usage across a fleet of busbar nodes.
-
-| kind | alias | crate | busbar | license |
-|---|---|---|---|---|
-| `store` | `postgres` | `busbar-store-postgres-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
-
-<!-- fleet:header:end -->
-
-## What it is for
-
-**This plugin's version: v1.6.0.** (Independently versioned from busbar
-itself — see [Versioning](#versioning) below.)
+The PostgreSQL backend for Busbar's durable governance store. Busbar 1.6.0 does not link it into the default distribution. It ships as a signed drop-in `kind: store` plugin. Place it in the engine's plugins folder and set `store.module: postgres`, and a fleet of Busbar nodes will share virtual keys, budgets, usage and every other record that core commits through the store kind.
 
 [![Release](https://img.shields.io/github/v/release/GetBusbar/busbar-store-postgres)](https://github.com/GetBusbar/busbar-store-postgres/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-The first-party, signed `kind: store` plugin for
-[busbar](https://getbusbar.com): the Postgres backend for busbar's
-durable governance store, exported over the store C ABI. Drop the built
-`.so`/`.dylib`/`.dll` into the engine's plugins folder and set
-`store: { module: postgres, settings: { url: "postgres://..." } }`; the
-engine loads it in-process at boot. A database on a private address also takes
-`private_reach: ["tcp://db.internal:5432"]` beside `module` (see `url` below).
-One Postgres behind a fleet of busbar nodes means every record core
-commits through the store kind is shared across the cluster instead of
-siloed per node.
+| Kind | Module / Alias | Crate | Busbar | License |
+|---|---|---|---|---|
+| `store` | `postgres` | `busbar-store-postgres-plugin` (cdylib), `busbar-store-postgres` (logic) | 1.6.0+ | Apache-2.0 |
 
-### Versioning
+[Busbar](https://github.com/GetBusbar/busbar) · [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)
 
-This plugin is versioned **independently of busbar** — `v1.6.0` here says
-nothing about which busbar release it is. Compatibility with busbar is
-stated separately: **requires busbar 1.6.0+** (the release whose store
-kind this crate implements: opaque `read`, `scan`, `commit`, `clock` and
-`info`). Pin both versions
-explicitly in production; do not assume they move together.
+## Overview
 
-### Upgrading an existing database
+Busbar loads the plugin in-process at boot with `dlopen`, so it does not run as a separate process. The store acts as a driver: it runs the store commit rule over PostgreSQL and reports facts. Core owns domain records, claims, retention, fences and epochs.
 
-**Connection settings also need review before upgrading.** Positive
-`keepalives_idle` (other than `60`), positive `keepalives_interval`,
-`keepalives_count`, `keepalives_retries` or `tcp_user_timeout`,
-`load_balance_hosts=random`, and `sslnegotiation=direct` now fail validation:
-the host connector does not implement those requested settings. Earlier 1.6
-development builds accepted them with a DEBUG-only notice and ignored them.
-Released 1.5.5's driver applied supported socket tuning and random host selection,
-so removing these options can change connection failure detection or distribution.
-There is no automatic equivalent conversion. Remove or replace them only after
-reviewing the fixed connector policy below; deployments requiring those behaviors
-must resolve that requirement before upgrading. This validation happens before
-connecting or changing the database. Supported TLS modes and multi-host failover remain
-available. The host controls connection timeouts.
+- **Shared, multi-node store.** One PostgreSQL database serves a fleet of Busbar nodes, so the whole fleet agrees on every committed record.
+- **Opaque records.** The store keeps namespaces of opaque keys and values and never decodes them. Only core knows what a record means. Do not run reporting queries or ETL against the native tables. Read through Busbar instead.
+- **Store kind operations:** `read`, `scan`, `commit`, `clock` and `info`.
+- **No socket of its own.** The store reaches PostgreSQL only through the host's Need steps (OPEN, STARTTLS, WRITE, READ, CLOSE) in the `operator-infrastructure` egress class. Core owns the socket and its pool. At `check`, the store declares every endpoint the `url` names as an `ENDPOINT`, so core judges each one before anything dials.
+- **Pooled connections, statements cached per connection.** Core pools the sockets. The store keeps each connection's prepared statements in a bounded per-instance LRU, keyed by the pooled-connection id. If the store holds no state for a pooled connection, it resets it with `DISCARD ALL` before use. A dropped transaction is rolled back before its connection returns to the pool. A connection that fails or is not idle is closed instead of pooled.
+- **Shared clock.** `clock` returns the database server's `clock_timestamp()`. Every node in a fleet reads the same authoritative time, and a commit's time guard is judged against that clock inside the commit.
+- **Durability: Local.** Verified with a writable primary, `fsync=on`, `full_page_writes=on` and transaction-local `synchronous_commit=on`. This does not claim replica or quorum acknowledgement.
 
-The first open of this build converts a busbar 1.5.5 database in place, in
-one transaction (see [The 1.5.5 data step](#the-155-data-step) below). Opening a format-3 database adds the scan index in
-one transaction. A format-4 database costs one marker read. A marker from a
-newer build is refused, and so is a pre-release 1.6 format (physical version 1
-or 2). Tables owned by other applications are left untouched.
+### Commit model
 
-Drain and stop older store processes before the upgrade, then reopen every
-node with this build. A newer-format check cannot fence an already-open process.
-The published v1.0.6 plugin used by busbar 1.5.5 has no newer-format check.
-Do not reconnect older binaries to the upgraded database or run mixed-version
-store writers. Rollback requires a pre-upgrade backup and the corresponding
-older build, not reopening the upgraded database with an older binary.
+Each commit is one `READ COMMITTED` transaction. It runs these steps in order:
 
-## How it is built
+1. Takes transaction-scoped advisory locks over the request's namespaces, in the SDK's `prelude_order`. Each namespace is locked once: exclusive if the commit mutates it, shared otherwise. These are the only advisory locks the commit takes.
+2. Locks the slot row. A slotted commit locks its existing slot row with `SELECT … FOR UPDATE`.
+3. Evaluates the FENCEs, the time guard and the predicates.
+4. Applies the mutations and bumps each mutated namespace's generation.
 
-It is a `cdylib` that serves busbar's `kind: store` on the MIN-3 plugin SDK
-(`busbar-plugin-sdk`)
-and is loaded in-process by busbar — `dlopen`'d, not spawned as a separate
-process. The store is a driver: it runs the store commit rule
-(STORE-TRANSACTIONS M1) over PostgreSQL and reports facts; domain records,
-claims, fences and retention belong to core.
+The store decodes no control record and knows nothing about writers, epochs or closure: core fences and judges. If a commit response is lost, the outcome is unknown, and core resolves it by reading back.
 
-This repo is a same-repo, 2-crate Cargo workspace: it brings 100% of
-what it needs. All the SQL and schema logic lives in the
-`busbar-store-postgres` crate (`store-postgres/`, a same-repo sibling
-this plugin wraps — a custom build can also link it statically and
-register its `PLUGIN` header as a row instead of loading this cdylib);
-`store-postgres-plugin/src/lib.rs` only re-exports that crate and, behind
-the `dropped-in` feature, exports the header as `busbar_plugin` through
-`export!`.
+Commits are deduplicated by the caller's queue position, not by operation identity:
 
-`PLUGIN` is generated by `typed_plugin!`.
+- A slotted commit names one of its writer's queue slots (below 65,536) and a sequence that increases with every lease.
+- The `slots` table keeps one row per (writer, slot). The row holds the last evaluated sequence, its candidate fingerprint (the SHA-256 of the request, computed with the host's crypto), the verdict and the observation.
+- A lower sequence answers `STALE`. An equal sequence replays the recorded verdict, or returns `OPID_CONFLICT` if the body differs. Neither case writes anything.
+- Every evaluated verdict, conflicts included, is recorded together with the effects.
+- A `DeleteRange` on the slot namespace deletes one writer's rows.
+- A self-fenced commit skips the slot row.
+- Nothing runs after a commit: there is no receipt, horizon or sweep.
 
+### Physical format
 
-- **A shared, multi-node store.** One database behind a fleet of busbar
-  nodes, so the fleet agrees on every record core commits.
-- **Opaque records.** The store keeps namespaces of opaque keys and values
-  and never decodes one; what a record means is core's. Do not write
-  reporting queries or ETL against the native tables: read through busbar.
+The canonical physical format is version 4, recorded in `busbar_persistence_v4`.
 
-### Known limitations (documented honestly, not papered over)
+- Logical addresses keep the complete binary namespace and key bytes. Point operations use a fixed SHA-256 locator index, check the complete address and refuse collisions.
+- A second B-tree index (`records_by_key`) covers the namespace and the first 1,024 bytes of the key. Scans and range deletes use that index and check the complete prefix.
+- Scans order results by the full raw key, including bytes past position 1,024, and use exclusive continuation keys.
+- Generations are exact eight-byte little-endian unsigned integers. Slot sequences and observations are stored as `int8`. A sequence above `i64::MAX` is refused before any read.
+- A fresh database gets the native tables in one transaction. PostgreSQL must provide `gen_random_uuid()` for the initial identity.
 
-- **The store opens no socket of its own.** It reaches Postgres through the
-  host's Need steps (OPEN, STARTTLS, WRITE, READ, CLOSE, in the
-  `operator-infrastructure` egress class); core owns the socket and its pool.
-  Every endpoint the url names is declared at `check` (as an `ENDPOINT`), so
-  core judges it before anything dials.
-- **Pooled connections, statements kept per connection.** Core pools the
-  sockets; the store keeps what the server tied to each one (its prepared
-  statements) in a bounded per-instance LRU keyed by the pooled-connection id,
-  and resets a pooled connection it holds no state for (`DISCARD ALL`) before
-  using it. A dropped transaction is rolled back before the connection returns
-  to the pool; a connection that fails or is not idle is closed, not pooled.
-- **Verified TLS through busbar, by default.** `sslmode=require`, `verify-ca`,
-  `verify-full` and an ABSENT `sslmode` (for every host, loopback included) ask
-  for TLS with an `SSLRequest` and secure the connection through busbar's
-  connector and its trust store (`advanced.tls`; always verifying the
-  certificate and name: put a private CA under `advanced.tls.trust_anchors`, or
-  pin the server's key under `advanced.tls.destinations` with `verify: pin`). A
-  server that declines TLS fails the connect with BUSBAR-3142, which prints the
-  line that would accept plaintext; a TLS handshake failure is refused.
-  `sslmode=disable` connects in plaintext, which busbar's host decides on, not
-  this store: busbar 1.6.0 admits it only with the instance's explicit
-  `insecure_transport: { accept: plaintext, reason: "..." }`
-  (TRANSPORT-SECURITY-POLICY). `prefer` and `allow` are refused as
-  opportunistic (BUSBAR-3142; an on-path attacker can strip them to
-  plaintext). A `host` that is a directory path is a Unix socket: the store
-  states it as `unix:<dir>/.s.PGSQL.<port>` with no TLS, and core judges that
-  (an operator-configured path under TRANSPORT-SECURITY-POLICY).
+The store logic is in [`store-postgres/src/native.rs`](store-postgres/src/native.rs) and [`store-postgres/src/door.rs`](store-postgres/src/door.rs). The migration is in [`store-postgres/src/migrate.rs`](store-postgres/src/migrate.rs).
 
-The store logic lives in
-[`store-postgres/src/native.rs`](store-postgres/src/native.rs) and
-[`store-postgres/src/door.rs`](store-postgres/src/door.rs), the migration in
-[`store-postgres/src/migrate.rs`](store-postgres/src/migrate.rs);
-`store-postgres-plugin/` is the thin `cdylib` adapter around it.
+## Configuration (Busbar 1.6.0)
 
-## Config
+Enable plugin loading, put the signed library (`.so`, `.dylib` or `.dll`) in the plugins folder, and select the store:
+
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
+
+store:
+  module: postgres
+  # Required for a database on a private, loopback or cluster address.
+  private_reach: ["tcp://db.internal:5432"]
+  settings:
+    url: "postgres://busbar:<password>@db.internal:5432/busbar?sslmode=verify-full"
+```
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
-| `url` | yes | — | A libpq connection string, URL (`postgres://user:pass@host:5432/busbar?sslmode=require`) or keyword form (`host=... user=... password=... dbname=...`). Connections go through busbar's connector. A database on a private, loopback or cluster address (the usual case) is reached only through the store's `private_reach`, which lists its exact `tcp://host:port` (core's key beside `module`, never in `settings`); without it the open is refused with BUSBAR-5051. See the lists below. |
+| `url` | yes | — | A libpq connection string in URL form (`postgres://user:pass@host:5432/busbar?sslmode=require`) or keyword form (`host=... user=... password=... dbname=...`). The `url` position accepts a secret reference, and the store receives the resolved value. To reach a database on a private, loopback or cluster address, list its exact `tcp://host:port` in the store's `private_reach`. `private_reach` is core's key and sits next to `module`, never inside `settings`. Without it, open fails with BUSBAR-5051. |
 
-The store reads one setting, `url`. At open it logs and drops each extra top-level
-key, then returns a canonical bag containing the original URL. Empty input is
-treated as `{}`. Settings must be a JSON object containing a nonempty URL string.
-The store validates the DSN at `check` and `open`. Invalid settings start with
-`invalid postgres plugin config: `. Connection failures normally report
-`postgres connection unavailable`. Transport policy failures containing
-BUSBAR-3142 include the operator explanation.
+The JSON schema for the settings bag is [`store-postgres/src/settings.schema.json`](store-postgres/src/settings.schema.json).
 
-The store captures the DSN password before parsing public connection options.
-It keeps the original and SASLprep-prepared password bytes and redaction aliases
-in wiping buffers. Authentication builds cleartext, MD5 or SCRAM proof frames
-in wiping buffers and sends them over the host connection. The store reuses the
-captured credential for reconnects.
+### How settings are parsed
 
-The default authentication floor allows SCRAM-SHA-256 and unauthenticated
-servers. An operator explicitly allowing a weaker method uses
-`require_auth=password`, `require_auth=md5`, or a comma-separated list. Lists
-may contain `password`, `md5`, `scram-sha-256`, `gss`, `sspi` and `none`, or
-consist entirely of negated names. Implemented methods are password, MD5,
-SCRAM-SHA-256 and none. GSS and SSPI names are accepted in lists, but the
-store cannot negotiate either mechanism or SCRAM-PLUS. Explicit lists also govern unauthenticated servers.
+- **One key.** The store reads only `url`. At open, it logs and drops every other top-level key once, then returns a canonical bag that contains the original URL.
+- **Shape.** Empty input is treated as `{}`. Settings must be a JSON object with a nonempty `url` string.
+- **When validated.** The DSN is validated at `check` and at `open`.
+- **Error messages.** Invalid settings produce errors that start with `invalid postgres plugin config: `. Connection failures normally report `postgres connection unavailable`. Transport-policy failures that contain BUSBAR-3142 include an explanation for the operator.
 
-The store's PostgreSQL recipe retains valid legacy iteration counts from 1 through
-100,000. Zero and leading-zero counts are now refused as malformed RFC 5802
-`posit-number` syntax; the former native parser accepted them and treated zero
-like one iteration. Password preparation uses RFC 4013's Unicode 3.2 profile,
-with the original bytes used when preparation fails or produces an empty
-password. This differs from the former native driver's modern Unicode
-normalization: for example, U+1D2C now falls back to its original bytes instead
-of normalizing to `A`, and a password consisting only of U+00AD retains its
-original bytes instead of becoming empty. These edge cases can change the
-SCRAM proof for passwords provisioned with the former normalization.
+### TLS
 
-**Connection-string options honoured:** `host`, `hostaddr`, `port` (a
-comma-separated list of several endpoints, tried in order), `user`,
-`password`, `dbname`, `application_name`, `options`, `target_session_attrs`
-(`any`, `read-write`, `read-only`), `require_auth`, `channel_binding` (`disable` or `prefer`),
-`sslmode` (`disable`, `require`, `verify-ca`, `verify-full`; `prefer` and
-`allow` are refused; absent means verified TLS, as `require`). For connection-string compatibility the store accepts
-`connect_timeout` as a whole number of seconds, including zero and negative
-values. The host sets the dial and per-step timeouts independently of that
-setting. The pinned host connector uses a 10-second fallback dial timeout.
-The connection string must name `user` explicitly; libpq environment fallbacks
-such as `PGUSER`, `PGHOST`, `PGPASSWORD` and `PGSERVICE` are not read by this parser.
-The store sends no startup `options` of its own (a pooler such as pgbouncer
-refuses them; a DSN's `options` goes through as written). Every read, scan, commit
-and clock transaction begins with one simple-query batch that states its isolation
-level and bounds it server-side: `BEGIN ISOLATION LEVEL READ COMMITTED`;
-`SET LOCAL lock_timeout = '30s'`; `SET LOCAL idle_in_transaction_session_timeout
-= '60s'`; `SET LOCAL synchronous_commit = on`. The data step at `open` begins
-`READ COMMITTED` with `synchronous_commit = on` and no such bounds: it waits for a
-peer's data step under the migration key. A single statement run outside a
-transaction carries no such bound.
+| `sslmode` | Behavior |
+|---|---|
+| `require`, `verify-ca`, `verify-full`, or absent | Asks for TLS with an `SSLRequest`, for every host including loopback. Busbar's connector secures the connection using `outbound.tls`. |
+| `disable` | Connects in plaintext. Busbar's host decides whether to allow this, not the store. Busbar 1.6.0 allows it only when the instance has an explicit `insecure_transport: { accept: plaintext, reason: "..." }`. |
+| `prefer`, `allow` | Refused with BUSBAR-3142 as opportunistic, because an on-path attacker can strip them to plaintext. |
 
-**Socket and connection options must match implemented behavior.** busbar's
-connector owns the sockets: it dials every connection with TCP keepalive on,
-probing after 60 s idle at the OS's interval and count, with no per-store
-setting. So:
+- By default, the connector verifies the certificate chain and the server name.
+- For a private CA, add it under `outbound.tls.trust_anchors`.
+- To pin the server's key, add an entry under `outbound.tls.destinations` with `verify: pin` and a nonempty `pin_spki_sha256` list. Pinning skips chain and name verification.
+- `advanced.tls` is accepted as a compatibility alias for `outbound.tls`, with a warning.
+- If the server declines TLS, the connect fails with BUSBAR-3142, and the error prints the line that would accept plaintext. A failed TLS handshake is refused.
+- A `host` that is a directory path is a Unix socket. The store states it as `unix:<dir>/.s.PGSQL.<port>`, without TLS, and core judges it as an operator-configured path.
 
-- `keepalives=1` (any non-zero) is what happens anyway; `keepalives=0` is
-  **refused** (the connector cannot turn keepalive off).
-- `keepalives_idle` (`60`, or `0` or less), `keepalives_interval` (`0` or less),
-  `tcp_user_timeout` (`0` or less), `keepalives_count`, `keepalives_retries`
-  (`0`), `load_balance_hosts=disable` and `sslnegotiation=postgres` are
-  what the store does: accepted.
-- Any other valid value of those options (say `keepalives_idle=30`,
-  `load_balance_hosts=random`, `sslnegotiation=direct`) is **refused**, naming
-  the unsupported option and the behavior this implementation provides.
-  The initial connection tries endpoints in the order given; later operations
-  prefer the last successful endpoint so they can reuse its pooled sessions. If that
-  endpoint fails, the remaining endpoints are tried in configured order. TLS, when requested,
-  is negotiated with an `SSLRequest` (`sslmode` decides whether it is used).
-- Malformed values and unknown keywords are refused.
+### Credentials and authentication
 
-**Refused, with an explanation (never silently ignored):** `channel_binding=require` (no SCRAM-PLUS), `sslrootcert`
-(trust is busbar's), `keepalives=0`, and any unknown
-option.
+The store captures the DSN password before it parses the public connection options:
 
-A database stamped with a newer schema than this build is refused at open.
+- It keeps the original password bytes, the SASLprep-prepared bytes and the redaction aliases in buffers that are wiped on drop.
+- It builds cleartext, MD5 or SCRAM proof frames in wiped buffers and sends them over the host connection.
+- It reuses the captured credential when reconnecting.
 
-## Build
+**Authentication floor:**
 
-Needs a Rust toolchain ([rustup](https://rustup.rs)) and access to the pinned
-Git dependencies listed in [Dependencies](#dependencies). GitLab CI (its runners)
-builds, lints and tests; nothing here is compiled on a developer machine, only
-`cargo fmt` runs locally.
+- The default floor allows SCRAM-SHA-256 and servers that require no authentication.
+- To allow a weaker method explicitly, set `require_auth=password`, `require_auth=md5`, or a comma-separated list.
+- A list may contain `password`, `md5`, `scram-sha-256`, `gss`, `sspi` and `none`, or consist entirely of negated names. An explicit list also governs servers that require no authentication.
+- Implemented methods are password, MD5, SCRAM-SHA-256 and none. The `gss` and `sspi` names are accepted in lists, but the store cannot negotiate GSS, SSPI or SCRAM-PLUS.
 
-The dropped-in image is the release library of `busbar-store-postgres-plugin`
-built with `--features dropped-in`, in its own CI step with no dev units.
+### Connection-string options
 
-### Dependencies
+**Honored:**
 
-This is a same-repo, 2-crate Cargo workspace (`store-postgres/`, the real logic
-crate, which carries the store's header `PLUGIN` from `typed_plugin!`, and
-`store-postgres-plugin/`, the thin `cdylib` that exports that header as
-`busbar_plugin` through `export!` behind the `dropped-in` feature; see
-[members](Cargo.toml)).
+- `host`, `hostaddr` and `port`. Each accepts a comma-separated list of endpoints.
+- `user`, `password`, `dbname`, `application_name` and `options`.
+- `target_session_attrs`: `any`, `read-write` or `read-only`.
+- `require_auth`, as described above.
+- `channel_binding`: `disable` or `prefer`.
+- `sslmode`: `disable`, `require`, `verify-ca` or `verify-full`. Absent means verified TLS, the same as `require`.
+- `connect_timeout`: accepted for compatibility as a whole number of seconds, including zero and negative values. The host sets the dial and per-step timeouts independently of it. The pinned host connector falls back to a 10-second dial timeout.
 
-Its one busbar dependency is `busbar-plugin-sdk`: a **git dependency**
-on [GetBusbar/busbar](https://github.com/GetBusbar/busbar.git) pinned by
-tag in [`.busbar-ref`](.busbar-ref) (`tag = "engine-green"`). No sibling-checkout
-path dependency ships in any manifest, the manifest pins must agree with
-`.busbar-ref`, and no `unsafe` outside `busbar-ffi`.
+**Other behavior:**
 
-### Tests
+- The connection string must name `user` explicitly. libpq environment fallbacks such as `PGUSER`, `PGHOST`, `PGPASSWORD` and `PGSERVICE` are not read.
+- The store sends no startup `options` of its own, because poolers such as pgbouncer refuse them. A DSN's `options` value is passed through as written.
+- Endpoint order: the first connection tries endpoints in the order given. Later operations try the last successful endpoint first, so they can reuse its pooled sessions. If it fails, the remaining endpoints are tried in the configured order.
+- Every `read`, `scan`, `commit` and `clock` transaction begins with one simple-query batch: `BEGIN ISOLATION LEVEL READ COMMITTED`; `SET LOCAL lock_timeout = '30s'`; `SET LOCAL idle_in_transaction_session_timeout = '60s'`; `SET LOCAL synchronous_commit = on`. A single statement run outside a transaction has none of these bounds.
 
-`store-postgres/src` holds the host-free unit tests (the connection string and
-credential capture, the SCRAM framing, the receive buffer, the request decode,
-the metadata and statement parameters); `store-postgres/tests/` holds the policy
-tests (`no_abi_names.rs`, `unsafe_forbid_policy.rs`,
-`pin_project_lite_policy.rs`), `store-postgres-plugin/tests/` holds the
-scripted host tests (`rc1_promises.rs`, `wire_golden.rs`, `crypto_seam.rs`,
-`rc1_cluster.rs`), and `testing/conformance/cases.toml` defines the conformance
-cases. The suites that drive a real PostgreSQL server (the store suite,
-C-STORE-COMMIT, C-POOL-STATE (b)) run in QA; see
-[ASSERTION-MIGRATION.md](ASSERTION-MIGRATION.md) for what moved and why.
+**Socket options must match what the connector does.** Busbar's connector owns the sockets. It dials every connection with TCP keepalive on, first probing after 60 s idle and then using the OS's interval and count. There is no per-store setting.
 
-## The store clock
+| Option | Accepted | Refused |
+|---|---|---|
+| `keepalives` | Any nonzero value (keepalive is always on) | `0` |
+| `keepalives_idle` | `60`, or `0` or less | Any other positive value |
+| `keepalives_interval` | `0` or less | Any positive value |
+| `tcp_user_timeout` | `0` or less | Any positive value |
+| `keepalives_count`, `keepalives_retries` | `0` | Any other value |
+| `load_balance_hosts` | `disable` | `random` |
+| `sslnegotiation` | `postgres` | `direct` |
 
-The store's `clock` is the shared database server's clock
-(`clock_timestamp()`): every node of a fleet reads the same authoritative
-time, and a commit's time guard is judged against it inside the commit.
+A refusal names the unsupported option and describes what this implementation does instead. Nothing is silently ignored. The store also refuses, with an explanation:
 
-## License
+- `channel_binding=require` (SCRAM-PLUS is not supported).
+- `sslrootcert`, because Busbar sets trust (see [TLS](#tls)).
+- Malformed values and unknown keywords.
 
-Licensed **Apache-2.0** ([LICENSE](LICENSE)). Contributions welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md). Governed by our
-[Code of Conduct](CODE_OF_CONDUCT.md); security issues go through
-[SECURITY.md](SECURITY.md), not public issues.
+## Upgrading from 1.5.5
 
-## Differences from 1.5.5
+### Review connection settings first
 
-Server diagnostics redact passwords throughout the connection and escape
-control characters. Diagnostics retain at most 4096 source characters before
-escaping, plus a truncation suffix when needed; escaping can expand the final
-rendered length. Before authentication every message is limited to 30,000 bytes. Afterwards,
-`DataRow` permits up to 32 MiB; `ErrorResponse`, `NoticeResponse`,
-`NotificationResponse`, `CopyData`, and `RowDescription` permit up to 1 MiB;
-`ParameterDescription` permits 262,146 bytes; and other control messages remain
-limited to 30,000 bytes.
+These options now fail validation, because the host connector does not implement them:
 
+- A positive `keepalives_idle` other than `60`.
+- A positive `keepalives_interval`.
+- `keepalives_count`, `keepalives_retries` or `tcp_user_timeout`, except at the accepted values in the table above.
+- `load_balance_hosts=random`.
+- `sslnegotiation=direct`.
 
-## The physical format
+Earlier 1.6 development builds accepted these options with a DEBUG-only notice and then ignored them. The 1.5.5 driver applied socket tuning and random host selection where it supported them, so removing these options can change how connection failures are detected and how connections are spread across hosts.
 
-The canonical physical format is version 4 in `busbar_persistence_v4`
-(STORE-TRANSACTIONS r39 plus the scan index). Opening physical format 3 adds
-`records_by_key` transactionally and advances the marker to 4 without rewriting
-records. Versions 1 (receipt era) and 2 (slot era without epoch rows) are refused
-at open with an explanation:
-recreate it or re-run the 1.5.5 migration. A fresh database gets the native
-tables transactionally; a database with a busbar 1.5.5 store is converted by
-the store's own `open` (the 1.5.5 data step, below), keyed on its own marker, on
-every load path. PostgreSQL must provide `gen_random_uuid()` for initial
-identity creation.
+- There is no automatic equivalent conversion. Review the fixed connector policy above before you remove or replace these options. If your deployment needs one of these behaviors, resolve that before upgrading.
+- This validation runs before the store connects to or changes the database.
+- Supported TLS modes and multi-host failover are still available. The host controls connection timeouts.
 
-Durability is **Local**, verified with a writable primary, `fsync=on`,
-`full_page_writes=on` and transaction-local `synchronous_commit=on`. This does
-not assert replica or quorum acknowledgement.
+### Database format on first open
 
-The commit is M1, one READ COMMITTED transaction: transaction-scoped advisory
-locks over the request's namespaces in the SDK's `prelude_order` (each
-namespace once, exclusive if mutated, else shared; nothing else is locked), the
-slot row, the FENCEs, the time guard, the predicates, then the mutations and
-each mutated namespace's generation. The store decodes no control record and
-knows no writer, epoch or closure: core fences and judges. A lost commit
-response is unknown, which core resolves by readback.
+| Database found at open | Action |
+|---|---|
+| Busbar 1.5.5 store | Converted in place, in one transaction, by the 1.5.5 data step below |
+| Format 3 | Adds the `records_by_key` scan index and advances the marker to 4 in one transaction, without rewriting records |
+| Format 4 | One marker read, no write |
+| Newer format than this build | Refused |
+| Pre-release 1.6 format 1 (receipt era) or 2 (slot era without epoch rows) | Refused with an explanation. Recreate the database or run the 1.5.5 migration again. |
 
-Commits dedupe by the caller's queue position, not the operation identity. A
-slotted commit names one of its writer's queue slots (below 65,536) and a
-sequence that grows with every lease. The `slots` table keeps one row per
-(writer, slot): the last evaluated sequence, its candidate fingerprint (the
-SHA-256 of the request, by the host's crypto), verdict and observation. A lower
-sequence answers STALE and an equal one replays the recorded verdict (or
-OPID_CONFLICT for a different body); neither writes anything. Every evaluated
-verdict, conflicts included, is recorded with the effects. A `DeleteRange` on
-the slot namespace deletes one writer's rows (G1). A self-fenced commit skips
-the slot row. Nothing runs after a commit: there is no receipt, horizon or
-sweep.
+Tables that belong to other applications are left untouched.
 
-Logical addresses retain complete binary namespace/key bytes. The fixed
-SHA-256 locator indexes point operations, which validate the complete address
-and refuse collisions. A second B-tree index covers the namespace and the first 1,024 bytes of the
-key. Scans and range deletes use that index and check the complete prefix.
-Scans order results by the full raw key, including bytes beyond position 1,024,
-and use exclusive continuation keys. Generations are exact eight-byte little-endian unsigned integers. Slot
-sequences and observations are stored as `int8`; a sequence above `i64::MAX` is
-refused before any read.
+### Rollout and rollback
+
+1. Drain and stop every older store process before upgrading. A newer-format check cannot fence a process that is already open.
+2. Reopen every node with this build.
+
+The published v1.0.6 plugin used by Busbar 1.5.5 has no newer-format check. Do not reconnect older binaries to an upgraded database, and do not run store writers of mixed versions. To roll back, you need a pre-upgrade backup and the matching older build. Reopening the upgraded database with an older binary is not a rollback.
 
 ### The 1.5.5 data step
 
-`open` converts a busbar 1.5.5 store in place, in one transaction under the
-advisory key 1.5.5's own migrate took (so a 1.5.5 booting beside it waits): the
-live-writer check, the recoverable-credentials gate (`h.migrate_admit`, asked
-before the first data, DDL or marker write), the native DDL, the core-kind 1.5.5
-tables (`credentials`, `store_revision`, `denylist`, `audit_log`) copied to their
-R0 records and the remaining legacy tables (`keys`, `usage_ledger`,
-`usage_windows`, `usage_metering`) copied cell for cell, with no meaning
-attached, as opaque legacy rows (table, then cells) into the import namespace,
-each legacy table headed by one row naming its role, its key cells and every
-column (core's migration reads the rows by name and gives them their meaning),
-`busbar_schema` renamed without copying, the both-directions verify, the renames
-of the 1.5.5 tables to `busbar155_*` and a stub that makes 1.5.5's own open fail. A format-4
-store costs one marker read and no write. The settings bag keeps exactly `url`;
-any other key is dropped, reported once, and the canonical bag is stated back.
+On every load path, `open` converts a Busbar 1.5.5 store in place, keyed on the store's own marker. Everything happens in one `READ COMMITTED` transaction with `synchronous_commit = on`, in this order:
+
+1. **Advisory lock.** Takes the advisory key that 1.5.5's own migrate used. A 1.5.5 node booting alongside waits, and so does a peer's data step.
+2. **Checks and locks before writing.** Checks for live 1.5.5 writers. Takes exclusive locks on the nine legacy relations with a 10-second lock timeout: `credentials`, `store_revision`, `denylist`, `audit_log`, `keys`, `usage_ledger`, `usage_windows`, `usage_metering` and `busbar_schema`.
+3. **Credentials gate.** Asks the recoverable-credentials gate (`h.migrate_admit`) before writing any data, DDL or marker.
+4. **Native tables.** Creates the native DDL.
+5. **Core-kind tables.** Copies `credentials`, `store_revision`, `denylist` and `audit_log` to their R0 records.
+6. **Other legacy tables.** Copies `keys`, `usage_ledger`, `usage_windows` and `usage_metering` cell for cell, without interpreting them, as opaque legacy rows (table, then cells) in the import namespace.
+   - Each legacy table starts with one row that names its role, its key cells and every column.
+   - Core's migration reads these rows by name and assigns their meaning.
+7. **Verification.** Verifies the copy in both directions.
+8. **Import summary.** Writes the import summary.
+9. **Renames.** Renames the 1.5.5 tables to `busbar155_*`. `busbar_schema` is renamed without being copied.
+10. **Stub.** Installs a stub that makes 1.5.5's own open fail.
+11. **Final check and commit.** Checks for live writers again, then commits.
+
+<details>
+<summary>Differences from Busbar 1.5.5</summary>
+
+- **Diagnostic redaction.** Server diagnostics redact passwords throughout the connection and escape control characters.
+- **Diagnostic length.** Diagnostics keep at most 4,096 source characters before escaping, plus a truncation suffix when needed. Escaping can make the final rendered text longer.
+- **Message size limits.**
+  - Before authentication, every message is limited to 30,000 bytes.
+  - After authentication:
+
+    | Message type | Limit |
+    |---|---|
+    | `DataRow` | 32 MiB |
+    | `ErrorResponse`, `NoticeResponse`, `NotificationResponse`, `CopyData`, `RowDescription` | 1 MiB |
+    | `ParameterDescription` | 262,146 bytes |
+    | Other control messages | 30,000 bytes |
+
+- **SCRAM iteration counts.** Valid legacy iteration counts from 1 through 100,000 are still accepted. Zero and counts with leading zeros are now refused as malformed RFC 5802 `posit-number` syntax. The former native parser accepted them and treated zero as one iteration.
+- **Password preparation.** Passwords are prepared with RFC 4013's Unicode 3.2 profile. If preparation fails or produces an empty password, the original bytes are used.
+  - This differs from the former driver's modern Unicode normalization. For example, U+1D2C now falls back to its original bytes instead of normalizing to `A`. A password made only of U+00AD keeps its original bytes instead of becoming empty.
+  - These edge cases can change the SCRAM proof for passwords provisioned under the former normalization.
+- **Socket options.** Socket tuning and `load_balance_hosts=random` are no longer applied, as described in [Review connection settings first](#review-connection-settings-first).
+- **Settings bag.** The bag keeps exactly `url`. Any other key is dropped, reported once, and the canonical bag is returned.
+
+</details>
+
+## Building & Testing
+
+The repository is a Cargo workspace of two crates:
+
+- `store-postgres/` (`busbar-store-postgres`) contains all the SQL, schema and wire logic. It also carries the store's `PLUGIN` header, generated by `typed_plugin!`. A custom Busbar build can link this rlib statically and register `PLUGIN` as a row, so the build exports no symbol.
+- `store-postgres-plugin/` (`busbar-store-postgres-plugin`) is the thin `cdylib` wrapper. It re-exports the logic crate and, behind the `dropped-in` feature, exports the header as the single C symbol `busbar_plugin` through `export!`.
+
+Both crates forbid `unsafe`. The only Busbar dependency is `busbar-plugin-sdk`, a pinned Git dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar). Building requires a Rust toolchain ([rustup](https://rustup.rs)). The pinned version is in [`rust-toolchain.toml`](rust-toolchain.toml).
+
+Build the drop-in image, the release library with no dev units:
+
+```sh
+cargo build --release -p busbar-store-postgres-plugin --features dropped-in
+```
+
+This produces `target/release/libbusbar_store_postgres_plugin.so` (Linux), `libbusbar_store_postgres_plugin.dylib` (macOS) or `busbar_store_postgres_plugin.dll` (Windows).
+
+The workspace suite includes tests that load the built image, so build the image first and point `BUSBAR_PLUGIN_CDYLIB` at it. The suite also needs a PostgreSQL server in `BUSBAR_TEST_POSTGRES_URL`:
+
+```sh
+cargo build --release -p busbar-store-postgres-plugin --features dropped-in
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_store_postgres_plugin.so" \
+BUSBAR_TEST_POSTGRES_URL="postgres://busbar:busbar@127.0.0.1:5432/busbar" \
+cargo test --workspace
+```
+
+The cluster test links the plugin crate directly, so it needs no image path. Its harness appends `sslmode=disable` to the URL, so this test runs over local plaintext and does not exercise TLS:
+
+```sh
+BUSBAR_TEST_POSTGRES_URL="postgres://busbar:busbar@127.0.0.1:5432/busbar" \
+cargo test -p busbar-store-postgres-plugin --test rc1_cluster
+```
+
+Test layout:
+
+| Location | Contents |
+|---|---|
+| `store-postgres/src` | Host-free unit tests: DSN and credential capture, SCRAM framing, the receive buffer, request decoding, metadata and statement parameters |
+| `store-postgres/tests/` | Policy tests: `no_abi_names.rs`, `unsafe_forbid_policy.rs`, `pin_project_lite_policy.rs` |
+| `store-postgres-plugin/tests/` | Scripted host tests: `rc1_promises.rs`, `wire_golden.rs`, `crypto_seam.rs`, `rc1_cluster.rs`, `r2_audit.rs` |
+| [`testing/conformance/cases.toml`](testing/conformance/cases.toml) | Conformance cases |
+| [`testing/native/`](testing/native/postgres-init.sh) | Scripts that initialize and verify a native PostgreSQL instance |
+
+The suites that drive a real PostgreSQL server (the store suite, C-STORE-COMMIT and C-POOL-STATE (b)) need a live database. [ASSERTION-MIGRATION.md](ASSERTION-MIGRATION.md) records which assertions moved and why. Read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing, and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report security issues through [SECURITY.md](SECURITY.md), not through public issues.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
