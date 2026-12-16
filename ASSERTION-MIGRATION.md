@@ -37,7 +37,7 @@ migration/restore qualification passed; those still require exact coordinator-ow
 | Test | What it holds |
 |---|---|
 | `tests/requests_tests.rs` | the decode of a read, a scan page and a commit (slot validation N1, G1, G2 through the SDK's `decode_commit`), `prelude_order` lock sets (N12), the time guard interval. |
-| `tests/native_tests.rs` | the metadata the store writes and judges (version 4, earlier versions decode so open refuses them by name, M4), `info` facts, failure to `Fail` class mapping, statement parameter counts, slot-row replay and judgement. |
+| `tests/native_tests.rs` | the metadata the store writes and judges (version 4, earlier versions decode so open refuses them by name, M4), `info` facts, failure to `Fail` class mapping (a server error keeps its SQLSTATE; a refused role or grant, a read-only standby and a full server are not "unavailable"), statement parameter counts, the scan page's row-by-row walk (its row and byte stop runs against a live server in QA), slot-row replay and judgement. |
 | `cells.rs`, `wire.rs`, `secure.rs` unit tests | the R0 cell codec read back by the SDK's `Records`; the per-instance kept-session LRU (C-POOL-STATE rules (b), (e)); the wiping text and bytes. |
 | `store-postgres-plugin/tests/conformance.rs` | `suites::migrate` refusal cases that need no server (no url, a non-text url, a blank url, not a connection string, `prefer`/`allow`, no user). |
 | `store-postgres-plugin/tests/abi_scan.rs` | R131 (from STH-P, unchanged). |
