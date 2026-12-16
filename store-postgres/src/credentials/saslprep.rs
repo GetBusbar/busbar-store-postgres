@@ -48,17 +48,7 @@ pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {
     }
 
     // Canonical ordering.
-    for i in 1..chars.len() {
-        let class = canonical_combining_class(chars.get(i));
-        if class == 0 {
-            continue;
-        }
-        let mut j = i;
-        while j > 0 && canonical_combining_class(chars.get(j - 1)) > class {
-            chars.swap(j - 1, j);
-            j -= 1;
-        }
-    }
+    canonical_order(&mut chars)?;
 
     // Canonical composition, in place.
     let mut starter = None;
@@ -111,6 +101,107 @@ pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {
     Some(out)
 }
 
+/// Short non-starter runs stay in place with bounded work; longer out-of-order runs switch to a
+/// linear-time stable counting sort over the 256 Unicode canonical combining classes.
+const SMALL_COMBINING_RUN: usize = 16;
+
+/// Stable Unicode canonical ordering over each contiguous run of non-starters (`ccc > 0`), with
+/// every intermediate held in wiping custody.
+fn canonical_order(chars: &mut Chars) -> Option<()> {
+    let len = chars.len();
+    let mut i = 0;
+    while i < len {
+        let first_class = canonical_combining_class(chars.get(i));
+        if first_class == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut prev_class = first_class;
+        let mut ordered = true;
+        i += 1;
+        while i < len {
+            let class = canonical_combining_class(chars.get(i));
+            if class == 0 {
+                break;
+            }
+            if class < prev_class {
+                ordered = false;
+            }
+            prev_class = class;
+            i += 1;
+        }
+        if ordered {
+            continue;
+        }
+        let end = i;
+        let run_len = end - start;
+        if run_len <= SMALL_COMBINING_RUN {
+            for k in (start + 1)..end {
+                let class = canonical_combining_class(chars.get(k));
+                let mut j = k;
+                while j > start && canonical_combining_class(chars.get(j - 1)) > class {
+                    chars.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        } else {
+            let mut counts = Counts::new()?;
+            for idx in start..end {
+                let class = canonical_combining_class(chars.get(idx));
+                counts.set(class, counts.get(class) + 1);
+            }
+            let mut offset = 0_usize;
+            for class in 0..=u8::MAX {
+                let count = counts.get(class);
+                counts.set(class, offset);
+                offset += count;
+            }
+            let mut scratch = Chars::zeroed(run_len)?;
+            for idx in start..end {
+                let c = chars.get(idx);
+                let class = canonical_combining_class(c);
+                let dst = counts.get(class);
+                counts.set(class, dst + 1);
+                scratch.set(dst, c);
+            }
+            for offset in 0..run_len {
+                chars.set(start + offset, scratch.get(offset));
+            }
+        }
+    }
+    Some(())
+}
+
+/// 256 combining-class counters and prefix offsets in wiping custody.
+struct Counts(SecureVec);
+
+impl Counts {
+    const BUCKETS: usize = 256;
+    const WIDTH: usize = std::mem::size_of::<usize>();
+
+    fn new() -> Option<Self> {
+        let mut buf = SecureVec::with_capacity(Self::BUCKETS * Self::WIDTH).ok()?;
+        let zero = 0_usize.to_le_bytes();
+        for _ in 0..Self::BUCKETS {
+            buf.extend(&zero).ok()?;
+        }
+        Some(Self(buf))
+    }
+
+    fn get(&self, class: u8) -> usize {
+        let at = usize::from(class) * Self::WIDTH;
+        let mut raw = [0; Self::WIDTH];
+        raw.copy_from_slice(&self.0[at..at + Self::WIDTH]);
+        usize::from_le_bytes(raw)
+    }
+
+    fn set(&mut self, class: u8, value: usize) {
+        let at = usize::from(class) * Self::WIDTH;
+        self.0[at..at + Self::WIDTH].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
 /// Code points as 4-byte little-endian scalars in byte custody.
 struct Chars(SecureVec);
 
@@ -121,6 +212,15 @@ impl Chars {
     fn with_capacity(n: usize) -> Option<Self> {
         let bytes = n.checked_mul(Self::WIDTH)?;
         SecureVec::with_capacity(bytes).ok().map(Self)
+    }
+
+    /// `n` zeroed scalar slots up front, in wiping custody.
+    fn zeroed(n: usize) -> Option<Self> {
+        let mut chars = Self::with_capacity(n)?;
+        for _ in 0..n {
+            chars.push('\0').ok()?;
+        }
+        Some(chars)
     }
 
     fn len(&self) -> usize {
@@ -248,10 +348,62 @@ mod tests {
         let input = format!("A{}\u{0300}", "\u{0315}".repeat(64));
         let expected = format!("\u{00c0}{}", "\u{0315}".repeat(64));
         assert_eq!(password(input.as_bytes()).unwrap().as_str(), expected);
-        let expansion = "\u{2168}".repeat(64);
+
+        // U+33C2 ("a.m.") is 3 UTF-8 bytes and NFKC-decomposes into 4 scalars, so repeating it
+        // exceeds the initial `Chars::with_capacity(text.len())` scalar budget (256 > 192) and
+        // exercises `SecureVec` copy-and-wipe growth.
+        let expansion = "\u{33c2}".repeat(64);
+        let expected_expansion = "a.m.".repeat(64);
+        assert!(
+            expected_expansion.chars().count() > expansion.len(),
+            "expansion fixture must exceed initial scalar capacity"
+        );
+        let mut chars = Chars::with_capacity(expansion.len()).expect("initial allocation");
+        let initial_cap = chars.0.capacity();
+        for c in expansion.chars() {
+            decompose_compatible(c, |d| chars.push(d).expect("growth"));
+        }
+        assert!(
+            chars.0.capacity() > initial_cap,
+            "Chars buffer must grow past initial capacity"
+        );
         assert_eq!(
             password(expansion.as_bytes()).unwrap().as_str(),
-            "IX".repeat(64)
+            expected_expansion
+        );
+    }
+
+    #[test]
+    fn canonical_ordering_is_stable_and_linear_on_long_combining_runs() {
+        // Mixed combining marks spanning multiple classes with repeated distinct marks inside the
+        // same class: class 202 (0328, 0327), class 220 (0317, 0316), class 230 (0302, 0300, 0301),
+        // class 232 (0315, 031a). Relative order within each class must be preserved.
+        let unit = "\u{0315}\u{031a}\u{0302}\u{0300}\u{0317}\u{0328}\u{0301}\u{0316}\u{0327}";
+        let reps = 200;
+        let input = format!("X{}", unit.repeat(reps));
+        let expected = format!(
+            "X{}{}{}{}",
+            "\u{0328}\u{0327}".repeat(reps),
+            "\u{0317}\u{0316}".repeat(reps),
+            "\u{0302}\u{0300}\u{0301}".repeat(reps),
+            "\u{0315}\u{031a}".repeat(reps),
+        );
+        assert_eq!(password(input.as_bytes()).unwrap().as_str(), expected);
+
+        // Leading non-starter run (no starter at index 0) exceeding SMALL_COMBINING_RUN.
+        let leading = format!("{}\u{0300}", "\u{0315}".repeat(32));
+        let expected_leading = format!("\u{0300}{}", "\u{0315}".repeat(32));
+        assert_eq!(
+            password(leading.as_bytes()).unwrap().as_str(),
+            expected_leading
+        );
+
+        // Long reverse-ordered combining run followed by canonical composition onto the starter.
+        let pathological = format!("A{}\u{0300}", "\u{0315}".repeat(4096));
+        let expected_pathological = format!("\u{00c0}{}", "\u{0315}".repeat(4096));
+        assert_eq!(
+            password(pathological.as_bytes()).unwrap().as_str(),
+            expected_pathological
         );
     }
 
