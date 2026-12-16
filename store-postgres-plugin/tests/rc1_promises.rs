@@ -52,7 +52,8 @@ mod det {
         DRAWS.set(0);
     }
 
-    fn mix(alg: u32, key: &[u8], data: &[u8], out: &mut [u8]) {
+    /// Every digest, MAC and key derivation this host answers: a stable mix of the algorithm, key and data.
+    pub fn mix(alg: u32, key: &[u8], data: &[u8], out: &mut [u8]) {
         for (lane, chunk) in out.chunks_mut(8).enumerate() {
             let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ lane as u64;
             for byte in alg
@@ -136,13 +137,28 @@ enum Auth {
     Md5,
     /// AuthenticationSASL offering SCRAM-SHA-256.
     Scram,
+    /// SCRAM-SHA-256 that admits the role: SASLFinal with the server signature a server knowing [`PASSWORD`]
+    /// sends, then AuthenticationOk.
+    ScramProven,
+    /// SCRAM-SHA-256 from an endpoint that does not know [`PASSWORD`]: SASLFinal with a well-formed 44-character
+    /// `v=` one bit off the right signature, then AuthenticationOk.
+    ScramForged,
+}
+
+impl Auth {
+    fn is_scram(self) -> bool {
+        matches!(self, Auth::Scram | Auth::ScramProven | Auth::ScramForged)
+    }
 }
 
 /// One Postgres server behind core's connection Needs. It answers the startup with its `Auth` request, a password
-/// message with a 28P01 refusal (SCRAM: the first with its server-first, the second with the refusal), and every
-/// statement after authentication with a 42501 error and ReadyForQuery. It keeps every message the store sent.
+/// message with a 28P01 refusal (SCRAM: the first with its server-first, the second with the refusal, or with
+/// SASLFinal for `ScramProven` and `ScramForged`), and every statement after authentication with a 42501 error and
+/// ReadyForQuery. It keeps every message the store sent.
 struct Server {
     auth: Auth,
+    /// SCRAM: `client-first-bare,server-first`, the head of the AuthMessage the server signs.
+    scram_head: String,
     inbox: Vec<u8>,
     started: bool,
     /// Every typed message the store sent after its startup message: (type byte, body).
@@ -192,10 +208,53 @@ fn ready_for_query(out: &mut Vec<u8>) {
     message(out, b'Z', b"I");
 }
 
+/// Standard base64 with padding (RFC 4648 §4).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The SCRAM-SHA-256 ServerSignature a server that knows [`PASSWORD`] computes over `auth_message`, under the
+/// deterministic host's crypto: SaltedPassword from the scripted server-first's salt (`s=QUJD`, the bytes `ABC`),
+/// ServerKey = HMAC(SaltedPassword, "Server Key"), ServerSignature = HMAC(ServerKey, AuthMessage) (RFC 5802 §3).
+fn server_signature(auth_message: &[u8]) -> [u8; 32] {
+    use busbar_plugin_sdk::host::alg;
+
+    let mut salted = [0; 32];
+    det::mix(
+        alg::PBKDF2_HMAC_SHA256,
+        PASSWORD.as_bytes(),
+        b"ABC",
+        &mut salted,
+    );
+    let mut server_key = [0; 32];
+    det::mix(alg::HMAC_SHA256, &salted, b"Server Key", &mut server_key);
+    let mut signature = [0; 32];
+    det::mix(alg::HMAC_SHA256, &server_key, auth_message, &mut signature);
+    signature
+}
+
 impl Server {
     fn new(auth: Auth) -> Self {
         Server {
             auth,
+            scram_head: String::new(),
             inbox: Vec::new(),
             started: false,
             sent: Vec::new(),
@@ -262,12 +321,14 @@ impl Server {
             }
             Auth::Cleartext => auth_request(out, 3, &[]),
             Auth::Md5 => auth_request(out, 5, &[0x01, 0x02, 0x03, 0x04]),
-            Auth::Scram => auth_request(out, 10, b"SCRAM-SHA-256\0\0"),
+            Auth::Scram | Auth::ScramProven | Auth::ScramForged => {
+                auth_request(out, 10, b"SCRAM-SHA-256\0\0");
+            }
         }
     }
 
     fn on_message(&mut self, tag: u8, body: Vec<u8>) {
-        let first_sasl = tag == b'p' && self.auth == Auth::Scram && !self.sent_a(b'p');
+        let first_sasl = tag == b'p' && self.auth.is_scram() && !self.sent_a(b'p');
         self.sent.push((tag, body));
         let out = &mut self.pending;
         match tag {
@@ -283,6 +344,25 @@ impl Server {
                 let nonce = text.split_once("r=").map(|(_, n)| n).unwrap_or_default();
                 let server_first = format!("r={nonce}rc1srv,s=QUJD,i=4096");
                 auth_request(out, 11, server_first.as_bytes());
+                let bare = text.strip_prefix("n,,").unwrap_or_default();
+                self.scram_head = format!("{bare},{server_first}");
+            }
+            b'p' if matches!(self.auth, Auth::ScramProven | Auth::ScramForged) => {
+                // SASLResponse: `c=biws,r=<nonce>,p=<proof>`; the AuthMessage ends with it, less its proof.
+                let body = String::from_utf8_lossy(&self.sent[self.sent.len() - 1].1).into_owned();
+                let without_proof = body
+                    .split_once(",p=")
+                    .map(|(head, _)| head)
+                    .unwrap_or_default();
+                let auth_message = format!("{},{without_proof}", self.scram_head);
+                let mut signature = server_signature(auth_message.as_bytes());
+                if self.auth == Auth::ScramForged {
+                    signature[0] ^= 1;
+                }
+                let server_final = format!("v={}", base64(&signature));
+                auth_request(out, 12, server_final.as_bytes());
+                auth_request(out, 0, &[]);
+                ready_for_query(out);
             }
             b'p' => error_response(
                 out,
@@ -532,4 +612,53 @@ fn promise_pg_open_failure_a_server_error_names_its_sqlstate_and_message() {
         String::from_utf8_lossy(&answer)
     );
     assert!(!contains(&answer, b"db error"), "not a bare db error");
+}
+
+/// SCRAM mutual authentication (RFC 5802 §3, the store's `ScramLink::verify`): a server whose SASLFinal carries the
+/// right ServerSignature is admitted, and the open goes on to run its data step on the connection (the scripted
+/// 42501 then ends it). This is the control for the forged case below: the same exchange, one bit apart.
+#[test]
+fn scram_a_server_proving_the_password_is_admitted() {
+    let mut server = Server::new(Auth::ScramProven);
+    let (status, answer) = open(&url(None), &mut server);
+    assert_eq!(
+        server.password_messages().len(),
+        2,
+        "SASL initial and final"
+    );
+    assert!(
+        server.sent_a(b'P'),
+        "past authentication: the data step's first statement was sent"
+    );
+    assert_eq!(status.0, Status::FAILED.0, "the scripted data step error");
+    assert!(
+        contains(&answer, DATA_STEP_ERROR.0.as_bytes()),
+        "the open ended at the data step: {}",
+        String::from_utf8_lossy(&answer)
+    );
+}
+
+/// SCRAM mutual authentication: an endpoint that does not know the password sends a well-formed 44-character `v=`
+/// that is not the ServerSignature, then AuthenticationOk. The store refuses it ("SCRAM verification error"): the
+/// open fails before any statement runs, so an impersonating server is never treated as authenticated.
+#[test]
+fn scram_a_forged_server_signature_is_refused_before_any_statement() {
+    let mut server = Server::new(Auth::ScramForged);
+    let (status, answer) = open(&url(None), &mut server);
+    assert_eq!(
+        server.password_messages().len(),
+        2,
+        "SASL initial and final"
+    );
+    assert!(
+        !server.sent_a(b'P') && !server.sent_a(b'Q'),
+        "no statement after a forged server signature: {:?}",
+        server.sent
+    );
+    assert_eq!(status.0, Status::FAILED.0, "the open failed");
+    assert!(
+        !contains(&answer, DATA_STEP_ERROR.0.as_bytes()),
+        "the open never reached the data step: {}",
+        String::from_utf8_lossy(&answer)
+    );
 }

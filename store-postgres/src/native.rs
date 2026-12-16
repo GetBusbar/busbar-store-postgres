@@ -64,6 +64,65 @@ pub(crate) enum Failure {
     Overloaded,
     /// The dataset is of another physical version (M4): refused, nothing written.
     Version(&'static str),
+    /// The server answered a statement with an `ErrorResponse` naming this SQLSTATE: the statement and its
+    /// transaction did not apply. The code is kept so the operator can tell a permanent server refusal (a
+    /// read-only standby, a revoked grant, a full disk) from a lost connection.
+    Server(SqlCode),
+}
+
+/// A server failure's SQLSTATE: the five ASCII characters `pgwire` checks before it keeps an
+/// `ErrorResponse`. It is never server text, so a failure may carry it to the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SqlCode([u8; 5]);
+
+impl SqlCode {
+    /// The SQLSTATE of a server failure; `None` for any other driver error.
+    fn of(e: &crate::pgwire::Error) -> Option<Self> {
+        let code: [u8; 5] = e.code()?.code().as_bytes().try_into().ok()?;
+        Some(Self(code))
+    }
+
+    /// The five characters.
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("?????")
+    }
+}
+
+/// The Fail an `ErrorResponse` maps to, by its SQLSTATE class. A server that refuses the store's role
+/// (28: invalid authorization; 42501: insufficient privilege), refuses a write in its current state (25: an
+/// invalid transaction state, e.g. 25006 on a read-only standby) or is out of resources (53: disk, memory,
+/// connections) answers the same on every retry, so none of them is reported as a lost connection. Every
+/// other class (a serialization failure, a lock timeout, an administrator's shutdown) stays unavailable,
+/// with its SQLSTATE named.
+#[cold]
+#[inline(never)]
+fn server_fail(code: SqlCode) -> Fail {
+    let text = code.as_str();
+    match code.0 {
+        [b'2', b'8', ..] | [b'4', b'2', b'5', b'0', b'1'] => Fail::refused_format(
+            refused::R_DENIED,
+            format_args!("postgres denied the store's role (SQLSTATE {text})"),
+        ),
+        [b'2', b'5', ..] => Fail::refused_format(
+            refused::R_CONFLICT,
+            format_args!(
+                "postgres refused the transaction in its current state, e.g. a read-only \
+                 standby (SQLSTATE {text})"
+            ),
+        ),
+        [b'5', b'3', ..] => Fail::failed_because(
+            failed::F_UPSTREAM,
+            crate::cold::rendered(&format_args!(
+                "postgres is out of resources (SQLSTATE {text})"
+            )),
+        ),
+        _ => Fail::failed_because(
+            failed::F_UNAVAILABLE,
+            crate::cold::rendered(&format_args!(
+                "postgres connection unavailable (SQLSTATE {text})"
+            )),
+        ),
+    }
 }
 
 impl From<Failure> for Fail {
@@ -79,12 +138,15 @@ impl From<Failure> for Fail {
             ),
             Failure::Overloaded => Fail::failed(failed::F_LIMIT),
             Failure::Version(text) => Fail::refused_because(refused::R_VERSION, text),
+            Failure::Server(code) => server_fail(code),
         }
     }
 }
 
-fn db(_: crate::pgwire::Error) -> Failure {
-    Failure::Unavailable
+/// A driver error: a server's `ErrorResponse` keeps its SQLSTATE ([`Failure::Server`]); a lost
+/// connection, or an answer this store cannot read, is unavailable.
+fn db(e: crate::pgwire::Error) -> Failure {
+    SqlCode::of(&e).map_or(Failure::Unavailable, Failure::Server)
 }
 
 fn exact<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Failure> {
@@ -295,23 +357,35 @@ const RECORD: &str = "UPDATE busbar_persistence_v4.slots SET seq=$3,fp=$4,verdic
 const CLOSE_SLOTS: &str = "DELETE FROM busbar_persistence_v4.slots WHERE writer=$1";
 // A page starts at the head of the key it continues after ($2, else the prefix's) and reads the
 // index in order; ordering by head then key is key order, and a head is its whole key up to 1024 bytes.
-// Limit candidates before computing byte totals. Keep one masked sentinel for either bound;
-// no rejected key or value reaches the client's buffered result.
-const SCAN: &str = "SELECT CASE WHEN fits THEN key END, CASE WHEN fits THEN value END FROM (
-    SELECT key,value, position<$7 AND total<=$8::text::numeric AS fits, total-size AS previous
-    FROM (
-        SELECT key,value, row_number() OVER ordered AS position,
-            sum(size) OVER ordered AS total, size
-        FROM (
-            SELECT key,value, octet_length(key)::bigint+octet_length(value)::bigint AS size
-            FROM busbar_persistence_v4.records
-            WHERE namespace=$1 AND substr(key, 1, 1024)>=$2 AND substr(key, 1, 1024)<=$3
-                AND substring(key FROM 1 FOR octet_length($4::bytea))=$4 AND ($5::bool=false OR key>$6)
-            ORDER BY substr(key, 1, 1024), key LIMIT $7
-        ) candidates
-        WINDOW ordered AS (ORDER BY substr(key, 1, 1024), key ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
-    ) totals
-) page WHERE previous<=$8::text::numeric ORDER BY substr(key, 1, 1024), key";
+// The page walks the index one row at a time (each step one index probe, `LIMIT 1`), carrying the
+// row's position and its running key and value bytes, and takes the next row only while the row it
+// is on fits both bounds (fewer than $7 rows, at most $8 bytes). So the server visits the rows the
+// page returns plus one, never every candidate up to the row bound, and the namespace's shared lock
+// is held that long. The one row past either bound is the masked sentinel; no rejected key or value
+// reaches the client's buffered result.
+const SCAN: &str = "WITH RECURSIVE walk(key, value, position, total) AS ((
+        SELECT key, value, 1::bigint,
+            (octet_length(key)::bigint+octet_length(value)::bigint)::numeric
+        FROM busbar_persistence_v4.records
+        WHERE namespace=$1 AND substr(key, 1, 1024)>=$2 AND substr(key, 1, 1024)<=$3
+            AND substring(key FROM 1 FOR octet_length($4::bytea))=$4 AND ($5::bool=false OR key>$6)
+        ORDER BY substr(key, 1, 1024), key LIMIT 1
+    ) UNION ALL
+        SELECT step.key, step.value, w.position+1,
+            w.total+(octet_length(step.key)::bigint+octet_length(step.value)::bigint)
+        FROM walk w CROSS JOIN LATERAL (
+            SELECT r.key, r.value FROM busbar_persistence_v4.records r
+            WHERE r.namespace=$1 AND substr(r.key, 1, 1024)>=substr(w.key, 1, 1024)
+                AND substr(r.key, 1, 1024)<=$3
+                AND substring(r.key FROM 1 FOR octet_length($4::bytea))=$4
+                AND (substr(r.key, 1, 1024), r.key)>(substr(w.key, 1, 1024), w.key)
+            ORDER BY substr(r.key, 1, 1024), r.key LIMIT 1
+        ) step
+        WHERE w.position<$7 AND w.total<=$8::text::numeric
+)
+SELECT CASE WHEN fits THEN key END, CASE WHEN fits THEN value END FROM (
+    SELECT key, value, position, position<$7 AND total<=$8::text::numeric AS fits FROM walk
+) page ORDER BY position";
 const COMMIT: &str = "COMMIT";
 
 /// The part of a key stored in the scan index.

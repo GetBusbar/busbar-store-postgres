@@ -49,11 +49,14 @@ fn config_fail(text: String) -> Fail {
 }
 
 /// A connect failure: the policy's own text (BUSBAR-3142) is the operator's to read; everything else is
-/// the fixed words (no server text, no settings value).
-fn connect_fail(text: String) -> Fail {
+/// the fixed words (no server text, no settings value) in the Fail, and the cause (each endpoint's
+/// SQLSTATE or transport error, its password redacted, its control characters escaped, bounded) in the
+/// host's log at WARN, so a refused role or a full server is not only "unavailable".
+fn connect_fail(cx: Ctx<'static>, text: String) -> Fail {
     if text.contains("BUSBAR-3142") {
         Fail::refused_because(refused::R_CONFIG, text)
     } else {
+        cx.services().log(level::WARN, &text);
         Fail::failed_because(failed::F_UNAVAILABLE, "postgres connection unavailable")
     }
 }
@@ -63,7 +66,7 @@ impl PostgresStore {
     async fn session(&self, cx: Ctx<'static>) -> Result<Session, Fail> {
         Session::open(cx, self.store.shared())
             .await
-            .map_err(connect_fail)
+            .map_err(|text| connect_fail(cx, text))
     }
 
     fn info_of(&self) -> Result<Info, Fail> {
@@ -97,7 +100,7 @@ impl Plugin for PostgresStore {
     async fn opened(self, cx: Ctx<'static>) -> Result<Self, Fail> {
         let mut s = Session::open(cx, self.store.shared())
             .await
-            .map_err(connect_fail)?;
+            .map_err(|text| connect_fail(cx, text))?;
         let admitted = async {
             // The 1.5.5 data step: a current store returns at once; a 1.5.5 or empty one is migrated or
             // created, bound to its schema, before the admission.
