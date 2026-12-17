@@ -48,17 +48,29 @@ fn config_fail(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
-/// A connect failure: the policy's own text (BUSBAR-3142) is the operator's to read; everything else is
-/// the fixed words (no server text, no settings value) in the Fail, and the cause (each endpoint's
-/// SQLSTATE or transport error, its password redacted, its control characters escaped, bounded) in the
-/// host's log at WARN, so a refused role or a full server is not only "unavailable".
-fn connect_fail(cx: Ctx<'static>, text: String) -> Fail {
-    if text.contains("BUSBAR-3142") {
-        Fail::refused_because(refused::R_CONFIG, text)
+/// A connect failure: a transport-policy refusal on every endpoint (BUSBAR-3142, known by its kind,
+/// never by its text) is the store's own text, the operator's to read; everything else is the fixed
+/// words (no server text, no settings value) in the Fail, and the cause (each endpoint's SQLSTATE or
+/// transport error, its password redacted, its control characters escaped, bounded) in the host's log
+/// at WARN, so a refused role or a full server is not only "unavailable".
+fn connect_fail(cx: Ctx<'static>, fail: crate::ConnectFail) -> Fail {
+    if fail.policy {
+        Fail::refused_because(refused::R_CONFIG, fail.text)
     } else {
-        cx.services().log(level::WARN, &text);
+        cx.services().log(level::WARN, &fail.text);
         Fail::failed_because(failed::F_UNAVAILABLE, "postgres connection unavailable")
     }
+}
+
+/// The report line for one dropped settings key. The key is the bag's, decoded from JSON escapes, so
+/// its control characters are escaped (and its length bounded) as every other operator-log text is:
+/// a key cannot write terminal escapes or forged lines into the operator's log.
+pub(crate) fn dropped_line(key: &str) -> String {
+    format!(
+        "removed settings `{}`: busbar 1.5.5's postgres store read only `url`, so this key never \
+         had an effect",
+        crate::escape_and_bound_error(key)
+    )
 }
 
 impl PostgresStore {
@@ -66,7 +78,7 @@ impl PostgresStore {
     async fn session(&self, cx: Ctx<'static>) -> Result<Session, Fail> {
         Session::open(cx, self.store.shared())
             .await
-            .map_err(|text| connect_fail(cx, text))
+            .map_err(|fail| connect_fail(cx, fail))
     }
 
     fn info_of(&self) -> Result<Info, Fail> {
@@ -82,13 +94,7 @@ impl Plugin for PostgresStore {
     fn open(cx: Ctx<'static>, config: &[u8]) -> Result<Self, Fail> {
         let parsed = settings::parse(config).map_err(config_fail)?;
         for key in &parsed.dropped {
-            cx.services().log(
-                level::WARN,
-                &format!(
-                    "removed settings `{key}`: busbar 1.5.5's postgres store read only `url`, so \
-                     this key never had an effect"
-                ),
-            );
+            cx.services().log(level::WARN, &dropped_line(key));
         }
         Ok(PostgresStore {
             store: parsed.store,
@@ -100,7 +106,7 @@ impl Plugin for PostgresStore {
     async fn opened(self, cx: Ctx<'static>) -> Result<Self, Fail> {
         let mut s = Session::open(cx, self.store.shared())
             .await
-            .map_err(|text| connect_fail(cx, text))?;
+            .map_err(|fail| connect_fail(cx, fail))?;
         let admitted = async {
             // The 1.5.5 data step: a current store returns at once; a 1.5.5 or empty one is migrated or
             // created, bound to its schema, before the admission.

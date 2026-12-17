@@ -24,7 +24,7 @@
 
 use crate::cells::{self, table, Cell, IMPORT_NS};
 use crate::native::{metadata, PHYSICAL_VERSION, UNINDEXED_VERSION};
-use crate::pgwire::{Client, Error as PgError, Param};
+use crate::pgwire::{Client, Error as PgError, Param, APPLICATION_NAME};
 use crate::secure::{SecureString, SecureVec};
 use crate::Session;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
@@ -41,9 +41,14 @@ use std::fmt::Write as _;
 const MIGRATE_KEY: i64 = 0x6275_7362_6172_5f70;
 /// Rows per keyset page and per IMPORT insert.
 const PAGE: usize = 500;
-/// Start either schema migration with durable writes and a fresh snapshot per statement.
+/// Start either schema migration with durable writes, a fresh snapshot per statement, and the same
+/// bounds every op's transaction has (`pgwire::begin_sql`), whatever the server's or the role's
+/// defaults: a relation lock waited for past 30 s (the format-3 index on the live records table, the
+/// catalog, the native DDL) stops the step with nothing written, instead of hanging the open and
+/// queueing the fleet's commits behind it. [`take_key`] alone waits for its key without that bound.
 const MIGRATION_BEGIN: &str =
-    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit = on";
+    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; \
+    SET LOCAL idle_in_transaction_session_timeout = '60s'; SET LOCAL synchronous_commit = on";
 /// The nine relations of a 1.5.5 (store-postgres v1.0.6) store, each with the columns read here.
 const RELATIONS: [(&str, &str); 9] = [
     ("audit_log", "seq ts action resource outcome principal prev_hash hash"),
@@ -77,8 +82,12 @@ enum Stop {
     Db(PgError),
     /// A refusal, its text starting with the precise word (§4).
     Refuse(String),
-    /// The `LOCK` (or a rename) of the 1.5.5 relations waited past `lock_timeout`.
+    /// A lock wait past `lock_timeout` anywhere but the 1.5.5 relations' own `LOCK` and renames:
+    /// another session held what the step needed (retryable).
     Locked,
+    /// The `LOCK` (or a rename) of the 1.5.5 relations waited past `lock_timeout`: a 1.5.5 session
+    /// holds them (the LIVE_WRITER refusal naming the holders).
+    LegacyLocked,
     /// The store changed while the step waited for the key: detect again.
     Raced,
     /// The host answered a refusal or a failure of its own (the recoverable gate, the crypto): returned
@@ -93,6 +102,14 @@ impl From<PgError> for Stop {
         } else {
             Self::Db(e)
         }
+    }
+}
+
+/// A failure of the 1.5.5 relations' own `LOCK` or renames: its lock wait is [`Stop::LegacyLocked`].
+fn legacy_locked(e: PgError) -> Stop {
+    match Stop::from(e) {
+        Stop::Locked => Stop::LegacyLocked,
+        other => other,
     }
 }
 
@@ -130,30 +147,35 @@ pub(crate) async fn data(s: &mut Session, h: Ctx<'static>) -> Result<(), Fail> {
             break;
         }
     }
-    match answer {
-        Ok(()) => Ok(()),
-        Err(Stop::Refuse(text)) => Err(fail_of(text)),
-        Err(Stop::Host(fail)) => Err(fail),
-        // A lock wait past `lock_timeout` outside the 1.5.5 relations' own LOCK (the format-3 index
-        // step, the key, the detection): another session held what the step needed. Nothing was written,
-        // and the store is not damaged.
-        Err(Stop::Locked) => Err(Fail::failed_because(
+    answer.map_err(|stop| stopped(stop, &s.config))
+}
+
+/// The Fail a data step's stop stands for.
+fn stopped(stop: Stop, config: &crate::pgwire::Config) -> Fail {
+    match stop {
+        Stop::Refuse(text) => fail_of(text),
+        Stop::Host(fail) => fail,
+        // A lock wait past `lock_timeout` outside the 1.5.5 relations' own LOCK and renames (the
+        // format-3 index step, the catalog, the native DDL): another session held what the step
+        // needed. Nothing was written, and the store is not damaged. (`step` answers a lock wait on
+        // the 1.5.5 relations with the LIVE_WRITER refusal; one reaching here is retryable too.)
+        Stop::Locked | Stop::LegacyLocked => Fail::failed_because(
             failed::F_UNAVAILABLE,
             "postgres store: the data step waited past lock_timeout for a lock another session \
              holds; nothing was written; open again once that session ends",
-        )),
-        Err(Stop::Raced) => Err(fail_of(
+        ),
+        Stop::Raced => fail_of(
             "UNKNOWN: schema `busbar_persistence_v4` exists without its metadata row: a damaged \
              busbar 1.6 store; restore a backup"
                 .into(),
-        )),
-        Err(Stop::Db(e)) => Err(Fail::failed_because(
+        ),
+        Stop::Db(e) => Fail::failed_because(
             failed::F_UNAVAILABLE,
             format!(
                 "postgres store: the 1.5.5 data step failed: {}",
-                s.config.redact(crate::render_pg_error(&e))
+                config.redact(crate::render_pg_error(&e))
             ),
-        )),
+        ),
     }
 }
 
@@ -261,7 +283,7 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
         }
         Err(stop) => {
             c.batch_execute("ROLLBACK").await?;
-            if !matches!(stop, Stop::Locked) {
+            if !matches!(stop, Stop::LegacyLocked) {
                 return Err(stop);
             }
             let held = sessions(c, HOLDERS, &[&schema]).await?;
@@ -409,24 +431,30 @@ enum Arm {
     Native,
 }
 
-/// The marker-absent arm from the catalog, read-only: in S, which 1.5.5 names exist; elsewhere,
-/// any `busbar_schema`; and the native schema. Run again under the key before any write.
-async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
+/// The marker-absent arm's catalog query. `name LIKE 'literal'` would resolve its operator as
+/// `~~(name, name)`, which pg_catalog does not have, so one in any schema on the search_path would be
+/// chosen: the operator is named in pg_catalog.
+fn catalog_sql() -> String {
     let names = RELATIONS
         .iter()
         .map(|(t, _)| *t)
         .chain(LEGACY)
         .map(|t| format!("'{t}'"));
     let names = names.collect::<Vec<_>>().join(",");
-    let catalog = format!(
+    format!(
         "SELECT n.nspname::text, c.relname::text FROM pg_catalog.pg_class c JOIN \
          pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','v','m','f') \
          AND (c.relname = 'busbar_schema' OR (n.nspname = $1::text AND (c.relname IN ({names}) OR \
-         c.relname LIKE 'busbar155\\_%'))) UNION ALL SELECT nspname::text, '' FROM \
+         c.relname OPERATOR(pg_catalog.~~) 'busbar155\\_%'))) UNION ALL SELECT nspname::text, '' FROM \
          pg_catalog.pg_namespace WHERE nspname = 'busbar_persistence_v4'"
-    );
+    )
+}
+
+/// The marker-absent arm from the catalog, read-only: in S, which 1.5.5 names exist; elsewhere,
+/// any `busbar_schema`; and the native schema. Run again under the key before any write.
+async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
     let found = c
-        .query(&catalog, &[&schema])
+        .query(&catalog_sql(), &[&schema])
         .await?
         .iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
@@ -526,8 +554,14 @@ async fn columns(c: &mut Client, schema: &str) -> Result<(), Stop> {
     Ok(())
 }
 
+/// The migration key: waited for as long as the peer or 1.5.5 holding it runs (its own transaction's
+/// bounds end it), so nodes booting together each wait and re-detect instead of failing; every lock
+/// after it has the transaction's bound again.
 async fn take_key(c: &mut Client) -> Result<(), Stop> {
-    let sql = format!("SELECT pg_catalog.pg_advisory_xact_lock({MIGRATE_KEY})");
+    let sql = format!(
+        "SET LOCAL lock_timeout = 0; SELECT pg_catalog.pg_advisory_xact_lock({MIGRATE_KEY}); \
+         SET LOCAL lock_timeout = '30s'"
+    );
     Ok(c.batch_execute(&sql).await?)
 }
 
@@ -553,16 +587,17 @@ async fn create_fresh(c: &mut Client, schema: &str) -> Result<String, Stop> {
     Ok(fresh_report(schema))
 }
 
-/// Every session on this database that is not a 1.6.0 connection: not named `busbar-1.6`, and not
-/// waiting for the migration key this step holds (a 1.6.0 peer booting beside it whose url names its
-/// own `application_name`; a 1.5.5 booting beside it waits there too, has written nothing, and then
-/// meets the stub). A bigint advisory key shows in `pg_locks` as its high half (`classid`), its low
+/// Every session on this database that is not a 1.6.0 connection: not named `busbar-1.6` or
+/// `busbar-1.6:<the url's application_name>` (`$1`, [`APPLICATION_NAME`], the name every 1.6.0
+/// connection starts with), and not waiting for the migration key this step holds (a 1.6.0 peer
+/// booting beside it; a 1.5.5 booting beside it waits there too, has written nothing, and then meets
+/// the stub). A bigint advisory key shows in `pg_locks` as its high half (`classid`), its low
 /// half (`objid`) and `objsubid` 1: [`MIGRATE_KEY`] is 1651864418, 1634885488.
 const SESSIONS: &str = "SELECT a.pid, coalesce(a.usename::text, ''), coalesce(a.application_name, \
     ''), coalesce(host(a.client_addr), ''), coalesce(a.backend_start::text, '') FROM \
     pg_catalog.pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> \
     pg_catalog.pg_backend_pid() AND a.usesysid IS NOT NULL AND coalesce(a.backend_type, 'client \
-    backend') = 'client backend' AND coalesce(a.application_name, '') NOT LIKE 'busbar-1.6%' \
+    backend') = 'client backend' AND coalesce(a.application_name, '') NOT LIKE ($1::text || '%') \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid = a.pid AND l.locktype = \
     'advisory' AND NOT l.granted AND l.classid = 1651864418::oid AND l.objid = 1634885488::oid AND \
     l.objsubid = 1) ORDER BY a.pid LIMIT 16";
@@ -594,7 +629,7 @@ async fn live(c: &mut Client, db: &str, mut tries: u32) -> Result<(), Stop> {
     loop {
         c.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
             .await?;
-        let found = sessions(c, SESSIONS, &[]).await?;
+        let found = sessions(c, SESSIONS, &[&APPLICATION_NAME]).await?;
         if found.is_empty() {
             return Ok(());
         }
@@ -821,17 +856,22 @@ fn head_row_secure(
     ))
 }
 
+/// One legacy table's columns, their types and primary-key positions. `unnest(int2vector)` would be
+/// matched exactly by a function of that name in any schema on the search_path before pg_catalog's
+/// polymorphic one, so the function is named in pg_catalog.
+const LEGACY_COLUMNS: &str =
+    "SELECT a.attname::text, t.typname::text, coalesce(k.position, 0)::int8 \
+    FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = \
+    a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t \
+    ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary \
+    LEFT JOIN LATERAL pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) \
+    ON k.attnum = a.attnum AND k.position <= i.indnkeyatts \
+    WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.attisdropped \
+    ORDER BY a.attnum";
+
 /// The legacy tables in S: every 1.5.5 relation no core-kind spec reads, other than the bookkeeping. A table
 /// without a primary key has no stable row identity and is refused.
 async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
-    let sql = "SELECT a.attname::text, t.typname::text, coalesce(k.position, 0)::int8 \
-               FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = \
-               a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t \
-               ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary \
-               LEFT JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) \
-               ON k.attnum = a.attnum AND k.position <= i.indnkeyatts \
-               WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.attisdropped \
-               ORDER BY a.attnum";
     let mut out = Vec::new();
     for name in legacy_names() {
         let Some(role) = role_of(name) else {
@@ -840,7 +880,7 @@ async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
                 escaped(schema)
             ));
         };
-        let rows = c.query(sql, &[&schema, &name]).await?;
+        let rows = c.query(LEGACY_COLUMNS, &[&schema, &name]).await?;
         let mut table = Legacy {
             name,
             role,
@@ -939,6 +979,9 @@ fn locator(h: Ctx<'_>, key: &[u8]) -> Result<Vec<u8>, Stop> {
     Ok(sha256(h, &bytes)?.to_vec())
 }
 
+/// The multi-argument `unnest` here is the SQL-standard form, which PostgreSQL's parser rewrites to one
+/// `pg_catalog.unnest` per argument (so no search_path entry can capture it); qualifying the name
+/// would turn it into a call of a three-argument function that does not exist.
 const INSERT: &str = "INSERT INTO busbar_persistence_v4.records(locator, namespace, key, value) \
     SELECT l, $2::bytea, k, v FROM unnest($1::bytea[], $3::bytea[], $4::bytea[]) AS t(l, k, v)";
 
@@ -1181,7 +1224,8 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
     c.batch_execute(&format!(
         "SET LOCAL lock_timeout = '10s'; LOCK TABLE {all} IN EXCLUSIVE MODE"
     ))
-    .await?;
+    .await
+    .map_err(legacy_locked)?;
     gate(c, h, &s).await?;
     let tables = legacy(c, schema).await?;
     crate::native::create(c, schema)
@@ -1220,7 +1264,7 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
         );
     }
     ddl.push_str(&stub(&s));
-    c.batch_execute(&ddl).await?;
+    c.batch_execute(&ddl).await.map_err(legacy_locked)?;
     live(c, db, 1).await?;
     Ok(migrate_report(schema, &source, &out.rows))
 }

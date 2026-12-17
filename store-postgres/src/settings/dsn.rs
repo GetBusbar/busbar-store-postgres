@@ -7,6 +7,7 @@
 use crate::credentials::{well_formed, CredUrl, RequireAuth};
 use crate::pgwire::{
     config_err, opportunistic_refused, Config, Endpoint, Error, SessionAttrs, SslMode,
+    APPLICATION_NAME,
 };
 use percent_encoding::percent_decode_str;
 
@@ -131,7 +132,9 @@ impl Config {
                     RequireAuth::parse(&v).map_err(config_err)?;
                 }
                 "dbname" => c.dbname = Some(v),
-                "application_name" => c.application_name = Some(v),
+                "application_name" => {
+                    c.application_name = Some(format!("{APPLICATION_NAME}:{v}"));
+                }
                 "options" => c.options = Some(v),
                 "sslmode" => {
                     if std::mem::replace(&mut sslmode_seen, true) {

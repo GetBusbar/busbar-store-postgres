@@ -66,9 +66,9 @@ pub(crate) fn opportunistic_refused(mode: &str) -> Error {
 /// The failure of a TLS connect whose server answers the SSLRequest with `N` (BUSBAR-3142,
 /// TRANSPORT-SECURITY-POLICY §5): no plaintext fallback, and the line that would accept it.
 pub(crate) fn declined_tls(address: &str) -> Error {
-    tls_err(format_args!(
-        "BUSBAR-3142: the postgres server at {address} does not offer TLS, and busbar connects \
-         only over verified TLS. Turn on TLS on the server, or set sslmode=disable and add this \
+    policy_err(format_args!(
+        "error performing TLS handshake: BUSBAR-3142: the postgres server at {address} does not \
+         offer TLS, and busbar connects only over verified TLS. Turn on TLS on the server, or set sslmode=disable and add this \
          line to this instance's block: insecure_transport: {{ accept: plaintext, reason: \
          \"<why this is acceptable>\" }}"
     ))
@@ -121,6 +121,8 @@ pub struct Config {
     /// one copy, shared with every connection's client.
     pub(crate) credentials: Arc<CredUrl>,
     pub dbname: Option<String>,
+    /// What the connection names itself when the url names it: `busbar-1.6:<the url's
+    /// application_name>` (none: [`APPLICATION_NAME`]).
     pub application_name: Option<String>,
     pub options: Option<String>,
     pub ssl: SslMode,
@@ -301,6 +303,9 @@ enum Kind_ {
     Closed,
     Parse(String),
     Tls(String),
+    /// The transport policy refused the connection (BUSBAR-3142): the store's own text, which the
+    /// operator acts on in the settings, never a server's.
+    Policy(String),
     Authentication(String),
     Config(String),
     ToSql(usize, String),
@@ -346,6 +351,13 @@ impl Error {
     pub fn connect(cause: impl fmt::Display) -> Self {
         Self::new(Kind_::Connect(crate::cold::rendered(&cause)))
     }
+
+    /// The transport policy refused the connect (BUSBAR-3142) on every endpoint it tried: a settings
+    /// refusal, decided by the failure's kind and never by what any text contains.
+    #[must_use]
+    pub fn is_policy(&self) -> bool {
+        matches!(&*self.0, Kind_::Policy(_))
+    }
 }
 
 impl fmt::Display for Error {
@@ -362,6 +374,7 @@ impl fmt::Display for Error {
             Kind_::Closed => f.write_str("connection closed"),
             Kind_::Parse(c) => write!(f, "error parsing response from server: {c}"),
             Kind_::Tls(c) => write!(f, "error performing TLS handshake: {c}"),
+            Kind_::Policy(c) => f.write_str(c),
             Kind_::Authentication(c) => write!(f, "authentication error: {c}"),
             Kind_::Config(c) => write!(f, "invalid configuration: {c}"),
             Kind_::ToSql(i, c) => write!(f, "error serializing parameter {i}: {c}"),
@@ -392,6 +405,56 @@ fn io_err(e: impl fmt::Display) -> Error {
 
 fn tls_err(e: impl fmt::Display) -> Error {
     Error::new(Kind_::Tls(crate::cold::rendered(&e)))
+}
+
+/// The transport policy's refusal of one endpoint (BUSBAR-3142).
+fn policy_err(e: impl fmt::Display) -> Error {
+    Error::new(Kind_::Policy(crate::cold::rendered(&e)))
+}
+
+/// Every endpoint's failure so far, for the one error a connect answers when none connected.
+struct Failures<'a> {
+    /// The one failure so far, and the endpoint it names.
+    first: Option<(&'a Endpoint, Error)>,
+    /// Once a second endpoint fails: the refusal text naming every endpoint's cause, `; ` between
+    /// them, built in the cold module.
+    joined: Option<String>,
+    /// Every endpoint so far failed on the transport policy: only then is the connect a settings
+    /// refusal, whatever text any server sent.
+    policy: bool,
+}
+
+impl<'a> Failures<'a> {
+    fn start() -> Self {
+        Self {
+            first: None,
+            joined: None,
+            policy: true,
+        }
+    }
+
+    fn add(&mut self, endpoint: &'a Endpoint, e: Error) {
+        self.policy &= e.is_policy();
+        if self.joined.is_none() {
+            let Some((first, cause)) = self.first.take() else {
+                self.first = Some((endpoint, e));
+                return;
+            };
+            self.joined = Some(named(None, first, &cause));
+        }
+        self.joined = Some(named(self.joined.take(), endpoint, &e));
+    }
+
+    /// The connect's error: the one endpoint's own, or every endpoint's cause joined, a policy
+    /// refusal only when each of them was one.
+    fn refusal(self) -> Error {
+        match (self.joined, self.first) {
+            (Some(joined), _) if self.policy => Error::new(Kind_::Policy(joined)),
+            (Some(joined), _) => Error::new(Kind_::Connect(joined)),
+            (None, Some((_, e))) => e,
+            (None, None) => config_err("no server to connect to"),
+        }
+    }
 }
 
 /// A parameter that could not be written: its position and why.
@@ -761,33 +824,17 @@ impl Client {
         let n = cfg.endpoints.len();
         let first = preferred.load(Ordering::Relaxed);
         let first = if first < n { first } else { 0 };
-        // The one failure so far; once a second endpoint fails, the refusal text naming every
-        // endpoint's cause, `; ` between them, built in the cold module.
-        let mut failed: Option<(usize, Error)> = None;
-        let mut joined: Option<String> = None;
+        let mut failures = Failures::start();
         for i in std::iter::once(first).chain((0..n).filter(|i| *i != first)) {
             match Self::attempt(h, registry, cfg, &cfg.endpoints[i]).await {
                 Ok(c) => {
                     preferred.store(i, Ordering::Relaxed);
                     return Ok(c);
                 }
-                Err(e) => {
-                    if joined.is_none() {
-                        let Some((first, cause)) = failed.take() else {
-                            failed = Some((i, e));
-                            continue;
-                        };
-                        joined = Some(named(None, &cfg.endpoints[first], &cause));
-                    }
-                    joined = Some(named(joined.take(), &cfg.endpoints[i], &e));
-                }
+                Err(e) => failures.add(&cfg.endpoints[i], e),
             }
         }
-
-        if let Some(joined) = joined {
-            return Err(Error::new(Kind_::Connect(joined)));
-        }
-        Err(failed.map_or_else(|| config_err("no server to connect to"), |(_, e)| e))
+        Err(failures.refusal())
     }
 
     /// One endpoint's connect: dial, secure, authenticate, check the session's kind. A failure
@@ -941,8 +988,9 @@ impl Client {
     }
 
     async fn startup(&mut self, cfg: &Config) -> Result<(), Error> {
-        // Every 1.6.0 connection names itself, so the 1.5.5 data step's live-writer check
-        // (`crate::migrate`) never counts one; a url's own application_name is kept as given.
+        // Every 1.6.0 connection's name starts with `busbar-1.6` (a url's own application_name
+        // follows it, `busbar-1.6:<name>`), so the 1.5.5 data step's live-writer check
+        // (`crate::migrate`) never counts one.
         let params = [
             Some(("client_encoding", "UTF8")),
             Some(("user", cfg.user.as_str())),
