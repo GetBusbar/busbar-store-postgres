@@ -102,29 +102,6 @@ fn encode_with(
     Ok(())
 }
 
-/// An R0 key: the table `tag`, then the primary-key cells.
-#[cfg(test)]
-pub(crate) fn key(tag: u8, primary: &[Cell<'_>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1usize.saturating_add(encoded_size(primary)));
-    out.push(tag);
-    let _ = encode_with(primary, &mut |bytes| {
-        out.extend_from_slice(bytes);
-        Ok(())
-    });
-    out
-}
-
-/// An R0 value: the row's cells in its table's order.
-#[cfg(test)]
-pub(crate) fn value(cells: &[Cell<'_>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(encoded_size(cells));
-    let _ = encode_with(cells, &mut |bytes| {
-        out.extend_from_slice(bytes);
-        Ok(())
-    });
-    out
-}
-
 /// An R0 key in wiping custody: the table `tag`, then the primary-key cells.
 pub(crate) fn key_secure(tag: u8, primary: &[Cell<'_>]) -> Result<SecureVec, Overflow> {
     let cap = 1usize.checked_add(encoded_size(primary)).ok_or(Overflow)?;
