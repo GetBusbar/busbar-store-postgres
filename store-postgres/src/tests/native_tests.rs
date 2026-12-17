@@ -75,6 +75,12 @@ fn a_failure_maps_to_the_class_core_acts_on() {
     let old = Fail::from(Failure::Version(slot::RECEIPT_ERA_REFUSAL));
     assert_eq!(old.code(), refused::R_VERSION);
     assert_eq!(old.text(), slot::RECEIPT_ERA_REFUSAL);
+    // A host crypto failure keeps the host's class, never "postgres connection unavailable".
+    for e in [CryptoErr::Unavailable, CryptoErr::Rng, CryptoErr::Limit] {
+        let fail = Fail::from(Failure::Crypto(e));
+        assert_eq!(fail.code(), Fail::from(e).code(), "{e:?}");
+        assert_ne!(fail.text(), unavailable.text(), "{e:?}");
+    }
 }
 
 /// A server's `ErrorResponse` keeps its SQLSTATE: a refused role or grant, a read-only standby and a full server
@@ -155,6 +161,7 @@ fn every_statement_binds_the_parameters_its_text_takes() {
         (Q::Now, 0),
         (Q::Get(at), 1),
         (Q::Address(at), 1),
+        (Q::Match(at, 1), 2),
         (Q::SlotRow(writer, 1), 2),
         (Q::Placeholder(writer, 1), 2),
         (
@@ -623,4 +630,102 @@ fn a_scan_page_of_tiny_rows_keeps_the_stores_own_memory_within_the_answer_bound(
     assert!(RETAINED_ROW >= std::mem::size_of::<Row>() + 2 * std::mem::size_of::<Held>());
     assert_eq!(page_row_cap(10), 10);
     assert_eq!(page_row_cap(cap + 1), cap);
+}
+
+/// A PUT whose row no continued scan page can carry (it fits alone, not with its key as NEXT) is
+/// refused at preflight as capacity, so it never stalls the namespace's scans; deletes are not judged.
+#[test]
+fn a_put_no_continued_scan_page_can_carry_is_refused_before_the_transaction() {
+    let long = vec![7u8; ANSWER_MAX / 2];
+    let start = sized(std::mem::size_of::<wire::ScanDone>());
+    assert!(
+        answer_admits(start, long.len()).is_some(),
+        "the row alone fits"
+    );
+    let put = |key: &'static [u8], value: &'static [u8]| slot::Mut {
+        namespace: [5; 16],
+        tag: wire::MUTATION_PUT,
+        key,
+        value,
+        exact_length: 0,
+    };
+    let long: &'static [u8] = long.leak();
+    assert!(!scannable(&put(long, b"")));
+    assert!(scannable(&put(b"k", b"v")));
+    assert!(scannable(&slot::Mut {
+        tag: wire::MUTATION_DELETE,
+        ..put(long, b"")
+    }));
+}
+
+/// Every check binds the metadata again: a marker of another durability than local is not this
+/// dataset, as open refuses it, even with the same identities and format.
+#[test]
+fn a_bound_marker_must_be_local() {
+    let good = metadata::encode(&info()).unwrap();
+    assert_eq!(bound_facts(&good, info()), Ok(()));
+    for durability in [0u8, 2] {
+        let mut other = good;
+        other[60] = durability;
+        assert_eq!(
+            bound_facts(&other, info()),
+            Err(Failure::Corrupt),
+            "durability {durability}"
+        );
+    }
+}
+
+/// A sequence past int8 cannot be recorded: refused before any read, never stored negative.
+#[test]
+fn a_slot_sequence_past_int8_is_refused_before_any_read() {
+    assert_eq!(
+        slot_columns(CommitSlot::Slotted {
+            slot: 3,
+            seq: 1 << 63
+        }),
+        Err(Failure::Invalid("sequence beyond int8"))
+    );
+    assert_eq!(
+        slot_columns(CommitSlot::Slotted {
+            slot: 3,
+            seq: u64::try_from(i64::MAX).unwrap()
+        }),
+        Ok(Some((3, i64::MAX)))
+    );
+    assert_eq!(slot_columns(CommitSlot::SelfFenced), Ok(None));
+}
+
+/// A condition reads only what it judges: an absence the address alone, an exact value its stored
+/// value only at the expected length, so a check holds no more stored bytes than its request.
+#[test]
+fn a_condition_reads_only_what_it_judges() {
+    let at = At {
+        namespace: [5; 16],
+        key: b"k",
+        locator: [6; 32],
+    };
+    let cond = |tag: u32, expected: &'static [u8]| slot::Cond {
+        namespace: [5; 16],
+        tag,
+        key: b"k",
+        expected,
+    };
+    assert!(matches!(
+        cond_q(&cond(wire::PREDICATE_ABSENT, b""), at),
+        Q::Address(_)
+    ));
+    assert!(matches!(
+        cond_q(&cond(wire::PREDICATE_EXACT, b"abc"), at),
+        Q::Match(_, 3)
+    ));
+    assert!(MATCH.contains("CASE WHEN octet_length(value)=$2::int4 THEN value END"));
+    assert!(!ADDRESS.contains("value"));
+    // A generation key of another length asks no server, so it reads nothing.
+    let conds = [cond(wire::PREDICATE_ABSENT, b"")];
+    let unasked = [At {
+        namespace: wire::GENERATION_NS,
+        key: b"short",
+        locator: [0; 32],
+    }];
+    assert_eq!(cond_reads(&conds, &unasked).count(), 0);
 }

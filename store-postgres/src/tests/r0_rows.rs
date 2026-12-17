@@ -185,6 +185,23 @@ fn live_writer_session_text_is_control_escaped() {
     assert_eq!(super::escaped("plain café"), "plain café");
 }
 
+/// A server-chosen name is quoted to a bound: a multi-MiB application name cannot grow the refusal.
+#[test]
+fn live_writer_session_text_is_bounded() {
+    let quoted = super::escaped(&"é".repeat(1 << 20));
+    assert!(quoted.ends_with(" [truncated]"), "{}", quoted.len());
+    assert_eq!(
+        quoted.chars().filter(|c| *c == 'é').count(),
+        super::QUOTED_CHARS
+    );
+    let exact = "a".repeat(super::QUOTED_CHARS);
+    assert_eq!(
+        super::escaped(&exact),
+        exact,
+        "a name at the bound is whole"
+    );
+}
+
 /// The live-writer check leaves out a session waiting for the migration key, as `pg_locks` shows a bigint
 /// advisory key: its high half, its low half, `objsubid` 1. A 1.6.0 peer booting beside the data step with its
 /// own `application_name` waits there, and is not a 1.5.5 writer.
@@ -213,13 +230,21 @@ fn migration_durability_check_matches_native_open_refusal() {
     ] {
         assert!(crate::native::DURABLE.contains(setting), "{setting}");
     }
-    assert!(super::admit_durability(true).is_ok());
-    let fail = match super::admit_durability(false) {
+    assert!(super::admit_durability(true, true).is_ok());
+    let refusal = |configured, writable| match super::admit_durability(configured, writable) {
         Err(super::Stop::Host(fail)) => fail,
         other => panic!("expected Host refusal, got {}", other.is_ok()),
     };
-    assert_eq!(fail.code(), refused::R_INVALID);
-    assert_eq!(fail.text(), crate::native::NOT_DURABLE);
+    // A configuration that loses commits is invalid, whatever the server's state.
+    for writable in [true, false] {
+        let fail = refusal(false, writable);
+        assert_eq!(fail.code(), refused::R_INVALID);
+        assert_eq!(fail.text(), crate::native::NOT_DURABLE);
+    }
+    // A standby or read-only session is the server's state: R_CONFLICT, as its own 25006 is.
+    let fail = refusal(true, false);
+    assert_eq!(fail.code(), refused::R_CONFLICT);
+    assert!(fail.text().ends_with("(SQLSTATE 25006)"), "{}", fail.text());
 }
 
 #[test]
