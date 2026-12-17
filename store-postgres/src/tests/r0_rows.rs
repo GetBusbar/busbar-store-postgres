@@ -243,3 +243,96 @@ fn migration_diagnostic_identifiers_escape_control_characters() {
     }
     assert_eq!(super::ident(bad_schema), "\"pub\x1b[2J\nlic\"");
 }
+
+/// The data step's transaction has the bounds every op's has, whatever the server's or the role's defaults:
+/// a relation lock (the format-3 `CREATE INDEX` on the live records table) waited for past 30 s stops the
+/// step with nothing written, instead of hanging the open while the fleet's commits queue behind it. The
+/// migration key alone is waited for without a lock timeout (a peer's step waits, then re-detects), and the
+/// bound is set again right after it.
+#[test]
+fn the_data_step_transaction_bounds_its_lock_waits() {
+    for bound in [
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+        "SET LOCAL lock_timeout = '30s'",
+        "SET LOCAL idle_in_transaction_session_timeout = '60s'",
+        "SET LOCAL synchronous_commit = on",
+    ] {
+        assert!(super::MIGRATION_BEGIN.contains(bound), "{bound}");
+    }
+}
+
+/// A lock wait past `lock_timeout` is the LIVE_WRITER refusal only on the 1.5.5 relations' own `LOCK` and
+/// renames; anywhere else (the format-3 index, the catalog, the native DDL, a role's own `lock_timeout`) it
+/// is the retryable "open again once that session ends", not an instruction to stop 1.5.5 instances.
+#[test]
+fn only_a_lock_wait_on_the_legacy_relations_is_a_live_writer_refusal() {
+    use super::{legacy_locked, stopped, Stop};
+    use crate::pgwire::{Config, Error};
+    use busbar_plugin_sdk::fail::failed;
+
+    let lock_wait = || Error::server("55P03", "canceling statement due to lock timeout");
+    assert!(matches!(Stop::from(lock_wait()), Stop::Locked));
+    assert!(matches!(legacy_locked(lock_wait()), Stop::LegacyLocked));
+    assert!(matches!(
+        legacy_locked(Error::server("42501", "permission denied")),
+        Stop::Db(_)
+    ));
+
+    let config = Config::parse("host=db user=u sslmode=disable").unwrap();
+    let fail = stopped(Stop::from(lock_wait()), &config);
+    assert_eq!(fail.code(), failed::F_UNAVAILABLE);
+    assert!(fail.text().contains("open again once that session ends"));
+    assert!(!fail.text().contains("LIVE_WRITER"));
+}
+
+/// The data step's SQL resists search_path capture (CVE-2018-1058): a call or operator whose pg_catalog
+/// candidate is polymorphic, or takes other argument types, is named in pg_catalog, so a same-named object
+/// in a schema another role can write is never chosen. The IMPORT insert's multi-argument `unnest` stays
+/// unqualified: PostgreSQL rewrites that standard form to one `pg_catalog.unnest` per argument itself.
+#[test]
+fn the_data_step_names_its_polymorphic_calls_in_pg_catalog() {
+    let catalog = super::catalog_sql();
+    assert!(
+        catalog.contains("c.relname OPERATOR(pg_catalog.~~) 'busbar155\\_%'"),
+        "{catalog}"
+    );
+    assert!(!catalog.contains(" LIKE "), "{catalog}");
+    assert!(
+        super::LEGACY_COLUMNS.contains("LATERAL pg_catalog.unnest(i.indkey) WITH ORDINALITY"),
+        "{}",
+        super::LEGACY_COLUMNS
+    );
+    assert!(super::INSERT.contains(" FROM unnest($1::bytea[], $3::bytea[], $4::bytea[]) "));
+}
+
+/// Every 1.6.0 connection names itself with `busbar-1.6` first, a url's own `application_name` after it, and
+/// the live-writer check leaves out exactly those names, matched from the same constant: two 1.6 nodes
+/// whose url names `fleet-a` are never each other's live writer.
+#[test]
+fn every_1_6_connection_is_named_so_the_live_writer_check_leaves_it_out() {
+    use crate::pgwire::{Config, APPLICATION_NAME};
+
+    let named = Config::parse("host=db user=u sslmode=disable application_name=fleet-a").unwrap();
+    assert_eq!(
+        named.application_name.as_deref(),
+        Some("busbar-1.6:fleet-a")
+    );
+    let url = Config::parse("postgres://u@db/d?sslmode=disable&application_name=fleet-a").unwrap();
+    assert_eq!(url.application_name, named.application_name);
+    assert_eq!(
+        Config::parse("host=db user=u sslmode=disable")
+            .unwrap()
+            .application_name,
+        None,
+        "the connection is then named APPLICATION_NAME itself"
+    );
+    assert!(named
+        .application_name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(APPLICATION_NAME)));
+    assert!(
+        super::SESSIONS.contains("coalesce(a.application_name, '') NOT LIKE ($1::text || '%')"),
+        "the check's pattern is bound from APPLICATION_NAME, not spelled"
+    );
+    assert!(!super::SESSIONS.contains("busbar-1.6"));
+}

@@ -47,6 +47,9 @@ enum Auth {
     /// SCRAM-SHA-256 from an endpoint that does not know [`PASSWORD`]: SASLFinal with a well-formed 44-character
     /// `v=` one bit off the right signature, then AuthenticationOk.
     ScramForged,
+    /// AuthenticationCleartextPassword, then, after the password message, a second challenge with this
+    /// request code (3 cleartext, 5 MD5, 10 SASL).
+    Again(i32),
 }
 
 impl Auth {
@@ -106,6 +109,16 @@ fn error_response(out: &mut Vec<u8>, severity: &str, code: &str, text: &str) {
     }
     body.push(0);
     message(out, b'E', &body);
+}
+
+/// The second challenge an [`Auth::Again`] server sends after the password message.
+fn second_challenge(out: &mut Vec<u8>, auth: Auth) {
+    match auth {
+        Auth::Again(5) => auth_request(out, 5, &[0x01, 0x02, 0x03, 0x04]),
+        Auth::Again(10) => auth_request(out, 10, b"SCRAM-SHA-256\0\0"),
+        Auth::Again(code) => auth_request(out, code, &[]),
+        _ => {}
+    }
 }
 
 fn ready_for_query(out: &mut Vec<u8>) {
@@ -223,7 +236,7 @@ impl Server {
                 auth_request(out, 0, &[]);
                 ready_for_query(out);
             }
-            Auth::Cleartext => auth_request(out, 3, &[]),
+            Auth::Cleartext | Auth::Again(_) => auth_request(out, 3, &[]),
             Auth::Md5 => auth_request(out, 5, &[0x01, 0x02, 0x03, 0x04]),
             Auth::Scram | Auth::ScramProven | Auth::ScramForged => {
                 auth_request(out, 10, b"SCRAM-SHA-256\0\0");
@@ -268,6 +281,7 @@ impl Server {
                 auth_request(out, 0, &[]);
                 ready_for_query(out);
             }
+            b'p' if matches!(self.auth, Auth::Again(_)) => second_challenge(out, self.auth),
             b'p' => error_response(
                 out,
                 "FATAL",
@@ -535,5 +549,77 @@ fn scram_a_forged_server_signature_is_refused_before_any_statement() {
         !contains(&answer, DATA_STEP_ERROR.0.as_bytes()),
         "the open never reached the data step: {}",
         String::from_utf8_lossy(&answer)
+    );
+}
+
+/// `require_auth` is a floor the server cannot step under: a url that demands SCRAM-SHA-256 refuses a server that
+/// answers the startup with AuthenticationOk at once (the same server the default admits, above), before any
+/// statement runs, so an endpoint that skips the credential check is never treated as authenticated.
+#[test]
+fn require_auth_refuses_a_server_that_asks_for_no_password_when_the_url_demands_one() {
+    let mut server = Server::new(Auth::Trust);
+    let (status, _) = open(&url(Some("scram-sha-256")), &mut server);
+    assert!(
+        server.sent.is_empty(),
+        "nothing after the startup message: {:?}",
+        server.sent
+    );
+    assert_ne!(status.0, Status::OK.0, "the open does not succeed");
+}
+
+/// `require_auth=md5` refuses a server that asks for SCRAM-SHA-256: the url allows only MD5, so the store sends
+/// no SASL message at all and runs no statement.
+#[test]
+fn require_auth_md5_refuses_a_server_that_asks_for_scram() {
+    let mut server = Server::new(Auth::Scram);
+    let (status, _) = open(&url(Some("md5")), &mut server);
+    assert!(
+        server.sent.is_empty(),
+        "nothing after the startup message: {:?}",
+        server.sent
+    );
+    assert!(!contains(&server.written, PASSWORD.as_bytes()));
+    assert_ne!(status.0, Status::OK.0, "the open does not succeed");
+}
+
+/// A server that answers the password with a second challenge (cleartext, MD5 or SASL) is refused: the store
+/// answers one challenge only, sends no second password message and runs no statement.
+#[test]
+fn a_second_authentication_challenge_is_refused() {
+    for code in [3, 5, 10] {
+        let mut server = Server::new(Auth::Again(code));
+        let (status, _) = open(&url(Some("password,md5,scram-sha-256")), &mut server);
+        assert_eq!(
+            server.password_messages().len(),
+            1,
+            "challenge {code}: the first challenge's password message only"
+        );
+        assert!(
+            !server.sent_a(b'P') && !server.sent_a(b'Q'),
+            "challenge {code}: no statement: {:?}",
+            server.sent
+        );
+        assert_ne!(status.0, Status::OK.0, "challenge {code}: the open fails");
+    }
+}
+
+/// Every 1.6 connection names itself `busbar-1.6` first in its startup message, a url's own `application_name`
+/// after it, so the 1.5.5 data step's live-writer check recognizes a peer whatever its url calls it.
+#[test]
+fn every_connection_names_itself_busbar_1_6_first() {
+    let mut server = Server::new(Auth::Trust);
+    let _ = open(&url(None), &mut server);
+    assert!(
+        contains(&server.written, b"application_name\0busbar-1.6\0"),
+        "the default name"
+    );
+    let mut server = Server::new(Auth::Trust);
+    let _ = open(
+        &format!("{}&application_name=fleet-a", url(None)),
+        &mut server,
+    );
+    assert!(
+        contains(&server.written, b"application_name\0busbar-1.6:fleet-a\0"),
+        "the url's name after the prefix"
     );
 }
