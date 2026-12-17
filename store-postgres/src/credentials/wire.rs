@@ -259,7 +259,8 @@ impl Password {
                 _ => {}
             }
         }
-        extends_client_nonce(cnonce, nonce.ok_or(BAD)?)?;
+        let nonce = nonce.ok_or(BAD)?;
+        extends_client_nonce(cnonce, nonce)?;
         let salt = base64::engine::general_purpose::STANDARD
             .decode(salt_b64.ok_or(BAD)?)
             .map_err(|_| BAD)?;
