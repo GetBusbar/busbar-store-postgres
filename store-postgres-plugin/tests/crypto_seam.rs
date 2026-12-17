@@ -16,6 +16,25 @@ const SEAM: [(&str, &[&str]); 4] = [
     ("rand", &["dimpl", "metrics-util"]),
 ];
 
+/// Hash, MAC, RNG and crypto crates no crate of this workspace may depend on directly, whatever else reaches
+/// them: a store that drew its own random numbers or took its own digest would pass [`SEAM`] by naming a crate
+/// it does not list (`getrandom` is already in the lock, so adding it would add only the store's edge).
+const DIRECT: [&str; 13] = [
+    "getrandom",
+    "rand",
+    "rand_core",
+    "md5",
+    "md-5",
+    "sha1",
+    "sha-1",
+    "sha2",
+    "sha3",
+    "hmac",
+    "blake3",
+    "ring",
+    "aws-lc-rs",
+];
+
 /// Every (dependent, dependency) edge of a Cargo.lock, by crate name.
 fn edges(lock: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
@@ -63,5 +82,27 @@ fn the_store_links_no_hash_mac_or_rng_outside_the_crypto_facade() {
     assert!(
         outside.is_empty(),
         "crypto crates linked outside the busbar-crypto facade: {outside:?}"
+    );
+}
+
+#[test]
+fn no_crate_of_this_workspace_takes_a_hash_mac_or_rng_crate_directly() {
+    let lock = include_str!("../../Cargo.lock");
+    let edges = edges(lock);
+    assert!(
+        edges
+            .iter()
+            .any(|(from, to)| *from == "busbar-store-postgres-plugin"
+                && *to == "busbar-store-postgres"),
+        "the lock reads as a lock (the plugin's own edge to the store is found)"
+    );
+    let direct: Vec<String> = edges
+        .iter()
+        .filter(|(from, to)| from.starts_with("busbar-store-postgres") && DIRECT.contains(to))
+        .map(|(from, to)| format!("{from} -> {to}"))
+        .collect();
+    assert!(
+        direct.is_empty(),
+        "a workspace crate takes a crypto crate of its own instead of the host's: {direct:?}"
     );
 }
