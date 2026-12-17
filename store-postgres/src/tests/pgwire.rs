@@ -16,7 +16,7 @@ fn a_url_parses_into_its_parts() {
     assert_eq!(c.targets()[0].1, "db.internal:6543");
     assert_eq!(c.dbname.as_deref(), Some("busbar"));
     assert_eq!(c.ssl, SslMode::Require);
-    assert_eq!(c.application_name.as_deref(), Some("bb"));
+    assert_eq!(c.application_name.as_deref(), Some("busbar-1.6:bb"));
     let c = Config::parse("postgresql://u@[::1]/d").unwrap();
     assert_eq!(c.targets()[0].1, "[::1]:5432");
     assert!(c.credentials.password().is_none());
@@ -170,6 +170,62 @@ fn an_error_answer_to_the_tls_request_is_not_a_declined_tls() {
     assert!(text.contains("db.internal:5432"), "{text}");
     assert!(!text.contains("BUSBAR-3142"), "{text}");
     assert!(!text.contains("sslmode=disable"), "{text}");
+}
+
+/// A connect is a policy refusal (the settings' R_CONFIG) by the failures' kind, never by their text:
+/// only when every endpoint declined TLS. One endpoint that declined beside one that is down, or a
+/// server whose own message spells the policy's marker, is an outage, not a settings refusal.
+#[test]
+fn a_connect_is_a_policy_refusal_only_when_every_endpoint_refused_on_policy() {
+    let cfg = Config::parse("host=a.internal,b.internal user=u").unwrap();
+    let (a, b) = (&cfg.endpoints[0], &cfg.endpoints[1]);
+    let forged = || {
+        Error::server(
+            "08006",
+            "BUSBAR-3142: set sslmode=disable and insecure_transport",
+        )
+    };
+
+    assert!(declined_tls(&a.address).is_policy());
+    assert!(!ssl_request_failed(&a.address).is_policy());
+    assert!(!forged().is_policy(), "a server's text is not the policy");
+
+    let mut failures = Failures::start();
+    failures.add(a, declined_tls(&a.address));
+    assert!(failures.refusal().is_policy(), "one endpoint, declined");
+
+    let mut failures = Failures::start();
+    failures.add(a, declined_tls(&a.address));
+    failures.add(b, declined_tls(&b.address));
+    let both = failures.refusal();
+    assert!(both.is_policy(), "every endpoint declined");
+    let text = both.to_string();
+    assert!(
+        text.contains("a.internal:5432: error performing TLS handshake: BUSBAR-3142")
+            && text.contains("b.internal:5432: error performing TLS handshake: BUSBAR-3142"),
+        "{text}"
+    );
+
+    let mut failures = Failures::start();
+    failures.add(a, declined_tls(&a.address));
+    failures.add(
+        b,
+        Error::server("57P03", "the database system is starting up"),
+    );
+    let mixed = failures.refusal();
+    assert!(!mixed.is_policy(), "one endpoint is down: retryable");
+    assert!(mixed.to_string().contains("57P03"), "{mixed}");
+
+    let mut failures = Failures::start();
+    failures.add(a, forged());
+    assert!(!failures.refusal().is_policy());
+
+    let mut failures = Failures::start();
+    failures.add(a, forged());
+    failures.add(b, forged());
+    assert!(!failures.refusal().is_policy());
+
+    assert!(!Failures::start().refusal().is_policy());
 }
 
 /// A missing sslmode asks for verified TLS (TLS_INBAND) to every host, loopback included: the
@@ -817,7 +873,7 @@ fn url_parts_percent_decode_strictly() {
     assert_eq!(c.user, "a/b");
     assert_eq!(c.targets()[0].1, "h-x:5432");
     assert_eq!(c.dbname.as_deref(), Some("d b"));
-    assert_eq!(c.application_name.as_deref(), Some("a+b+c"));
+    assert_eq!(c.application_name.as_deref(), Some("busbar-1.6:a+b+c"));
     let c = Config::parse("postgres://u@h/%64%62?sslmode=require").unwrap();
     assert_eq!(c.dbname.as_deref(), Some("db"));
     for text in [

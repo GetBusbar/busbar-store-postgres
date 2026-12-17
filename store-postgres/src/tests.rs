@@ -183,3 +183,15 @@ fn a_bag_with_an_opportunistic_sslmode_is_refused_before_any_endpoint() {
         assert!(!e.contains("zq9pw"), "{e}");
     }
 }
+
+/// A dropped settings key is the bag's own text, JSON escapes decoded: its report line escapes control
+/// characters, so a key cannot write terminal escapes or a forged line into the operator's log.
+#[test]
+fn a_dropped_settings_key_is_reported_with_its_control_characters_escaped() {
+    let parsed = settings::parse(br#"{"url":"host=db user=u","k\u001b[2J\nforged":1}"#)
+        .expect("a 1.5.x bag with an extra key");
+    assert_eq!(parsed.dropped, ["k\u{1b}[2J\nforged"]);
+    let line = crate::door::dropped_line(&parsed.dropped[0]);
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(line.contains("`k\\u{1b}[2J\\nforged`"), "{line}");
+}

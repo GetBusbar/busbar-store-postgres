@@ -282,8 +282,9 @@ impl MockPg {
         } else if sql.contains("c.relname::text || '.' || a.attname::text") {
             (vec![OID_TEXT], Some(vec![("col", OID_TEXT)]))
         } else if sql.contains("pg_stat_activity") {
+            // The live-writer check binds the 1.6 connection name; the lock holders, the schema.
             (
-                vec![],
+                vec![OID_TEXT],
                 Some(vec![
                     ("pid", OID_INT4),
                     ("usename", OID_TEXT),

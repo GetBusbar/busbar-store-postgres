@@ -362,7 +362,10 @@ const CLOSE_SLOTS: &str = "DELETE FROM busbar_persistence_v4.slots WHERE writer=
 // is on fits both bounds (fewer than $7 rows, at most $8 bytes). So the server visits the rows the
 // page returns plus one, never every candidate up to the row bound, and the namespace's shared lock
 // is held that long. The one row past either bound is the masked sentinel; no rejected key or value
-// reaches the client's buffered result.
+// reaches the client's buffered result. The bound: the index orders only a key's first 1,024 bytes,
+// so each step reads and sorts every key that shares its row's head; keys up to 1,024 bytes are their
+// own head (a run of one), and only a run of longer keys sharing their first 1,024 bytes costs a page
+// that run once per row it returns.
 const SCAN: &str = "WITH RECURSIVE walk(key, value, position, total) AS ((
         SELECT key, value, 1::bigint,
             (octet_length(key)::bigint+octet_length(value)::bigint)::numeric
@@ -1083,6 +1086,21 @@ fn row_room(size: usize) -> usize {
     sized(std::mem::size_of::<wire::RowRec>().saturating_add(size))
 }
 
+/// What the store itself holds for one scan row before the answer is written, past its key and value
+/// bytes: the received row (its `Row`, its body and that allocation's header) and the two wiping copies
+/// kept for the answer (each a `Held` and its allocation's header), with room for the queue's slot.
+const RETAINED_ROW: usize =
+    std::mem::size_of::<Row>() + 2 * std::mem::size_of::<Held>() + 3 * ALLOCATION_OVERHEAD + 64;
+/// An allocation's bookkeeping and rounding, as the store counts it.
+const ALLOCATION_OVERHEAD: usize = 32;
+
+/// The most rows one scan page asks the server for: no more than core's `max_rows`, and few enough that
+/// the store's own memory for them (each row's framing in the answer plus [`RETAINED_ROW`]) stays within
+/// [`ANSWER_MAX`], so a page of tiny rows cannot hold many times the answer in the host's heap.
+fn page_row_cap(max_rows: usize) -> usize {
+    max_rows.min(ANSWER_MAX / (row_room(0) + RETAINED_ROW))
+}
+
 /// The room in a read answer once a `ValueRec` holding `value_len` bytes is added, or `None` when
 /// it exceeds [`ANSWER_MAX`].
 fn read_admits(room_used: usize, value_len: usize) -> Option<usize> {
@@ -1169,9 +1187,10 @@ pub(crate) async fn scan(
     // takes no lock, so one sent ahead of a stale answer changes nothing.
     // Raw bytea ordering, on the scan index: the page starts at the key it continues after.
     // No page carries more than the answer holds (core may ask for more than [`ANSWER_MAX`]): no more
-    // key and value bytes, and no more rows than empty ROW records fit, so the server sends no more.
+    // key and value bytes, and no more rows than the store can hold for one answer, so the server
+    // sends no more.
     let page_bytes = r.max_bytes.min(ANSWER_MAX);
-    let page_rows = r.max_rows.min(ANSWER_MAX / row_room(0));
+    let page_rows = page_row_cap(r.max_rows);
     let after = r.after.as_deref().unwrap_or_default();
     let page_query = Q::Scan {
         namespace: &r.namespace[..],

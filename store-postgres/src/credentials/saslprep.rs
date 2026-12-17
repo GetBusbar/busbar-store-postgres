@@ -6,10 +6,12 @@
 //! [`SecureVec`] (growth copies and wipes, truncation wipes the cut, drop wipes the rest) and the
 //! result is written straight into a [`SecureString`].
 //!
-//! Normalization follows the Unicode 3.2 data RFC 3454 is defined against: the five CJK
-//! compatibility ideographs corrected after 3.2 decompose as in 3.2, and the code points whose
-//! bidirectional category changed from L after 3.2 keep their 3.2 category. Unassigned code points
-//! are refused in the input as well as the output (RFC 3454 §7), and an empty result is refused.
+//! The profile is the one PostgreSQL's `pg_saslprep` (src/common/saslprep.c) applies when it builds a
+//! role's SCRAM verifier, so the proof is computed over the bytes the verifier was: normalization is
+//! current-Unicode NFKC (the five CJK compatibility ideographs corrected after 3.2 decompose as they
+//! do now), unassigned code points (RFC 3454 table A.1) are refused only in the normalized output, and
+//! the bidirectional check uses RFC 3454's own tables (the code points whose category changed from L
+//! after 3.2 keep their 3.2 category). An empty result is refused.
 
 use busbar_plugin_sdk::secure::Overflow;
 use stringprep::tables;
@@ -31,12 +33,11 @@ pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {
         if tables::commonly_mapped_to_nothing(c) {
             continue;
         }
-        if tables::unassigned_code_point(c) {
-            return None;
-        }
-        // 2.2 Normalization (KC): compatibility decomposition first.
+        // 2.2 Normalization (KC): compatibility decomposition first. An unassigned code point is
+        // judged after normalization (2.5), as PostgreSQL judges it: one NFKC maps to an assigned
+        // character (U+1D2C to `A`) is prepared, not refused.
         let mut held = Ok(());
-        decompose_compatible(unicode_3_2_decomposition(c), |d| {
+        decompose_compatible(c, |d| {
             if held.is_ok() {
                 held = chars.push(d);
             }
@@ -278,19 +279,6 @@ fn prohibited(c: char) -> bool {
         || tables::tagging_character(c) // C.9
 }
 
-/// The Unicode 3.2 decompositions of the five CJK compatibility ideographs corrected later
-/// (Unicode corrigendum #4).
-fn unicode_3_2_decomposition(c: char) -> char {
-    match c {
-        '\u{2f868}' => '\u{2136a}',
-        '\u{2f874}' => '\u{5f33}',
-        '\u{2f91f}' => '\u{43ab}',
-        '\u{2f95f}' => '\u{7aae}',
-        '\u{2f9bf}' => '\u{4d57}',
-        _ => c,
-    }
-}
-
 /// Bidirectional category L (RFC 3454 table D.2) as of Unicode 3.2, for the code points whose
 /// category has changed since.
 fn unicode_3_2_bidi_l(c: char) -> bool {
@@ -407,14 +395,20 @@ mod tests {
         );
     }
 
+    /// PostgreSQL's `pg_saslprep` (the verifier `ALTER ROLE ... PASSWORD` stores): current-Unicode
+    /// NFKC, so the CJK compatibility ideographs corrected after 3.2 decompose as they do now, and a
+    /// code point unassigned in 3.2 that NFKC maps to an assigned one is prepared, not sent raw. The
+    /// bidirectional check keeps RFC 3454's tables, as PostgreSQL's does.
     #[test]
-    fn saslprep_keeps_the_unicode_3_2_profile() {
+    fn saslprep_matches_postgres_pg_saslprep() {
         for (input, expected) in [
-            ("\u{2f868}", "\u{2136a}"),
-            ("\u{2f874}", "\u{5f33}"),
-            ("\u{2f91f}", "\u{43ab}"),
-            ("\u{2f95f}", "\u{7aae}"),
-            ("\u{2f9bf}", "\u{4d57}"),
+            ("\u{2f868}", "\u{36fc}"),
+            ("\u{2f874}", "\u{5f53}"),
+            ("\u{2f91f}", "\u{243ab}"),
+            ("\u{2f95f}", "\u{7aee}"),
+            ("\u{2f9bf}", "\u{45d7}"),
+            ("\u{1d2c}", "A"),
+            ("pw\u{1d2c}", "pwA"),
             ("\u{f951}", "\u{964b}"),
             ("\u{0627}\u{2132}\u{0628}", "\u{0627}\u{2132}\u{0628}"),
             ("\u{0627}\u{2800}\u{0628}", "\u{0627}\u{2800}\u{0628}"),
@@ -435,7 +429,6 @@ mod tests {
             "\u{0627}1",
             "a\u{0627}b",
             "\u{0221}",
-            "\u{1d2c}",
             "\u{e000}",
         ] {
             assert!(password(input.as_bytes()).is_none());

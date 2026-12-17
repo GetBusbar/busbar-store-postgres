@@ -602,3 +602,25 @@ fn give_back_pops_multiple_trailing_long_key_rows_and_read_admits_bounds_answer(
     used = read_admits(used, 1024).expect("1 KiB value fits");
     assert!(read_admits(used, ANSWER_MAX).is_none());
 }
+
+/// A scan page asks the server for no more rows than the store can hold for one answer: each row the store
+/// keeps costs its framing in the answer and its own retention (the received `Row` and the two wiping copies),
+/// so a page of a million empty rows, which the 16 MiB answer's framing alone would admit, is cut to the rows
+/// whose retention stays within the answer bound. Core's smaller `max_rows` is kept as asked.
+#[test]
+fn a_scan_page_of_tiny_rows_keeps_the_stores_own_memory_within_the_answer_bound() {
+    let framing_only = ANSWER_MAX / row_room(0);
+    let cap = page_row_cap(usize::MAX);
+    assert!(cap > 0);
+    assert!(
+        cap.saturating_mul(row_room(0) + RETAINED_ROW) <= ANSWER_MAX,
+        "{cap} rows"
+    );
+    assert!(
+        cap.saturating_mul(10) <= framing_only,
+        "{cap} rows against the framing's {framing_only}"
+    );
+    assert!(RETAINED_ROW >= std::mem::size_of::<Row>() + 2 * std::mem::size_of::<Held>());
+    assert_eq!(page_row_cap(10), 10);
+    assert_eq!(page_row_cap(cap + 1), cap);
+}

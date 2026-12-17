@@ -112,6 +112,14 @@ pub(crate) struct Shared {
     pub(crate) ns_locks: native::NsLocks,
 }
 
+/// A connect that failed: its cause as the operator reads it (password redacted, control characters
+/// escaped, bounded), and whether the transport policy refused it on every endpoint (BUSBAR-3142),
+/// judged by the failure's kind, never by the text.
+pub(crate) struct ConnectFail {
+    pub(crate) text: String,
+    pub(crate) policy: bool,
+}
+
 /// One op's connection: the store's bodies run on it.
 pub(crate) struct Session {
     client: Client,
@@ -161,13 +169,16 @@ impl Session {
     pub(crate) async fn open(
         h: busbar_plugin_sdk::typed::Ctx<'static>,
         shared: Arc<Shared>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ConnectFail> {
         match Client::connect(h, &shared.registry, &shared.config, &shared.endpoint).await {
             Ok(client) => Ok(Self { client, shared }),
-            Err(e) => Err(format!(
-                "postgres store: failed to connect: {}",
-                escape_and_bound_error(&shared.config.redact(render_pg_error_raw(&e)))
-            )),
+            Err(e) => Err(ConnectFail {
+                text: format!(
+                    "postgres store: failed to connect: {}",
+                    escape_and_bound_error(&shared.config.redact(render_pg_error_raw(&e)))
+                ),
+                policy: e.is_policy(),
+            }),
         }
     }
 

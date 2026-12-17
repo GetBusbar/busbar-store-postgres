@@ -51,6 +51,7 @@ The canonical physical format is version 4, recorded in `busbar_persistence_v4`.
 - Logical addresses keep the complete binary namespace and key bytes. Point operations use a fixed SHA-256 locator index, check the complete address and refuse collisions.
 - A second B-tree index (`records_by_key`) covers the namespace and the first 1,024 bytes of the key. Scans and range deletes use that index and check the complete prefix.
 - Scans order results by the full raw key, including bytes past position 1,024, and use exclusive continuation keys.
+- Keys of up to 1,024 bytes are fully ordered by that index. Among longer keys that share their first 1,024 bytes, each row a scan page returns reads and sorts that whole run, under the namespace's shared lock.
 - Generations are exact eight-byte little-endian unsigned integers. Slot sequences and observations are stored as `int8`. A sequence above `i64::MAX` is refused before any read.
 - A fresh database gets the native tables in one transaction. PostgreSQL must provide `gen_random_uuid()` for the initial identity.
 
@@ -121,7 +122,7 @@ The store captures the DSN password before it parses the public connection optio
 **Honored:**
 
 - `host`, `hostaddr` and `port`. Each accepts a comma-separated list of endpoints.
-- `user`, `password`, `dbname`, `application_name` and `options`.
+- `user`, `password`, `dbname`, `application_name` and `options`. Every connection names itself `busbar-1.6`; a url's `application_name` is sent after that prefix, as `busbar-1.6:<name>`, so the 1.5.5 data step's live-writer check recognizes every 1.6 connection.
 - `target_session_attrs`: `any`, `read-write` or `read-only`.
 - `require_auth`, as described above.
 - `channel_binding`: `disable` or `prefer`.
@@ -192,7 +193,7 @@ The published v1.0.6 plugin used by Busbar 1.5.5 has no newer-format check. Do n
 
 ### The 1.5.5 data step
 
-On every load path, `open` converts a Busbar 1.5.5 store in place, keyed on the store's own marker. Everything happens in one `READ COMMITTED` transaction with `synchronous_commit = on`, in this order:
+On every load path, `open` converts a Busbar 1.5.5 store in place, keyed on the store's own marker. Everything happens in one `READ COMMITTED` transaction with `synchronous_commit = on` and the same bounds as every operation's transaction (`lock_timeout = '30s'`, `idle_in_transaction_session_timeout = '60s'`; only the advisory key below is waited for without a lock timeout), in this order:
 
 1. **Advisory lock.** Takes the advisory key that 1.5.5's own migrate used. A 1.5.5 node booting alongside waits, and so does a peer's data step.
 2. **Checks and locks before writing.** Checks for live 1.5.5 writers. Takes exclusive locks on the nine legacy relations with a 10-second lock timeout: `credentials`, `store_revision`, `denylist`, `audit_log`, `keys`, `usage_ledger`, `usage_windows`, `usage_metering` and `busbar_schema`.
@@ -225,9 +226,8 @@ On every load path, `open` converts a Busbar 1.5.5 store in place, keyed on the 
     | Other control messages | 30,000 bytes |
 
 - **SCRAM iteration counts.** Valid legacy iteration counts from 1 through 100,000 are still accepted. Zero and counts with leading zeros are now refused as malformed RFC 5802 `posit-number` syntax. The former native parser accepted them and treated zero as one iteration.
-- **Password preparation.** Passwords are prepared with RFC 4013's Unicode 3.2 profile. If preparation fails or produces an empty password, the original bytes are used.
-  - This differs from the former driver's modern Unicode normalization. For example, U+1D2C now falls back to its original bytes instead of normalizing to `A`. A password made only of U+00AD keeps its original bytes instead of becoming empty.
-  - These edge cases can change the SCRAM proof for passwords provisioned under the former normalization.
+- **Password preparation.** Passwords are prepared as PostgreSQL's own `pg_saslprep` prepares them when it stores a SCRAM verifier: current-Unicode NFKC, unassigned code points (RFC 3454 table A.1) refused only after normalization, and RFC 3454's bidirectional tables. If preparation fails or produces an empty password, the original bytes are used, as the server does.
+  - For example, U+1D2C normalizes to `A`, and the CJK compatibility ideographs corrected after Unicode 3.2 (such as U+2F868) decompose as they do now. A password made only of U+00AD keeps its original bytes instead of becoming empty.
 - **Socket options.** Socket tuning and `load_balance_hosts=random` are no longer applied, as described in [Review connection settings first](#review-connection-settings-first).
 - **Settings bag.** The bag keeps exactly `url`. Any other key is dropped, reported once, and the canonical bag is returned.
 
