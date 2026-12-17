@@ -13,118 +13,22 @@
 //! - PROM-69d1a5c0d1581fe3 and PROM-202c1f3b029b1fe9 (the Postgres clause, server errors in the open's data step): the
 //!   open's answer names the server's SQLSTATE and message.
 
-use busbar_plugin_sdk::ffi::host::{OpenAnswer, OutLease, Resumed};
+use busbar_plugin_sdk::ffi::host::{OpenAnswer, Resumed};
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::host_side::driver::{decode_need, Need};
-use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::watch::{ENTRY_OPEN, ENTRY_RESUME};
-use busbar_plugin_sdk::need::need_status;
 use busbar_plugin_sdk::records::{tag, Records};
 use busbar_plugin_sdk::store as kind;
 use busbar_plugin_sdk::types::Status;
+use common::{cross, need_res};
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
-const MAX_OUT: usize = 16 << 20;
-
-/// The instance slot every crossing runs as (the entry guard's owner, so host `random` and `crypto` serve it).
-const SLOT: u32 = 1;
+mod common;
+#[path = "common/det.rs"]
+mod det;
 
 /// The test role's password, as the URL spells it.
 const PASSWORD: &str = "rc1-Zq9-secret";
-
-/// A deterministic host (as the wire golden's): a fixed clock, a counter for randomness, a stable mix for every
-/// digest, MAC and key derivation, each answered at its algorithm's own output length (MD5 16 bytes).
-mod det {
-    use std::cell::Cell;
-
-    use busbar_plugin_sdk::ffi::{Ctx, HostFns};
-    use busbar_plugin_sdk::host::{alg, Host};
-    use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
-
-    const NOW_NS: u64 = 1_767_225_600_000_000_000;
-
-    std::thread_local! {
-        static DRAWS: Cell<u64> = const { Cell::new(0) };
-    }
-
-    pub fn reset() {
-        DRAWS.set(0);
-    }
-
-    /// Every digest, MAC and key derivation this host answers: a stable mix of the algorithm, key and data.
-    pub fn mix(alg: u32, key: &[u8], data: &[u8], out: &mut [u8]) {
-        for (lane, chunk) in out.chunks_mut(8).enumerate() {
-            let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ lane as u64;
-            for byte in alg
-                .to_le_bytes()
-                .iter()
-                .chain(key)
-                .chain(&[0xff])
-                .chain(data)
-            {
-                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            chunk.copy_from_slice(&hash.to_le_bytes()[..chunk.len()]);
-        }
-    }
-
-    fn out_len(number: u32) -> usize {
-        match number {
-            alg::MD5 => 16,
-            alg::SHA1 | alg::HMAC_SHA1 => 20,
-            alg::SHA384 | alg::HMAC_SHA384 => 48,
-            alg::SHA512 | alg::HMAC_SHA512 => 64,
-            _ => 32,
-        }
-    }
-
-    pub struct Det;
-
-    impl HostCrypto for Det {
-        fn crypto(r: &Req<'_>) -> CryptoOut {
-            CryptoOut::written(out_len(r.alg), |out| {
-                mix(r.alg, r.key, r.data, out);
-                Ok(())
-            })
-        }
-        fn random(out: &mut [u8]) -> Result<(), u32> {
-            let draw = DRAWS.get() + 1;
-            DRAWS.set(draw);
-            mix(0, &draw.to_le_bytes(), b"random", out);
-            Ok(())
-        }
-        fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], u32> {
-            let mut out = [0; 32];
-            mix(alg::HMAC_SHA256, key, &parts.concat(), &mut out);
-            Ok(out)
-        }
-        fn digest_stream(_: u32) -> Result<Box<dyn StreamDigest>, u32> {
-            Err(1)
-        }
-    }
-
-    extern "C" fn now(_: Ctx<'_>) -> u64 {
-        NOW_NS
-    }
-
-    const BASE: Host = host::<Det>();
-
-    pub static HOST: Host = Host::new(
-        0,
-        HostFns {
-            now: Some(now),
-            mono: Some(now),
-            random: BASE.fns().random,
-            crypto: BASE.fns().crypto,
-            log: BASE.fns().log,
-            log_level: BASE.fns().log_level,
-            grow: BASE.fns().grow,
-            deployment: BASE.fns().deployment,
-            service: BASE.fns().service,
-        },
-    );
-}
 
 /// How the scripted server asks the store to authenticate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -409,35 +313,6 @@ impl Server {
         }
         out
     }
-}
-
-/// One OK NEED_RES record: head (tag, reserved, body length), NeedResRec (op, status, a, b, lens, reserved), data0,
-/// data1, zero padding to 8.
-fn need_res(out: &mut Vec<u8>, op: u32, a: u64, b: u64, data0: &[u8], data1: &[u8]) {
-    let len = u32::try_from(40 + data0.len() + data1.len()).expect("a small result");
-    out.extend_from_slice(&tag::NEED_RES.to_ne_bytes());
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&len.to_ne_bytes());
-    out.extend_from_slice(&op.to_ne_bytes());
-    out.extend_from_slice(&need_status::OK.to_ne_bytes());
-    out.extend_from_slice(&a.to_ne_bytes());
-    out.extend_from_slice(&b.to_ne_bytes());
-    out.extend_from_slice(&u32::try_from(data0.len()).expect("small").to_ne_bytes());
-    out.extend_from_slice(&u32::try_from(data1.len()).expect("small").to_ne_bytes());
-    out.extend_from_slice(&0_u64.to_ne_bytes());
-    out.extend_from_slice(data0);
-    out.extend_from_slice(data1);
-    out.resize(out.len().next_multiple_of(8), 0);
-}
-
-/// One crossing as core's entry guard runs it: its status and answer bytes.
-fn cross(entry_index: u8, f: impl FnOnce(&mut OutLease) -> Status) -> (Status, Vec<u8>) {
-    let mut block = vec![0; MAX_OUT];
-    entry::guard_fixed(SLOT, entry_index, &mut block, |lease| {
-        let status = f(lease);
-        (status, lease.with_answer(<[u8]>::to_vec))
-    })
-    .expect("the entry guard ran")
 }
 
 /// The store's `open` with `url`, every NEED step answered by `server`: the open's final status and answer.
