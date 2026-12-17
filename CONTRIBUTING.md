@@ -23,7 +23,10 @@ at the pin); change them there, not here.
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
 strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests drive the plugin through `busbar-plugin-test` (the safe test host: no `unsafe`, no loader back doors; R131 scans for them). CI exports the
-absolute path of the release cdylib it built in its own step as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+absolute path of the release cdylib it built in its own step as `BUSBAR_PLUGIN_CDYLIB` (declared under
+`[package.metadata.busbar.test-artifacts]`). The Rust tests in this repository do not read it: they drive the
+linked header (`Admitted::linked`), so they do not check that the dropped-in library exists or exports
+`busbar_plugin`. That check is left to tooling outside this repository's tests.
 
 Keep product assertions in this repository. Exercise both the linked and the dropped-in image and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind

@@ -84,15 +84,13 @@ pub(crate) fn ssl_request_failed(address: &str) -> Error {
 }
 
 /// Which kind of session a connect accepts (libpq's `target_session_attrs`): the others libpq has
-/// (`primary`, `standby`, `prefer-standby`) are refused.
+/// are refused, `read-only` and the standby kinds too, since the store writes on every op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionAttrs {
     /// Any server.
     Any,
     /// A server that accepts writes (`transaction_read_only` is off).
     ReadWrite,
-    /// A server that does not (`transaction_read_only` is on).
-    ReadOnly,
 }
 
 /// One server to try: the name it is known by (the TLS check's server name, and what is shown), the
@@ -707,6 +705,8 @@ pub struct Client {
     registry: Arc<Registry<Statements>>,
     /// The connection's answer buffers, taken from [`Cache::spare`] for this op.
     scratch: Scratch,
+    /// Row bytes the current call may still keep ([`RETAINED_MAX`], reset per query or pipeline).
+    retain_room: usize,
 }
 
 impl Drop for Client {
@@ -897,6 +897,7 @@ impl Client {
             statements,
             registry: registry.clone(),
             scratch,
+            retain_room: RETAINED_MAX,
         };
         (client, known)
     }
@@ -928,7 +929,9 @@ impl Client {
             if !known {
                 self.batch_execute("DISCARD ALL").await?;
             }
-            return Ok(());
+            // A pooled server may have changed role since it was dialed (a failover): judged again,
+            // so a mismatch moves on to the next endpoint.
+            return self.check_session_attrs(cfg).await;
         }
         self.handshake(cfg, endpoint).await?;
         self.authenticated = true;
@@ -965,23 +968,14 @@ impl Client {
     }
 
     async fn check_session_attrs(&mut self, cfg: &Config) -> Result<(), Error> {
-        if cfg.target_session_attrs != SessionAttrs::Any {
+        if cfg.target_session_attrs == SessionAttrs::ReadWrite {
             let row = self.query_one("SHOW transaction_read_only", &[]).await?;
             let read_only: &str = row.try_get(0)?;
-            match (cfg.target_session_attrs, read_only) {
-                (SessionAttrs::ReadWrite, "on") => {
-                    return Err(Error::connect(
-                        "target_session_attrs=read-write refused this server: it does not allow \
-                         writes (transaction_read_only is on)",
-                    ));
-                }
-                (SessionAttrs::ReadOnly, "off") => {
-                    return Err(Error::connect(
-                        "target_session_attrs=read-only refused this server: it is not read-only \
-                         (transaction_read_only is off)",
-                    ));
-                }
-                _ => {}
+            if read_only == "on" {
+                return Err(Error::connect(
+                    "target_session_attrs=read-write refused this server: it does not allow \
+                     writes (transaction_read_only is on)",
+                ));
             }
         }
         Ok(())
@@ -1426,11 +1420,19 @@ impl Client {
                                 fields += 1;
                             }
                         }
-                        rows.row(Row {
+                        let row = Row {
                             columns: columns.clone(),
                             body,
                             fields,
-                        });
+                        };
+                        let size = row.wire_bytes();
+                        // A row kept past the call's room fails it: the rest drain unkept.
+                        if rows.row(row) {
+                            match self.retain_room.checked_sub(size) {
+                                Some(left) => self.retain_room = left,
+                                None => failed = Some(parse_err(OVER_RETAINED)),
+                            }
+                        }
                     }
                 }
                 Message::CommandComplete(c) => {
@@ -1491,6 +1493,7 @@ impl Client {
         s.owed = 0;
         s.sent.clear();
         s.budget_overflowed = false;
+        self.retain_room = RETAINED_MAX;
         self.pipeline_into(&mut s, stmts, &mut budget).await;
         s.budget_overflowed = budget.is_some_and(|b| b.overflowed);
         s.sent.clear();
@@ -1682,6 +1685,7 @@ impl Client {
     pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<&[Row], Error> {
         let mut rows = std::mem::take(&mut self.scratch.queried);
         rows.clear();
+        self.retain_room = RETAINED_MAX;
         let ran = self.run(sql, params, &mut rows).await;
         self.scratch.queried = rows;
         ran?;
@@ -1696,6 +1700,7 @@ impl Client {
     /// The one row `sql` answers.
     pub async fn query_one(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Row, Error> {
         let mut rows = First::default();
+        self.retain_room = RETAINED_MAX;
         self.run(sql, params, &mut rows).await?;
         match rows {
             First {
@@ -1868,14 +1873,22 @@ fn encode_bind<P: Params + ?Sized>(
 /// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
 /// [`Client::query_one`] the first and a count.
 trait Rows {
-    fn row(&mut self, row: Row);
+    /// Take a row; whether it is kept (charged against the call's [`RETAINED_MAX`]).
+    fn row(&mut self, row: Row) -> bool;
     /// The run failed: forget the rows it sent.
     fn clear(&mut self);
 }
 
+/// The most received row bytes one call (a query or a pipeline) keeps: far above any answer the
+/// store asks for (a 16 MiB page or read, a migration page), so only a server that ignores the
+/// statement's own bounds reaches it, and it fails the call instead of exhausting the host.
+const RETAINED_MAX: usize = 128 << 20;
+const OVER_RETAINED: &str = "the server answered more rows than the store keeps for one call";
+
 impl Rows for Vec<Row> {
-    fn row(&mut self, row: Row) {
+    fn row(&mut self, row: Row) -> bool {
         self.push(row);
+        true
     }
     fn clear(&mut self) {
         Vec::clear(self);
@@ -2004,17 +2017,18 @@ struct Queued<'a> {
 }
 
 impl Rows for Queued<'_> {
-    fn row(&mut self, row: Row) {
+    fn row(&mut self, row: Row) -> bool {
         self.stmt_rows += 1;
         if let Some(budget) = self.budget.as_deref_mut() {
             if budget.seen >= budget.skip
                 && (!budget.admit_row(&row) || self.rows.try_reserve(1).is_err())
             {
                 budget.overflow(self.rows);
-                return;
+                return false;
             }
         }
         self.rows.push_back(row);
+        true
     }
     fn clear(&mut self) {
         self.rows.truncate(self.start.min(self.rows.len()));
@@ -2025,7 +2039,9 @@ impl Rows for Queued<'_> {
 struct Discard;
 
 impl Rows for Discard {
-    fn row(&mut self, _: Row) {}
+    fn row(&mut self, _: Row) -> bool {
+        false
+    }
     fn clear(&mut self) {}
 }
 
@@ -2037,11 +2053,13 @@ struct First {
 }
 
 impl Rows for First {
-    fn row(&mut self, row: Row) {
+    fn row(&mut self, row: Row) -> bool {
         self.count += 1;
-        if self.row.is_none() {
-            self.row = Some(row);
+        if self.row.is_some() {
+            return false;
         }
+        self.row = Some(row);
+        true
     }
     fn clear(&mut self) {
         *self = Self::default();
@@ -2084,13 +2102,23 @@ impl Transaction<'_> {
     /// which is the pipeline's last (answers not read before it are dropped). Only a transaction
     /// that wrote nothing commits this way: the server has committed before the caller judged
     /// any answer. A pipeline that stopped early ends in its failure, and the transaction stays
-    /// open to be rolled back.
+    /// open to be rolled back. An unread answer's failure is the error: a `COMMIT` in an aborted
+    /// transaction answers its `ROLLBACK` without one, so the last answer alone would hide it.
     pub(crate) fn committed(mut self) -> Result<(), Error> {
-        let mut last = None;
+        let mut answered = false;
+        let mut failed = None;
         while let Some(answer) = self.client.answer() {
-            last = Some(answer);
+            answered = true;
+            if failed.is_none() {
+                failed = answer.err();
+            }
         }
-        last.unwrap_or(Err(Error::new(Kind_::Closed)))?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if !answered {
+            return Err(Error::new(Kind_::Closed));
+        }
         self.done = true;
         Ok(())
     }

@@ -20,7 +20,7 @@
 //! effects; `COMMIT` (a first use of a slot adds one).
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
 use busbar_plugin_sdk::typed::store::plumbing::{
     self as slot, CommitSlot, Judgement, SlotRow, Use, Verdict,
 };
@@ -68,6 +68,8 @@ pub(crate) enum Failure {
     /// transaction did not apply. The code is kept so the operator can tell a permanent server refusal (a
     /// read-only standby, a revoked grant, a full disk) from a lost connection.
     Server(SqlCode),
+    /// The host's crypto refused or failed this store's SHA-256: the host's own class, not the server's.
+    Crypto(CryptoErr),
 }
 
 /// A server failure's SQLSTATE: the five ASCII characters `pgwire` checks before it keeps an
@@ -139,6 +141,7 @@ impl From<Failure> for Fail {
             Failure::Overloaded => Fail::failed(failed::F_LIMIT),
             Failure::Version(text) => Fail::refused_because(refused::R_VERSION, text),
             Failure::Server(code) => server_fail(code),
+            Failure::Crypto(e) => Fail::from(e),
         }
     }
 }
@@ -267,7 +270,7 @@ fn locator(h: Ctx<'_>, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32], Fai
     let mut digest = Digest::empty();
     h.services()
         .digest_into(Hash::Sha256, bytes.as_slice(), &mut digest)
-        .map_err(|_| Failure::Unavailable)?;
+        .map_err(Failure::Crypto)?;
     <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Failure::Corrupt)
 }
 
@@ -278,11 +281,11 @@ fn namespace_lock(h: Ctx<'_>, namespace: &[u8; 16]) -> Result<i64, Failure> {
     let mut digest = Digest::empty();
     h.services()
         .digest_into(Hash::Sha256, namespace, &mut digest)
-        .map_err(|_| Failure::Unavailable)?;
-    let head: [u8; 8] = digest.as_slice()[..8]
-        .try_into()
-        .map_err(|_| Failure::Corrupt)?;
-    Ok(i64::from_le_bytes(head) & i64::MAX)
+        .map_err(Failure::Crypto)?;
+    // A digest of any other length is refused, never sliced past its end.
+    let digest = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| Failure::Corrupt)?;
+    let (head, _) = digest.split_first_chunk::<8>().ok_or(Failure::Corrupt)?;
+    Ok(i64::from_le_bytes(*head) & i64::MAX)
 }
 
 /// Each namespace's native advisory-lock key, kept by the instance so the host's SHA-256 of a namespace
@@ -334,14 +337,31 @@ fn queried(a: At<'_>) -> bool {
 const LOCK_EXCLUSIVE: &str = "SELECT pg_catalog.pg_advisory_xact_lock($1)";
 const LOCK_SHARED: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)";
 // The transaction's `BEGIN` already set READ COMMITTED and synchronous commit (`pgwire`).
-pub(crate) const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
-pub(crate) const NOT_DURABLE: &str = "the postgres server would not keep a commit durably (fsync, full_page_writes, synchronous_commit, recovery or read-only)";
+// Two columns: the server's configuration, then its current state (judged by [`durable_verdict`]).
+pub(crate) const DURABLE: &str = "SELECT current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on', NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
+pub(crate) const NOT_DURABLE: &str = "the postgres server would not keep a commit durably (fsync, full_page_writes or synchronous_commit)";
+
+/// [`DURABLE`]'s answer: a configuration that can lose commits is refused as invalid; a standby or
+/// a read-only session is the server's current state, refused as its own 25006 would be (R_CONFLICT).
+pub(crate) fn durable_verdict(configured: bool, writable: bool) -> Result<(), Failure> {
+    if !configured {
+        return Err(Failure::Invalid(NOT_DURABLE));
+    }
+    if !writable {
+        return Err(Failure::Server(SqlCode(*b"25006")));
+    }
+    Ok(())
+}
 const BIND: &str = "SELECT singleton,facts FROM busbar_persistence_v4.metadata";
 const NOW: &str = "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint";
 const BOUND_CLOCK: &str = "SELECT singleton,facts,floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint FROM busbar_persistence_v4.metadata";
 const GET: &str = "SELECT namespace,key,value FROM busbar_persistence_v4.records WHERE locator=$1";
-// The address a locator holds, without its value: a delete's collision check reads nothing more.
+// The address a locator holds, without its value: a delete's collision check and an absence
+// condition read nothing more.
 const ADDRESS: &str = "SELECT namespace,key FROM busbar_persistence_v4.records WHERE locator=$1";
+// An exact condition's record: its value only when its length is the expected one ($2), so a check
+// never holds more stored bytes than its request carried.
+const MATCH: &str = "SELECT namespace,key,CASE WHEN octet_length(value)=$2::int4 THEN value END FROM busbar_persistence_v4.records WHERE locator=$1";
 const SLOT_ROW: &str = "SELECT seq,fp,verdict,observed FROM busbar_persistence_v4.slots WHERE writer=$1 AND slot=$2 FOR UPDATE";
 const SLOT_PLACEHOLDER: &str =
     "INSERT INTO busbar_persistence_v4.slots VALUES($1,$2,0,'\\x',0,0) ON CONFLICT DO NOTHING";
@@ -443,6 +463,8 @@ enum Q<'a> {
     Get(At<'a>),
     /// The address a locator holds ([`ADDRESS`]).
     Address(At<'a>),
+    /// An exact condition's record, its value only at the expected length ([`MATCH`]).
+    Match(At<'a>, i32),
     /// A writer's slot row, locked ([`SLOT_ROW`]).
     SlotRow([u8; 16], i32),
     /// A writer's first use of a slot ([`SLOT_PLACEHOLDER`]).
@@ -487,7 +509,7 @@ impl Params for Q<'_> {
         match self {
             Self::Durable | Self::Bind | Self::Now | Self::Commit => 0,
             Self::Lock(..) | Self::Get(..) | Self::Address(..) | Self::CloseSlots(_) => 1,
-            Self::SlotRow(..) | Self::Placeholder(..) => 2,
+            Self::SlotRow(..) | Self::Placeholder(..) | Self::Match(..) => 2,
             Self::Delete(_) => 3,
             Self::Put(..) | Self::Advance(..) => 4,
             Self::DeleteRange(..) => 5,
@@ -499,10 +521,16 @@ impl Params for Q<'_> {
         match (*self, k) {
             (Self::Durable | Self::Bind | Self::Now | Self::Commit, _) => Ok(IsNull::Yes),
             (Self::Lock(_, key), _) => to(&key),
-            (Self::Get(at) | Self::Address(at) | Self::Put(at, _) | Self::Delete(at), 0) => {
-                to(&&at.locator[..])
-            }
+            (
+                Self::Get(at)
+                | Self::Address(at)
+                | Self::Match(at, _)
+                | Self::Put(at, _)
+                | Self::Delete(at),
+                0,
+            ) => to(&&at.locator[..]),
             (Self::Get(..) | Self::Address(..), _) => Ok(IsNull::Yes),
+            (Self::Match(_, length), _) => to(&length),
             (Self::Put(at, _) | Self::Delete(at), 1) => to(&&at.namespace[..]),
             (Self::Put(at, _) | Self::Delete(at), 2) => to(&at.key),
             (Self::Put(_, value), _) => to(&value),
@@ -554,6 +582,7 @@ impl Query for Q<'_> {
             Self::Now => NOW,
             Self::Get(_) => GET,
             Self::Address(_) => ADDRESS,
+            Self::Match(..) => MATCH,
             Self::SlotRow(..) => SLOT_ROW,
             Self::Placeholder(..) => SLOT_PLACEHOLDER,
             Self::Scan { .. } => SCAN,
@@ -627,9 +656,8 @@ async fn begin_budgeted<'s>(
         .transaction_then_budgeted(&mut std::iter::once(Q::Durable).chain(first), budget)
         .await
         .map_err(db)?;
-    if !one(&mut tx)?.try_get::<_, bool>(0).map_err(db)? {
-        return Err(Failure::Invalid(NOT_DURABLE));
-    }
+    let row = one(&mut tx)?;
+    durable_verdict(row.try_get(0).map_err(db)?, row.try_get(1).map_err(db)?)?;
     Ok(tx)
 }
 
@@ -679,10 +707,14 @@ async fn admitted(tx: &mut Transaction<'_>) -> Result<Info, Failure> {
     }
     let bytes: &[u8] = rows[0].try_get(1).map_err(db)?;
     let facts = metadata::decode(bytes).ok_or(Failure::Corrupt)?;
+    // This store writes only a local marker: any other durability is not its own, whatever its version.
+    if !facts.local {
+        return Err(Failure::Corrupt);
+    }
     if facts.physical_version < PHYSICAL_VERSION {
         return Err(Failure::Version(slot::RECEIPT_ERA_REFUSAL));
     }
-    if facts.physical_version != PHYSICAL_VERSION || !facts.local {
+    if facts.physical_version != PHYSICAL_VERSION {
         return Err(Failure::Version(
             "NEWER: this store was written by a newer busbar store format",
         ));
@@ -767,9 +799,13 @@ fn bound_row(row: &Row, info: Info) -> Result<(), Failure> {
     if !row.try_get::<_, bool>(0).map_err(db)? {
         return Err(Failure::Corrupt);
     }
-    let facts: &[u8] = row.try_get(1).map_err(db)?;
+    bound_facts(row.try_get(1).map_err(db)?, info)
+}
+
+/// The metadata bytes name this dataset, this format and local durability, as open admitted it.
+fn bound_facts(facts: &[u8], info: Info) -> Result<(), Failure> {
     match metadata::decode(facts) {
-        Some(f) if f.info == info && f.physical_version == PHYSICAL_VERSION => Ok(()),
+        Some(f) if f.info == info && f.physical_version == PHYSICAL_VERSION && f.local => Ok(()),
         _ => Err(Failure::Corrupt),
     }
 }
@@ -1304,6 +1340,18 @@ fn record_columns(verdict: Verdict, observed_at: u64) -> Result<(i16, i64), Fail
 /// The slot a slotted send holds: its index and sequence as the columns bind them.
 type Row3 = (i32, i64);
 
+/// A send's slot as its columns bind it, refused before any read when it cannot be recorded: the
+/// slot is below MAX_SLOTS, so it fits int4; a sequence beyond int8 does not.
+fn slot_columns(slot: CommitSlot) -> Result<Option<Row3>, Failure> {
+    Ok(match slot {
+        CommitSlot::Slotted { slot, seq } => Some((
+            i32::try_from(slot).map_err(|_| Failure::Invalid("slot beyond int4"))?,
+            i64::try_from(seq).map_err(|_| Failure::Invalid("sequence beyond int8"))?,
+        )),
+        CommitSlot::SelfFenced => None,
+    })
+}
+
 /// Record an evaluated verdict in the locked slot row (a self-fenced send has none).
 async fn record(
     tx: &mut Transaction<'_>,
@@ -1343,7 +1391,7 @@ async fn evaluated(
 ) -> Result<wire::Committed, Failure> {
     if row.is_some() {
         record(&mut tx, writer, row, fp, verdict, observed_at).await?;
-        tx.commit().await.map_err(|_| Failure::Unavailable)?;
+        tx.commit().await.map_err(db)?;
     }
     Ok(committed(verdict.code(), observed_at, info))
 }
@@ -1356,15 +1404,51 @@ fn ats_of<'a>(h: Ctx<'_>, conds: &[slot::Cond<'a>]) -> Result<Vec<At<'a>>, Failu
         .collect()
 }
 
+/// The read a FENCE or PREDICATE needs: an exact one its value at the expected length
+/// ([`MATCH`]), any other only the address ([`ADDRESS`]).
+fn cond_q<'a>(c: &slot::Cond<'_>, at: At<'a>) -> Q<'a> {
+    match i32::try_from(c.expected.len()) {
+        Ok(length) if c.tag == wire::PREDICATE_EXACT => Q::Match(at, length),
+        _ => Q::Address(at),
+    }
+}
+
+/// The reads of `conds` (at `ats`) that ask the server, in order.
+fn cond_reads<'a, 'b>(
+    conds: &'b [slot::Cond<'a>],
+    ats: &'b [At<'a>],
+) -> impl Iterator<Item = Q<'a>> + Send + 'b {
+    conds
+        .iter()
+        .zip(ats)
+        .filter(|(_, a)| queried(**a))
+        .map(|(c, a)| cond_q(c, *a))
+}
+
 /// Whether a FENCE or PREDICATE holds against the record the server answered for it (the next
-/// answer).
+/// answer, read by [`cond_q`]).
 fn holds(tx: &mut Transaction<'_>, c: &slot::Cond<'_>, at: At<'_>) -> Result<bool, Failure> {
-    fetched(tx, at, |value| Ok(slot::holds(c.tag, c.expected, value)))
+    if !queried(at) {
+        return Ok(slot::holds(c.tag, c.expected, None));
+    }
+    let Some(row) = opt(tx)? else {
+        return Ok(slot::holds(c.tag, c.expected, None));
+    };
+    same_address(&row, at)?;
+    match cond_q(c, at) {
+        // A value of another length is answered NULL: present, and not the expected value.
+        Q::Match(..) => {
+            let value: Option<&[u8]> = row.try_get(2).map_err(db)?;
+            Ok(value.is_some_and(|v| slot::holds(c.tag, c.expected, Some(v))))
+        }
+        // Only an absence reads the address alone, and a present record fails it.
+        _ => Ok(false),
+    }
 }
 
 /// Exact binary parameter lengths of the statements that carry candidate-sized data.
-/// Point conditions bind only their fixed SHA-256 locator; expected values are compared
-/// locally. Locks, metadata, clocks, slots and generation advances use fixed-width
+/// Point conditions bind only their fixed SHA-256 locator and an int4 length; expected values
+/// are compared locally. Locks, metadata, clocks, slots and generation advances use fixed-width
 /// parameters (at most six, with at most 32 bytes each), so their Bind frames fit even
 /// the longest generated statement name. SQL texts and the other frontend frames are
 /// fixed and representable. A transaction is a sequence of frames, not one sized frame.
@@ -1390,6 +1474,12 @@ fn mutation_bind(m: &slot::Mut<'_>) -> Result<(&'static str, [usize; 5], usize),
     })
 }
 
+/// Whether a scan page continued past the record a PUT stores can carry it (with its key as NEXT):
+/// one that cannot would stop every scan of its namespace there, so it is never stored.
+fn scannable(m: &slot::Mut<'_>) -> bool {
+    m.tag != wire::MUTATION_PUT || scan_row_fits(m.key.len(), m.value.len())
+}
+
 /// A refusal is specific to this immutable candidate's outgoing representation. Nothing
 /// has begun and no mutation, slot, or generation work has been sent. Passing this check
 /// must never reclassify errors from the later transaction as permanent capacity.
@@ -1397,6 +1487,9 @@ async fn candidate_representable(s: &mut Session, c: &slot::Commit<'_>) -> Resul
     use crate::pgtypes::Type;
 
     for m in &c.mutations {
+        if !scannable(m) {
+            return Ok(false);
+        }
         let (sql, lengths, count) = mutation_bind(m)?;
         let types = [
             Type::BYTEA,
@@ -1534,14 +1627,7 @@ pub(crate) async fn commit(
     }
     // The native conformance subject's crash injection (tests only): see [`Cut`].
     let mut cut = Cut::take(info.dataset);
-    // The slot is below MAX_SLOTS, so it fits int4; a sequence beyond int8 cannot be recorded.
-    let row: Option<Row3> = match c.head.slot {
-        CommitSlot::Slotted { slot, seq } => Some((
-            i32::try_from(slot).map_err(|_| Failure::Invalid("slot beyond int4"))?,
-            i64::try_from(seq).map_err(|_| Failure::Invalid("sequence beyond int8"))?,
-        )),
-        CommitSlot::SelfFenced => None,
-    };
+    let row = slot_columns(c.head.slot)?;
     if !candidate_representable(s, c).await? {
         let observed_at = capacity_observation(s, info).await?;
         return Ok(committed(wire::COMMIT_CAPACITY_REFUSED, observed_at, &info));
@@ -1562,9 +1648,9 @@ pub(crate) async fn commit(
     // generations. They are reads under the locks already taken; one sent ahead of a refusal
     // changes nothing.
     let checks = || {
-        gets(&fences)
+        cond_reads(&c.head.fences, &fences)
             .chain([Q::Now])
-            .chain(gets(&predicates))
+            .chain(cond_reads(&c.predicates, &predicates))
             .chain(generations.iter().map(|(at, _)| Q::Get(*at)))
     };
     // The locks, the binding, the locked slot row (a slotted send) and the checks: one round trip.
@@ -1585,7 +1671,9 @@ pub(crate) async fn commit(
             None => {
                 // A concurrent first use blocks here on the in-progress tuple; the re-select (a new
                 // statement snapshot) then sees its committed row. The checks are read again behind
-                // it: their first answers are from before that wait.
+                // it: their first answers are from before that wait, but a failure among them is
+                // the transaction's real cause, so it is answered before the second pipeline.
+                tx.drain_answers().map_err(db)?;
                 tx.pipeline(
                     &mut [Q::Placeholder(writer, index), Q::SlotRow(writer, index)]
                         .into_iter()
@@ -1659,7 +1747,7 @@ pub(crate) async fn commit(
     };
     write_effects(&mut tx, h, &c.mutations, &advances, &applied, &mut cut).await?;
     cut.at()?;
-    tx.commit().await.map_err(|_| Failure::Unavailable)?;
+    tx.commit().await.map_err(db)?;
     cut.at()?;
     Ok(committed(wire::COMMIT_APPLIED, observed_at, &info))
 }
