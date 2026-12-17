@@ -64,6 +64,15 @@ deny = [
     { crate = "hmac", reason = "HMAC goes through busbar-crypto (core #289)" },
     { crate = "md-5", wrappers = ["busbar-crypto-backend"], reason = "MD5 only as busbar-crypto-backend's Q9a legacy exception (core #289)" },
     { crate = "rand", wrappers = ["dimpl"], reason = "randomness goes through busbar-crypto (core #289); rand only under its DTLS stack" },
+    # The other RNG and digest crates (tests/crypto_seam.rs DIRECT): getrandom only under the crates that
+    # reach it today, so a direct edge from this workspace is refused; the rest have no place at all.
+    { crate = "getrandom", wrappers = ["ahash", "jsonschema", "referencing"], reason = "randomness goes through busbar-crypto (core #289)" },
+    { crate = "rand_core", reason = "randomness goes through busbar-crypto (core #289)" },
+    { crate = "md5", reason = "MD5 goes through busbar-crypto (core #289)" },
+    { crate = "sha1", reason = "digests go through busbar-crypto (core #289)" },
+    { crate = "sha-1", reason = "digests go through busbar-crypto (core #289)" },
+    { crate = "sha3", reason = "digests go through busbar-crypto (core #289)" },
+    { crate = "blake3", reason = "digests go through busbar-crypto (core #289)" },
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi"], reason = "dynamic libraries load only through busbar-ffi's door to an image (feature loader), the one unsafe crate, driven by busbar-plugin-loader's stage" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
