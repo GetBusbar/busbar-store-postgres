@@ -85,11 +85,12 @@ fn hostaddr_is_dialled_and_host_is_the_name() {
     assert_eq!(c.targets()[1].1, "10.0.0.2:2");
 }
 
-/// D10 (RED before: any value was accepted and ignored): `target_session_attrs` is `any`,
-/// `read-write` or `read-only` (the 1.5.5 driver's set); anything else is refused naming them.
+/// D10 (RED before: any value was accepted and ignored): `target_session_attrs` is `any` or
+/// `read-write`; anything else is refused naming them. `read-only` is refused at parse: every op
+/// needs a writable server, so it could never open.
 #[test]
 fn target_session_attrs_takes_the_drivers_values_only() {
-    for ok in ["any", "read-write", "read-only"] {
+    for ok in ["any", "read-write"] {
         Config::parse(&format!(
             "host=db user=u sslmode=disable target_session_attrs={ok}"
         ))
@@ -102,6 +103,9 @@ fn target_session_attrs_takes_the_drivers_values_only() {
         e.to_string().contains("read-write"),
         "names the accepted values: {e}"
     );
+    let e =
+        Config::parse("host=db user=u target_session_attrs=read-only sslmode=disable").unwrap_err();
+    assert!(e.to_string().contains("writable primary"), "{e}");
 }
 
 /// D9 (RED before: both were accepted and silently ignored): this client has no SCRAM-PLUS, so
