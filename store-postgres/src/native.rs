@@ -15,9 +15,10 @@
 //! each namespace once, exclusive if mutated, else shared. A scan locks its namespace shared; a clock locks
 //! nothing. A scan page is one READ COMMITTED `SELECT`, a consistent statement snapshot.
 //!
-//! Round trips: a read, a scan page and a clock are one each (their `COMMIT` rides behind their
-//! statements: they write nothing). A commit is three: the locks, the slot row and every check; the
-//! effects; `COMMIT` (a first use of a slot adds one).
+//! With prepared statements, a read, scan page or clock fits one round trip when its pipeline
+//! fits one wire batch. Larger pipelines take one trip per batch. Reads group up to 128 locators
+//! per lookup and send COMMIT behind the lookups. A commit has separate pipelines for checks
+//! and effects, then COMMIT. A slot's first use adds a pipeline.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
@@ -79,7 +80,7 @@ pub(crate) struct SqlCode([u8; 5]);
 
 impl SqlCode {
     /// The SQLSTATE of a server failure; `None` for any other driver error.
-    fn of(e: &crate::pgwire::Error) -> Option<Self> {
+    pub(crate) fn of(e: &crate::pgwire::Error) -> Option<Self> {
         let code: [u8; 5] = e.code()?.code().as_bytes().try_into().ok()?;
         Some(Self(code))
     }
@@ -98,31 +99,29 @@ impl SqlCode {
 /// with its SQLSTATE named.
 #[cold]
 #[inline(never)]
-fn server_fail(code: SqlCode) -> Fail {
+pub(crate) fn server_fail(code: SqlCode, diagnostic: Option<String>) -> Fail {
     let text = code.as_str();
+    let message = |fallback: &str| {
+        diagnostic
+            .unwrap_or_else(|| crate::cold::rendered(&format_args!("{fallback} (SQLSTATE {text})")))
+    };
     match code.0 {
-        [b'2', b'8', ..] | [b'4', b'2', b'5', b'0', b'1'] => Fail::refused_format(
+        [b'2', b'8', ..] | [b'4', b'2', b'5', b'0', b'1'] => Fail::refused_because(
             refused::R_DENIED,
-            format_args!("postgres denied the store's role (SQLSTATE {text})"),
+            message("postgres denied the store's role"),
         ),
-        [b'2', b'5', ..] => Fail::refused_format(
+        [b'2', b'5', ..] => Fail::refused_because(
             refused::R_CONFLICT,
-            format_args!(
-                "postgres refused the transaction in its current state, e.g. a read-only \
-                 standby (SQLSTATE {text})"
+            message(
+                "postgres refused the transaction in its current state, e.g. a read-only standby",
             ),
         ),
-        [b'5', b'3', ..] => Fail::failed_because(
-            failed::F_UPSTREAM,
-            crate::cold::rendered(&format_args!(
-                "postgres is out of resources (SQLSTATE {text})"
-            )),
-        ),
+        [b'5', b'3', ..] => {
+            Fail::failed_because(failed::F_UPSTREAM, message("postgres is out of resources"))
+        }
         _ => Fail::failed_because(
             failed::F_UNAVAILABLE,
-            crate::cold::rendered(&format_args!(
-                "postgres connection unavailable (SQLSTATE {text})"
-            )),
+            message("postgres connection unavailable"),
         ),
     }
 }
@@ -140,7 +139,7 @@ impl From<Failure> for Fail {
             ),
             Failure::Overloaded => Fail::failed(failed::F_LIMIT),
             Failure::Version(text) => Fail::refused_because(refused::R_VERSION, text),
-            Failure::Server(code) => server_fail(code),
+            Failure::Server(code) => server_fail(code, None),
             Failure::Crypto(e) => Fail::from(e),
         }
     }
@@ -355,6 +354,12 @@ pub(crate) fn durable_verdict(configured: bool, writable: bool) -> Result<(), Fa
 const BIND: &str = "SELECT singleton,facts FROM busbar_persistence_v4.metadata";
 const NOW: &str = "SELECT floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint";
 const BOUND_CLOCK: &str = "SELECT singleton,facts,floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint FROM busbar_persistence_v4.metadata";
+// A locator takes 36 bytes in bytea[]. Keep each group comfortably inside an 8 KiB batch.
+// Ordinality and the outer join give one row per input, including duplicates and misses.
+const READ_GROUP: usize = 128;
+const GET_MANY: &str = "SELECT r.namespace,r.key,r.value FROM \
+    pg_catalog.unnest($1::bytea[]) WITH ORDINALITY AS q(locator,ord) \
+    LEFT JOIN busbar_persistence_v4.records r ON r.locator=q.locator ORDER BY q.ord";
 const GET: &str = "SELECT namespace,key,value FROM busbar_persistence_v4.records WHERE locator=$1";
 // The address a locator holds, without its value: a delete's collision check and an absence
 // condition read nothing more.
@@ -461,6 +466,8 @@ enum Q<'a> {
     Now,
     /// The record at an address ([`GET`]).
     Get(At<'a>),
+    /// A bounded group of point lookups in request order ([`GET_MANY`]).
+    GetMany(&'a [&'a [u8]]),
     /// The address a locator holds ([`ADDRESS`]).
     Address(At<'a>),
     /// An exact condition's record, its value only at the expected length ([`MATCH`]).
@@ -508,7 +515,11 @@ impl Params for Q<'_> {
     fn count(&self) -> usize {
         match self {
             Self::Durable | Self::Bind | Self::Now | Self::Commit => 0,
-            Self::Lock(..) | Self::Get(..) | Self::Address(..) | Self::CloseSlots(_) => 1,
+            Self::Lock(..)
+            | Self::Get(..)
+            | Self::GetMany(..)
+            | Self::Address(..)
+            | Self::CloseSlots(_) => 1,
             Self::SlotRow(..) | Self::Placeholder(..) | Self::Match(..) => 2,
             Self::Delete(_) => 3,
             Self::Put(..) | Self::Advance(..) => 4,
@@ -521,6 +532,7 @@ impl Params for Q<'_> {
         match (*self, k) {
             (Self::Durable | Self::Bind | Self::Now | Self::Commit, _) => Ok(IsNull::Yes),
             (Self::Lock(_, key), _) => to(&key),
+            (Self::GetMany(locators), _) => to(&locators),
             (
                 Self::Get(at)
                 | Self::Address(at)
@@ -581,6 +593,7 @@ impl Query for Q<'_> {
             Self::Bind => BIND,
             Self::Now => NOW,
             Self::Get(_) => GET,
+            Self::GetMany(_) => GET_MANY,
             Self::Address(_) => ADDRESS,
             Self::Match(..) => MATCH,
             Self::SlotRow(..) => SLOT_ROW,
@@ -612,11 +625,6 @@ fn lock_stmts(plan: &[(i64, bool)]) -> impl Iterator<Item = Q<'_>> + Send + '_ {
     plan.iter().map(|&(key, exclusive)| Q::Lock(exclusive, key))
 }
 
-/// The reads of `ats` that ask the server, in order.
-fn gets<'a, 'b>(ats: &'b [At<'a>]) -> impl Iterator<Item = Q<'a>> + Send + 'b {
-    ats.iter().copied().filter(|a| queried(*a)).map(Q::Get)
-}
-
 /// The plan's native keys: the SDK's order, each namespace's hash as its key.
 fn plan_of(
     locks: &NsLocks,
@@ -638,7 +646,7 @@ fn locked(tx: &mut Transaction<'_>, plan: &[(i64, bool)]) -> Result<(), Failure>
 }
 
 /// Begin, refuse a server that would not keep a commit, and run the op's `first` statements
-/// behind them: one round trip. `first` is locks and reads, which a refusal rolls back or ignores.
+/// behind them in the same pipeline. `first` is locks and reads, which a refusal rolls back or ignores.
 async fn begin<'s>(
     s: &'s mut Session,
     first: &mut (dyn Iterator<Item = Q<'_>> + Send),
@@ -752,6 +760,10 @@ pub(crate) async fn validate_schema(tx: &mut crate::pgwire::Client) -> Result<()
             return Err(Failure::Corrupt);
         }
     }
+    // Keep pg_get_constraintdef's spelling independent of the role's identifier quoting.
+    tx.batch_execute("SET LOCAL quote_all_identifiers = off")
+        .await
+        .map_err(db)?;
     // PostgreSQL 18 also lists each column's NOT NULL here (contype 'n'); those are judged above through
     // `attnotnull`, so only an unvalidated one (`NOT NULL NOT VALID`) counts as an extra constraint.
     let constraints = tx.query("SELECT c.relname::text,pg_catalog.pg_get_constraintdef(k.oid)::text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='busbar_persistence_v4' AND (k.contype<>'n' OR NOT k.convalidated) ORDER BY c.relname,k.contype,k.conname", &[]).await.map_err(db)?;
@@ -1034,17 +1046,20 @@ pub(crate) async fn read(
         .iter()
         .map(|(namespace, key)| At::new(h, *namespace, key))
         .collect::<Result<Vec<_>, _>>()?;
-    // The locks, the binding, the clock and every value: one round trip. The values are read
+    // Pipeline the locks, binding, clock and grouped lookups. The values are read
     // behind the clock a time guard is judged at; a failed guard answers none of them.
     // Charge retained value rows and answer framing as frames arrive so oversized READs stop
     // retaining rows before exhausting memory.
     let skip = 4usize.saturating_add(plan.len());
     let mut answer_start = Some(sized(std::mem::size_of::<wire::ReadDone>()));
-    let mut queried_count = 0usize;
+    let mut locators = Vec::new();
+    locators
+        .try_reserve_exact(ats.len())
+        .map_err(|_| Failure::Overloaded)?;
     let mut total_key_bytes = 0usize;
-    for &a in &ats {
-        if queried(a) {
-            queried_count += 1;
+    for a in &ats {
+        if queried(*a) {
+            locators.push(a.locator.as_slice());
             total_key_bytes = total_key_bytes.saturating_add(a.key.len());
         } else {
             answer_start = answer_start.and_then(|used| read_admits(used, 0));
@@ -1052,7 +1067,7 @@ pub(crate) async fn read(
     }
     let retained_limit = ANSWER_MAX
         .saturating_add(total_key_bytes)
-        .saturating_add(queried_count.saturating_mul(32));
+        .saturating_add(locators.len().saturating_mul(32));
     let budget = ReadBudget::new(
         skip,
         answer_start,
@@ -1064,7 +1079,7 @@ pub(crate) async fn read(
         s,
         &mut lock_stmts(&plan)
             .chain([Q::Bind, Q::Now])
-            .chain(gets(&ats))
+            .chain(locators.chunks(READ_GROUP).map(Q::GetMany))
             .chain([Q::Commit]),
         Some(budget),
     )
@@ -1089,13 +1104,34 @@ pub(crate) async fn read(
     values
         .try_reserve_exact(ats.len())
         .map_err(|_| Failure::Overloaded)?;
-    for a in &ats {
-        let val = fetched(&mut tx, *a, |v| {
-            let len = v.map_or(0, <[u8]>::len);
-            room_used = read_admits(room_used, len).ok_or(Failure::Overloaded)?;
-            v.map(held).transpose()
-        })?;
-        values.push(val);
+    let mut index = 0usize;
+    for &a in &ats {
+        let value = if queried(a) {
+            if index.is_multiple_of(READ_GROUP)
+                && next(&mut tx)?.0 != (locators.len() - index).min(READ_GROUP)
+            {
+                return Err(Failure::Corrupt);
+            }
+            index += 1;
+            let row = tx.row().ok_or(Failure::Unavailable)?;
+            match row.try_get::<_, Option<&[u8]>>(2).map_err(db)? {
+                Some(bytes) => {
+                    same_address(&row, a)?;
+                    Some(held(bytes)?)
+                }
+                None if row.try_get::<_, Option<&[u8]>>(0).map_err(db)?.is_none()
+                    && row.try_get::<_, Option<&[u8]>>(1).map_err(db)?.is_none() =>
+                {
+                    None
+                }
+                None => return Err(Failure::Corrupt),
+            }
+        } else {
+            None
+        };
+        room_used = read_admits(room_used, value.as_ref().map_or(0, Held::len))
+            .ok_or(Failure::Overloaded)?;
+        values.push(value);
     }
     tx.committed().map_err(db)?;
     Ok(Read::Values {
@@ -1389,6 +1425,9 @@ async fn evaluated(
     observed_at: u64,
     info: &Info,
 ) -> Result<wire::Committed, Failure> {
+    // A later check may already have aborted the transaction. Preserve its original SQLSTATE
+    // before any attempt to record the verdict can replace it with 25P02.
+    tx.drain_answers().map_err(db)?;
     if row.is_some() {
         record(&mut tx, writer, row, fp, verdict, observed_at).await?;
         tx.commit().await.map_err(db)?;

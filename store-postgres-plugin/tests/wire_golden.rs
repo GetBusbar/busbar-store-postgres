@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The store's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open, info) for each settings bag of the conformance cases and one valid bag was recorded
-//! from the image before its port to the typed interface, and the image must answer exactly it. The open's NEEDs get
-//! the answer core gives when the database cannot be reached ([`golden::unreachable`]), which is deterministic. A
-//! changed byte fails here with the transcript.
+//! The original settings and unreachable-database golden covers describe, check and open.
+//! The companion `successful_open_and_info_match_the_wire_golden` in `r2_audit.rs` runs this
+//! same recorder against its deterministic native database and pins successful open and INFO.
 
 mod golden;
 

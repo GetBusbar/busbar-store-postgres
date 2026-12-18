@@ -512,6 +512,12 @@ impl Node {
 
     /// The value this node reads at (`namespace`, `key`), or `None`.
     fn read(&self, net: &mut Net, namespace: [u8; 16], key: &[u8]) -> Option<Vec<u8>> {
+        self.read_many(net, &[(namespace, key)])
+            .pop()
+            .expect("one VALUE")
+    }
+
+    fn read_many(&self, net: &mut Net, addresses: &[([u8; 16], &[u8])]) -> Vec<Option<Vec<u8>>> {
         let mut request = Reply::new();
         request
             .put_pod(
@@ -522,19 +528,27 @@ impl Node {
                 },
             )
             .expect("a read head");
-        request
-            .put_pod_tail(kind::tag::ADDRESS, &kind::AddressRec { namespace }, key)
-            .expect("an address");
+        for &(namespace, key) in addresses {
+            request
+                .put_pod_tail(kind::tag::ADDRESS, &kind::AddressRec { namespace }, key)
+                .expect("an address");
+        }
         let answer = self.call(net, Op::Read, request.as_bytes());
         let mut records = Records::new(&answer);
         let record = records.next_rec().expect("READ_DONE").expect("framed");
         assert_eq!(record.tag, kind::tag::READ_DONE);
         let done = record.pod::<kind::ReadDone>().expect("a ReadDone");
         assert_eq!(done.code, kind::READ_VALUES, "the read answers values");
-        let record = records.next_rec().expect("one VALUE").expect("framed");
-        assert_eq!(record.tag, kind::tag::VALUE);
-        let (value, bytes) = record.pod_tail::<kind::ValueRec>().expect("a ValueRec");
-        (value.found == 1).then(|| bytes.to_vec())
+        let values: Vec<_> = records
+            .map(|record| {
+                let record = record.expect("framed");
+                assert_eq!(record.tag, kind::tag::VALUE);
+                let (value, bytes) = record.pod_tail::<kind::ValueRec>().expect("a ValueRec");
+                (value.found == 1).then(|| bytes.to_vec())
+            })
+            .collect();
+        assert_eq!(values.len(), addresses.len());
+        values
     }
 
     /// This node commits `cand`: the COMMITTED code.
@@ -647,6 +661,55 @@ impl Cand {
     }
 }
 
+/// The loopback service only speaks plaintext. Never override an explicit transport choice.
+fn cluster_url(url: &str) -> Result<String, &'static str> {
+    use busbar_plugin_sdk::codec::percent_decode;
+
+    let mut disabled = false;
+    if let Some((_, query)) = url.split_once('?') {
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            let (key, value) = pair.split_once('=').ok_or("invalid cluster URL option")?;
+            if percent_decode(key.as_bytes(), false).as_deref() == Some(b"sslmode") {
+                if disabled {
+                    return Err("BUSBAR_TEST_POSTGRES_URL specifies sslmode more than once");
+                }
+                if percent_decode(value.as_bytes(), false).as_deref() != Some(b"disable") {
+                    return Err("the plaintext cluster test requires sslmode=disable");
+                }
+                disabled = true;
+            }
+        }
+    }
+    if disabled {
+        return Ok(url.to_owned());
+    }
+    let separator = if !url.contains('?') {
+        "?"
+    } else if url.ends_with(['?', '&']) {
+        ""
+    } else {
+        "&"
+    };
+    Ok(format!("{url}{separator}sslmode=disable"))
+}
+
+#[test]
+fn cluster_url_respects_existing_transport_options() {
+    for (input, expected) in [
+        ("", "?sslmode=disable"),
+        ("?user=u", "?user=u&sslmode=disable"),
+        ("?sslmode=disable&user=u", "?sslmode=disable&user=u"),
+        ("?ssl%6dode=dis%61ble", "?ssl%6dode=dis%61ble"),
+    ] {
+        assert_eq!(
+            cluster_url(&format!("postgres://db/d{input}")).unwrap(),
+            format!("postgres://db/d{expected}")
+        );
+    }
+    assert!(cluster_url("postgres://db/d?sslmode=require").is_err());
+    assert!(cluster_url("postgres://db/d?sslmode=disable&sslmode=disable").is_err());
+}
+
 /// The CI service's URL, or `None` locally (CI must provide it: the case never skips there).
 fn server() -> Option<String> {
     match std::env::var("BUSBAR_TEST_POSTGRES_URL") {
@@ -732,10 +795,7 @@ fn the_live_hosts_digests_are_the_published_vectors() {
 #[test]
 fn promise_postgres_store_is_shared_durable_and_multi_node() {
     let Some(url) = server() else { return };
-    let url = format!(
-        "{url}{}sslmode=disable",
-        if url.contains('?') { '&' } else { '?' }
-    );
+    let url = cluster_url(url.trim()).expect("invalid BUSBAR_TEST_POSTGRES_URL");
     let settings = format!(r#"{{"url":"{url}"}}"#).into_bytes();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -796,6 +856,21 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
             "node a reads it"
         );
     }
+
+    // Cross a lookup group boundary with duplicates, a missing key and multiple namespaces.
+    let mut addresses = vec![(keys, records[0].1); 127];
+    addresses.extend([
+        (usage, b"missing".as_slice()),
+        (audit, records[2].1),
+        (keys, records[0].1),
+    ]);
+    let values = b.read_many(&mut net, &addresses);
+    assert!(values[..127]
+        .iter()
+        .all(|v| v.as_deref() == Some(records[0].2)));
+    assert_eq!(values[127], None);
+    assert_eq!(values[128].as_deref(), Some(records[2].2));
+    assert_eq!(values[129], values[0]);
 
     // A stale node loses its conditional update. Node a seeds a shared counter at 7; both nodes read 7.
     let counter: &[u8] = b"usage/vk_rc1_cluster/counter";
