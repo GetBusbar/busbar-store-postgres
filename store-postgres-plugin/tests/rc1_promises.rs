@@ -418,7 +418,7 @@ fn promise_pg_default_auth_a_server_requiring_no_password_is_admitted() {
     );
     assert_eq!(
         status.0,
-        Status::FAILED.0,
+        Status::REFUSED.0,
         "the scripted data step error ends the open"
     );
 }
@@ -493,7 +493,15 @@ fn promise_pg_explicit_require_auth_cleartext_is_answered_when_the_url_selects_i
 fn promise_pg_open_failure_a_server_error_names_its_sqlstate_and_message() {
     let mut server = Server::new(Auth::Trust);
     let (status, answer) = open(&url(None), &mut server);
-    assert_eq!(status.0, Status::FAILED.0, "the open failed");
+    assert_eq!(status.0, Status::REFUSED.0, "the grant was denied");
+    let failure = Records::new(&answer)
+        .map(|r| r.expect("framed answer"))
+        .find(|r| r.tag == tag::FAIL)
+        .expect("FAIL");
+    let (failure, _) = failure
+        .pod_tail::<busbar_plugin_sdk::records::FailRec>()
+        .expect("FailRec");
+    assert_eq!(failure.code, busbar_plugin_sdk::fail::refused::R_DENIED);
     let named = format!("{}: {}", DATA_STEP_ERROR.0, DATA_STEP_ERROR.1);
     assert!(
         contains(&answer, named.as_bytes()),
@@ -519,7 +527,7 @@ fn scram_a_server_proving_the_password_is_admitted() {
         server.sent_a(b'P'),
         "past authentication: the data step's first statement was sent"
     );
-    assert_eq!(status.0, Status::FAILED.0, "the scripted data step error");
+    assert_eq!(status.0, Status::REFUSED.0, "the scripted data step error");
     assert!(
         contains(&answer, DATA_STEP_ERROR.0.as_bytes()),
         "the open ended at the data step: {}",

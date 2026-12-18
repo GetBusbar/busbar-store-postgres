@@ -29,6 +29,8 @@ busbar-store-postgres = { path = "../store-postgres" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
+# Decode the cluster URL's query options the same way as the store.
+busbar-plugin-sdk = { workspace = true, features = ["codec"] }
 # The wire golden recorder (tests/golden) drives the linked image through its real entries over the host side.
 busbar-store-postgres = { path = "../store-postgres", features = ["golden"] }
 

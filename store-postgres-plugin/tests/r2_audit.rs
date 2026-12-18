@@ -23,8 +23,8 @@ use busbar_plugin_sdk::types::Status;
 use common::{cross, need_res, MAX_OUT};
 
 mod common;
-#[path = "common/det.rs"]
-mod det;
+mod golden;
+use golden::det;
 
 const MAX_STEPS: usize = 16_384;
 
@@ -37,6 +37,7 @@ const NOW_SECS: i64 = 1_767_225_600;
 const OID_BOOL: i32 = 16;
 const OID_BYTEA: i32 = 17;
 const OID_INT8: i32 = 20;
+const OID_INT2: i32 = 21;
 const OID_INT4: i32 = 23;
 const OID_TEXT: i32 = 25;
 const OID_BYTEA_ARRAY: i32 = 1001;
@@ -155,7 +156,8 @@ type SqlDesc = (Vec<i32>, Option<Vec<(&'static str, i32)>>);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Native,
-    MigrateOversizedDenylist,
+    FreshShadowed,
+    Legacy,
 }
 
 struct MockPg {
@@ -169,8 +171,11 @@ struct MockPg {
     bound_stmt: String,
     read_keys: Vec<Vec<u8>>,
     value_size: usize,
-    get_executes: usize,
+    get_groups: Vec<usize>,
+    created_schema: bool,
+    quotes_off: bool,
     denylist_reason: String,
+    resumed_denylist: bool,
     saw_rollback: bool,
     saw_commit: bool,
     saw_record_insert: bool,
@@ -191,8 +196,11 @@ impl MockPg {
             bound_stmt: String::new(),
             read_keys: Vec::new(),
             value_size: 1 << 20,
-            get_executes: 0,
+            get_groups: Vec::new(),
+            created_schema: false,
+            quotes_off: false,
             denylist_reason: String::new(),
+            resumed_denylist: false,
             saw_rollback: false,
             saw_commit: false,
             saw_record_insert: false,
@@ -202,7 +210,7 @@ impl MockPg {
     }
 
     fn reset_op_counters(&mut self) {
-        self.get_executes = 0;
+        self.get_groups.clear();
         self.saw_rollback = false;
         self.saw_commit = false;
         self.saw_record_insert = false;
@@ -338,9 +346,24 @@ impl MockPg {
             )
         } else if sql.contains("FROM \"public\".\"store_revision\"") {
             (vec![], Some(vec![("revision", OID_INT8), ("pk", OID_INT8)]))
+        } else if sql.contains("FROM \"public\".\"audit_log\"") {
+            (vec![], None)
+        } else if sql.contains("FROM \"public\".\"keys\"") {
+            (
+                if sql.contains("$1") {
+                    vec![OID_TEXT]
+                } else {
+                    vec![]
+                },
+                Some(vec![("id", OID_TEXT)]),
+            )
         } else if sql.contains("FROM \"public\".\"denylist\"") {
             (
-                vec![],
+                if sql.contains("$1") {
+                    vec![OID_TEXT]
+                } else {
+                    vec![]
+                },
                 Some(vec![
                     ("sub", OID_TEXT),
                     ("reason", OID_TEXT),
@@ -362,9 +385,24 @@ impl MockPg {
             )
         } else if sql.contains("clock_timestamp()") {
             (vec![], Some(vec![("now", OID_INT8)]))
-        } else if sql.contains("SELECT namespace,key,value FROM busbar_persistence_v4.records") {
+        } else if sql.contains("FROM busbar_persistence_v4.slots") {
+            (
+                vec![OID_BYTEA, OID_INT4],
+                Some(vec![
+                    ("seq", OID_INT8),
+                    ("fp", OID_BYTEA),
+                    ("verdict", OID_INT2),
+                    ("observed", OID_INT8),
+                ]),
+            )
+        } else if sql.starts_with("SELECT namespace,key FROM") {
             (
                 vec![OID_BYTEA],
+                Some(vec![("namespace", OID_BYTEA), ("key", OID_BYTEA)]),
+            )
+        } else if sql.contains("pg_catalog.unnest($1::bytea[]) WITH ORDINALITY") {
+            (
+                vec![OID_BYTEA_ARRAY],
                 Some(vec![
                     ("namespace", OID_BYTEA),
                     ("key", OID_BYTEA),
@@ -407,7 +445,7 @@ impl MockPg {
                     );
                     cmd_complete(out, "SELECT 1");
                 }
-                Mode::MigrateOversizedDenylist => {
+                Mode::FreshShadowed | Mode::Legacy => {
                     error_response(
                         out,
                         "42P01",
@@ -416,9 +454,18 @@ impl MockPg {
                 }
             }
         } else if sql.contains("SELECT current_schema()::text, current_database()::text") {
-            data_row(out, &[Some(b"public"), Some(b"busbar")]);
+            let schema: &[u8] = if self.mode == Mode::FreshShadowed && self.created_schema {
+                b"busbar_persistence_v4"
+            } else {
+                b"public"
+            };
+            data_row(out, &[Some(schema), Some(b"busbar")]);
             cmd_complete(out, "SELECT 1");
         } else if sql.contains("SELECT n.nspname::text, c.relname::text") {
+            if self.mode == Mode::FreshShadowed {
+                cmd_complete(out, "SELECT 0");
+                return;
+            }
             for (rel, _) in RELATIONS {
                 data_row(out, &[Some(b"public"), Some(rel.as_bytes())]);
             }
@@ -460,9 +507,23 @@ impl MockPg {
             cmd_complete(out, "INSERT 0 1");
         } else if sql.contains("FROM \"public\".\"credentials\"")
             || sql.contains("FROM \"public\".\"store_revision\"")
+            || sql.contains("FROM \"public\".\"audit_log\"")
         {
             cmd_complete(out, "SELECT 0");
+        } else if sql.contains("FROM \"public\".\"keys\"") {
+            if sql.contains("$1") {
+                // End the fixture once both copy paths have requested another page.
+                error_response(out, "57014", "second keys page");
+            } else {
+                data_row(out, &[Some(b"key-1")]);
+                cmd_complete(out, "SELECT 1");
+            }
         } else if sql.contains("FROM \"public\".\"denylist\"") {
+            if sql.contains("$1") {
+                self.resumed_denylist = true;
+                cmd_complete(out, "SELECT 0");
+                return;
+            }
             let sub = b"oversized-pg-sub";
             data_row(
                 out,
@@ -487,21 +548,30 @@ impl MockPg {
         } else if sql.contains("clock_timestamp()") {
             data_row(out, &[Some(&NOW_SECS.to_be_bytes())]);
             cmd_complete(out, "SELECT 1");
-        } else if sql.contains("SELECT namespace,key,value FROM busbar_persistence_v4.records") {
-            let idx = self.get_executes;
-            self.get_executes += 1;
-            let key = &self.read_keys[idx];
-            let len = if idx < 20 { self.value_size } else { 16 };
-            let val = vec![0xAB; len];
+        } else if sql.contains("FROM busbar_persistence_v4.slots") {
+            // An existing placeholder is fresh. The later predicate aborts this transaction.
             data_row(
                 out,
                 &[
-                    Some(NS.as_slice()),
-                    Some(key.as_slice()),
-                    Some(val.as_slice()),
+                    Some(&0i64.to_be_bytes()),
+                    Some(b""),
+                    Some(&0i16.to_be_bytes()),
+                    Some(&0i64.to_be_bytes()),
                 ],
             );
             cmd_complete(out, "SELECT 1");
+        } else if sql.starts_with("SELECT namespace,key FROM") {
+            error_response(out, "57014", "canceling statement due to statement timeout");
+        } else if sql.contains("pg_catalog.unnest($1::bytea[]) WITH ORDINALITY") {
+            let count = *self.get_groups.last().expect("bound locator array");
+            let end: usize = self.get_groups.iter().sum();
+            for idx in end - count..end {
+                let key = &self.read_keys[idx];
+                let len = if idx < 20 { self.value_size } else { 16 };
+                let val = vec![0xAB; len];
+                data_row(out, &[Some(&NS), Some(key), Some(&val)]);
+            }
+            cmd_complete(out, &format!("SELECT {count}"));
         } else if sql
             .contains("SELECT c.relname::text,a.attname::text,t.typname::text,a.attnotnull")
         {
@@ -532,6 +602,10 @@ impl MockPg {
             }
             cmd_complete(out, "SELECT 13");
         } else if sql.contains("pg_get_constraintdef") {
+            assert!(
+                self.quotes_off,
+                "constraint rendering must disable identifier quoting"
+            );
             for (t, def) in [
                 ("metadata", "CHECK (singleton)"),
                 ("metadata", "PRIMARY KEY (singleton)"),
@@ -573,7 +647,15 @@ impl MockPg {
             }
             b'B' => {
                 let (_, rest) = Self::cstr(body);
-                let (stmt, _) = Self::cstr(rest);
+                let (stmt, params) = Self::cstr(rest);
+                if self.prepared[stmt].contains("pg_catalog.unnest($1::bytea[]) WITH ORDINALITY") {
+                    // Bind's one binary parameter starts after the format list, count and length.
+                    let array = &params[10..];
+                    let count = u32::from_be_bytes(array[12..16].try_into().unwrap()) as usize;
+                    assert!((1..=128).contains(&count));
+                    assert_eq!(array.len(), 20 + count * 36 + 4, "array and result formats");
+                    self.get_groups.push(count);
+                }
                 stmt.clone_into(&mut self.bound_stmt);
                 pg_msg(&mut self.pending, b'2', &[]);
             }
@@ -592,6 +674,7 @@ impl MockPg {
                 let (sql, _) = Self::cstr(body);
                 if sql.starts_with("BEGIN") {
                     self.in_tx = true;
+                    self.quotes_off = false;
                     cmd_complete(&mut self.pending, "BEGIN");
                 } else if sql == "COMMIT" {
                     self.saw_commit = true;
@@ -602,6 +685,13 @@ impl MockPg {
                     self.in_tx = false;
                     cmd_complete(&mut self.pending, "ROLLBACK");
                 } else {
+                    if sql == "SET LOCAL quote_all_identifiers = off" {
+                        assert!(self.in_tx);
+                        self.quotes_off = true;
+                    }
+                    if sql.contains("CREATE SCHEMA busbar_persistence_v4") {
+                        self.created_schema = true;
+                    }
                     if sql.contains("ALTER TABLE") {
                         self.saw_alter = true;
                     }
@@ -725,8 +815,16 @@ fn call_read(
             .put_pod_tail(kind::tag::ADDRESS, &kind::AddressRec { namespace: NS }, key)
             .unwrap();
     }
+    call_store(inst, server, kind::slot::read, &request)
+}
+
+fn call_store(
+    inst: &Instance<kind::Marker>,
+    server: &mut MockPg,
+    slot: usize,
+    request: &Reply,
+) -> (Status, Vec<u8>) {
     let req_bytes = request.as_bytes().to_vec();
-    let slot = kind::slot::read;
     let mut chain = None;
     let (mut status, mut answer) = cross(u8::try_from(slot).unwrap(), |lease| {
         let mut bufs = ChainBufs::new();
@@ -734,7 +832,11 @@ fn call_read(
         match inst.start(
             slot,
             bufs,
-            |b, crossing| kind::pack::read(1, b.get(at), crossing),
+            |b, crossing| match slot {
+                kind::slot::read => kind::pack::read(1, b.get(at), crossing),
+                kind::slot::commit => kind::pack::commit(1, b.get(at), crossing),
+                _ => unreachable!(),
+            },
             lease,
         ) {
             Started::Done(s) => s,
@@ -759,7 +861,7 @@ fn call_read(
             chain = None;
         }
     }
-    assert!(chain.is_none(), "read completed");
+    assert!(chain.is_none(), "store call completed");
     (status, answer)
 }
 
@@ -781,10 +883,9 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
     assert_eq!(status.0, Status::OK.0, "native store opens");
     let inst = inst.expect("opened instance");
 
-    // 200 keys span multiple 8 KiB pipeline batches (~69 bytes per bound GET -> ~118 per batch).
-    // The first 20 rows return 1 MiB values (20 MiB > 16 MiB ANSWER_MAX), so batch 1 overflows
-    // mid-pipeline and batch 2 must never be sent.
-    let keys: Vec<Vec<u8>> = (0..200_u32)
+    // Two full groups exceed one 8 KiB batch. The first 20 rows return 1 MiB each,
+    // so the first group overflows mid-stream and the second must never be sent.
+    let keys: Vec<Vec<u8>> = (0..256_u32)
         .map(|i| format!("read-key-{i:04}").into_bytes())
         .collect();
     server.read_keys = keys.clone();
@@ -802,12 +903,7 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
     assert_eq!(status.0, Status::FAILED.0, "overflow returns FAILED");
     let (code, _) = error_code_and_text(&answer);
     assert_eq!(code, failed::F_LIMIT, "overflow returns F_LIMIT");
-    assert!(
-        server.get_executes < keys.len(),
-        "pipeline must stop before sending all {} GETs (executed {})",
-        keys.len(),
-        server.get_executes
-    );
+    assert_eq!(server.get_groups, [128], "stop sending on overflow");
     assert!(
         server.saw_rollback,
         "uncommitted overflowed READ must roll back cleanly"
@@ -835,10 +931,10 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
     assert_eq!(first.tag, kind::tag::READ_DONE);
     let done = first.pod::<kind::ReadDone>().expect("ReadDone");
     assert_eq!(done.code, kind::READ_TIME_GUARD_FAILED);
-    assert!(
-        server.get_executes < keys.len(),
-        "guard-failed overflowing READ must also stop before sending all batches (executed {})",
-        server.get_executes
+    assert_eq!(
+        server.get_groups,
+        [128],
+        "stop sending even for a failed guard"
     );
     assert_eq!(
         server.last_close_reusable,
@@ -849,7 +945,7 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
 
 #[test]
 fn migration_refuses_oversized_denylist_reason_and_rolls_back() {
-    let mut server = MockPg::new(Mode::MigrateOversizedDenylist);
+    let mut server = MockPg::new(Mode::Legacy);
     // Fits one row without NEXT, overflows once ScanDone + RowRec + NEXT continuation is included
     // (16 MiB - 128 bytes of reason text + denylist sub/cell headers > 16 MiB with continuation).
     server.denylist_reason = "x".repeat(MAX_OUT - 128);
@@ -872,4 +968,108 @@ fn migration_refuses_oversized_denylist_reason_and_rolls_back() {
         !server.saw_alter && !server.saw_commit,
         "1.5.5 tables must not be renamed or committed"
     );
+}
+
+#[test]
+fn schema_creation_that_changes_search_path_resolution_rolls_back() {
+    let mut server = MockPg::new(Mode::FreshShadowed);
+    let (status, answer, inst) = open_plugin(&mut server);
+    assert!(inst.is_none());
+    assert_eq!(status.0, Status::REFUSED.0);
+    let (code, text) = error_code_and_text(&answer);
+    assert_eq!(code, refused::R_CONFIG, "{text}");
+    assert!(text.contains("search_path"), "{text}");
+    assert!(server.created_schema && server.saw_rollback && !server.saw_commit);
+}
+
+#[test]
+fn successful_open_and_info_match_the_wire_golden() {
+    let plugin = &busbar_store_postgres::PLUGIN;
+    let bag = br#"{"url":"postgres://u:pw@db.internal/busbar?sslmode=disable"}"#;
+    let unreachable = golden::store(plugin, bag, golden::unreachable);
+    let mut server = MockPg::new(Mode::Native);
+    let wire = golden::store(plugin, bag, |need| server.answer(need));
+    // Describe and check are identical. Each open NEED has its own continuation token.
+    assert!(wire.lines().take(2).eq(unreachable.lines().take(2)));
+    // Ignore how many network NEEDs the open took. Pin both terminal answers byte for byte,
+    // with only the per-run instance address zeroed by the recorder.
+    let mut lines = wire.lines().rev();
+    assert_eq!(
+        lines.next(),
+        Some(concat!(
+            "info 0 1701000038000000",
+            "01010101010101010101010101010101",
+            "02020202020202020202020202020202",
+            "03030303030303030303030303030303",
+            "0400000002000000"
+        ))
+    );
+    let (label, answer) = lines
+        .next()
+        .expect("successful open")
+        .split_once(' ')
+        .unwrap();
+    assert!(label.starts_with("open."));
+    assert_eq!(answer, "0 09000000080000000000000000000000");
+}
+
+#[test]
+fn a_failed_time_guard_does_not_mask_a_pipelined_predicate_timeout() {
+    let mut server = MockPg::new(Mode::Native);
+    let (_, _, inst) = open_plugin(&mut server);
+    let inst = inst.expect("native store opens");
+    server.reset_op_counters();
+    let mut request = Reply::new();
+    request
+        .put_pod(
+            kind::tag::CAND_HEAD,
+            &kind::CandHead {
+                id: kind::AttemptId {
+                    dataset: DATASET,
+                    writer: [4; 16],
+                    operation: [5; 16],
+                    writer_epoch: 1,
+                    execution_epoch: 1,
+                },
+                codec: kind::CODEC_VERSION,
+                slot: 0,
+                seq: 1,
+                guard: kind::TimeGuard {
+                    flags: kind::TIME_NOT_BEFORE,
+                    _r: 0,
+                    not_before: NOW_SECS as u64 + 60,
+                    before: 0,
+                },
+            },
+        )
+        .unwrap();
+    request
+        .put_pod_tail(
+            kind::tag::PREDICATE,
+            &kind::PredicateRec {
+                namespace: NS,
+                tag: kind::PREDICATE_ABSENT,
+                key_len: 1,
+            },
+            b"k",
+        )
+        .unwrap();
+    request.put(kind::tag::RESULT, b"result").unwrap();
+    let (status, answer) = call_store(&inst, &mut server, kind::slot::commit, &request);
+    assert_eq!(status.0, Status::FAILED.0);
+    let (code, text) = error_code_and_text(&answer);
+    assert_eq!(code, failed::F_UNAVAILABLE);
+    assert!(text.contains("57014"), "{text}");
+    assert!(server.saw_rollback && !server.saw_commit);
+}
+
+#[test]
+fn a_short_source_page_resumes_both_core_and_legacy_copies() {
+    let mut server = MockPg::new(Mode::Legacy);
+    let (status, answer, _) = open_plugin(&mut server);
+    assert_eq!(status.0, Status::FAILED.0);
+    let (_, text) = error_code_and_text(&answer);
+    assert!(server.resumed_denylist && server.saw_record_insert);
+    assert!(text.contains("57014: second keys page"), "{text}");
+    assert!(server.saw_rollback && !server.saw_commit);
 }

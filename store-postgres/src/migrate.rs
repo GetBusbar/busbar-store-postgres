@@ -85,9 +85,8 @@ enum Stop {
     /// A lock wait past `lock_timeout` anywhere but the 1.5.5 relations' own `LOCK` and renames:
     /// another session held what the step needed (retryable).
     Locked,
-    /// The `LOCK` (or a rename) of the 1.5.5 relations waited past `lock_timeout`: a 1.5.5 session
-    /// holds them (the LIVE_WRITER refusal naming the holders).
-    LegacyLocked,
+    /// The 1.5.5 relations' LOCK or renames waited past `lock_timeout`.
+    LegacyLocked(LegacyLock),
     /// The store changed while the step waited for the key: detect again.
     Raced,
     /// The host answered a refusal or a failure of its own (the recoverable gate, the crypto): returned
@@ -105,10 +104,16 @@ impl From<PgError> for Stop {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LegacyLock {
+    Exclusive,
+    AccessExclusive,
+}
+
 /// A failure of the 1.5.5 relations' own `LOCK` or renames: its lock wait is [`Stop::LegacyLocked`].
-fn legacy_locked(e: PgError) -> Stop {
+fn legacy_locked(e: PgError, requested: LegacyLock) -> Stop {
     match Stop::from(e) {
-        Stop::Locked => Stop::LegacyLocked,
+        Stop::Locked => Stop::LegacyLocked(requested),
         other => other,
     }
 }
@@ -167,7 +172,7 @@ fn stopped(stop: Stop, config: &crate::pgwire::Config) -> Fail {
         // format-3 index step, the catalog, the native DDL): another session held what the step
         // needed. Nothing was written, and the store is not damaged. (`step` answers a lock wait on
         // the 1.5.5 relations with the LIVE_WRITER refusal; one reaching here is retryable too.)
-        Stop::Locked | Stop::LegacyLocked => Fail::failed_because(
+        Stop::Locked | Stop::LegacyLocked(_) => Fail::failed_because(
             failed::F_UNAVAILABLE,
             "postgres store: the data step waited past lock_timeout for a lock another session \
              holds; nothing was written; open again once that session ends",
@@ -177,13 +182,16 @@ fn stopped(stop: Stop, config: &crate::pgwire::Config) -> Fail {
              busbar 1.6 store; restore a backup"
                 .into(),
         ),
-        Stop::Db(e) => Fail::failed_because(
-            failed::F_UNAVAILABLE,
-            format!(
+        Stop::Db(e) => {
+            let diagnostic = format!(
                 "postgres store: the 1.5.5 data step failed: {}",
-                config.redact(crate::render_pg_error(&e))
-            ),
-        ),
+                crate::escape_and_bound_error(&config.redact(crate::render_pg_error_raw(&e)))
+            );
+            match crate::native::SqlCode::of(&e) {
+                Some(code) => crate::native::server_fail(code, Some(diagnostic)),
+                None => Fail::failed_because(failed::F_UNAVAILABLE, diagnostic),
+            }
+        }
     }
 }
 
@@ -213,11 +221,15 @@ fn live_writer_locked_refusal(schema: &str, db: &str, held: &[String]) -> String
     format!(
         "LIVE_WRITER: the 1.5.5 tables in schema `{}` of database `{}` stayed \
          locked by another session past the step's lock timeout (10 s for the LOCK, 30 s for \
-         the renames); stop every 1.5.5 instance and close the \
-         listed sessions, then start 1.6.0 again; nothing was written: {}",
+         the renames); stop every 1.5.5 instance and retry once the locks clear; nothing was \
+         written. Possible holders observed after rollback: {}",
         escaped(schema),
         escaped(db),
-        held.join("; ")
+        if held.is_empty() {
+            "none observed".into()
+        } else {
+            held.join("; ")
+        }
     )
 }
 
@@ -288,11 +300,16 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
         }
         Err(stop) => {
             // The step's own stop is the cause; a failed ROLLBACK (the session is gone) never hides it.
-            let rolled_back = c.batch_execute("ROLLBACK").await.is_ok();
-            if !rolled_back || !matches!(stop, Stop::LegacyLocked) {
+            if c.batch_execute("ROLLBACK").await.is_err() {
                 return Err(stop);
             }
-            let held = sessions(c, HOLDERS, &[&schema]).await?;
+            let Stop::LegacyLocked(requested) = stop else {
+                return Err(stop);
+            };
+            // A diagnostic query must never replace the original lock timeout.
+            let held = sessions(c, &holders_sql(requested), &[&schema])
+                .await
+                .unwrap_or_default();
             refuse(live_writer_locked_refusal(&schema, &db, &held))
         }
     }
@@ -361,6 +378,8 @@ enum Marker {
     Absent(String, String),
 }
 
+const CURRENT: &str = "SELECT current_schema()::text, current_database()::text";
+
 /// Detect's one statement and the marker verdict.
 async fn detect(c: &mut Client) -> Result<Marker, Stop> {
     const MARKER: &str = "SELECT facts, source_schema, current_schema()::text, \
@@ -385,12 +404,7 @@ async fn detect(c: &mut Client) -> Result<Marker, Stop> {
         },
     };
     let Some(rows) = read else {
-        let row = c
-            .query_one(
-                "SELECT current_schema()::text, current_database()::text",
-                &[],
-            )
-            .await?;
+        let row = c.query_one(CURRENT, &[]).await?;
         let (schema, db): (Option<String>, String) = (row.try_get(0)?, row.try_get(1)?);
         return match schema {
             Some(schema) => Ok(Marker::Absent(schema, db)),
@@ -588,14 +602,30 @@ fn native_failed(f: crate::native::Failure) -> Stop {
     Stop::Host(f.into())
 }
 
-/// Fresh (r21): the native store, its marker bound to S, and the stub; one transaction.
-async fn create_fresh(c: &mut Client, schema: &str) -> Result<String, Stop> {
+/// A previously nonexistent search_path entry can become first when the native schema appears.
+/// Refuse inside the creating transaction so the same URL can never commit an unusable binding.
+async fn create_native(c: &mut Client, schema: &str) -> Result<(), Stop> {
     crate::native::create(c, schema)
         .await
         .map_err(native_failed)?;
+    let current: Option<String> = c.query_one(CURRENT, &[]).await?.try_get(0)?;
+    if current.as_deref() != Some(schema) {
+        return refuse(format!(
+            "CONFIG: creating `busbar_persistence_v4` changed current_schema() from `{}` to `{}`; \
+             put `{}` first in search_path and retry; nothing was written",
+            escaped(schema),
+            escaped(current.as_deref().unwrap_or("<none>")),
+            escaped(schema),
+        ));
+    }
     crate::native::validate_schema(c)
         .await
-        .map_err(native_failed)?;
+        .map_err(native_failed)
+}
+
+/// Fresh (r21): the native store, its marker bound to S, and the stub; one transaction.
+async fn create_fresh(c: &mut Client, schema: &str) -> Result<String, Stop> {
+    create_native(c, schema).await?;
     c.batch_execute(&stub(&ident(schema))).await?;
     Ok(fresh_report(schema))
 }
@@ -614,13 +644,31 @@ const SESSIONS: &str = "SELECT a.pid, coalesce(a.usename::text, ''), coalesce(a.
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid = a.pid AND l.locktype = \
     'advisory' AND NOT l.granted AND l.classid = 1651864418::oid AND l.objid = 1634885488::oid AND \
     l.objsubid = 1) ORDER BY a.pid LIMIT 16";
-/// Every other session holding a lock on a relation of schema `$1`.
-const HOLDERS: &str = "SELECT DISTINCT a.pid, coalesce(a.usename::text, ''), \
-    coalesce(a.application_name, ''), coalesce(host(a.client_addr), ''), \
-    coalesce(a.backend_start::text, '') FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity \
-    a ON a.pid = l.pid JOIN pg_catalog.pg_class c ON c.oid = l.relation JOIN pg_catalog.pg_namespace \
-    n ON n.oid = c.relnamespace WHERE l.granted AND a.pid <> pg_catalog.pg_backend_pid() AND \
-    n.nspname = $1::text ORDER BY 1 LIMIT 16";
+
+/// After rollback we can only report candidates. EXCLUSIVE conflicts with every relation
+/// lock except ACCESS SHARE. The renames require ACCESS EXCLUSIVE, which conflicts with all.
+fn holders_sql(requested: LegacyLock) -> String {
+    let names = RELATIONS
+        .iter()
+        .map(|(name, _)| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let modes = match requested {
+        LegacyLock::Exclusive => " AND l.mode <> 'AccessShareLock'",
+        LegacyLock::AccessExclusive => "",
+    };
+    format!(
+        "SELECT DISTINCT a.pid, coalesce(a.usename::text, ''), \
+         coalesce(a.application_name, ''), coalesce(host(a.client_addr), ''), \
+         coalesce(a.backend_start::text, '') FROM pg_catalog.pg_locks l \
+         JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid AND a.datid = l.database \
+         JOIN pg_catalog.pg_class c ON c.oid = l.relation \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE a.datname = current_database() AND a.pid <> pg_catalog.pg_backend_pid() \
+         AND l.locktype = 'relation' AND l.granted{modes} AND n.nspname = $1::text \
+         AND c.relname IN ({names}) ORDER BY 1 LIMIT 16"
+    )
+}
 
 async fn sessions(c: &mut Client, sql: &str, params: &[Param<'_>]) -> Result<Vec<String>, Stop> {
     let listed = c.query(sql, params).await?.iter().map(|r| {
@@ -649,8 +697,8 @@ async fn live(c: &mut Client, db: &str, mut tries: u32) -> Result<(), Stop> {
         tries = tries.saturating_sub(1);
         if tries == 0 {
             return refuse(format!(
-                "LIVE_WRITER: stop every 1.5.5 instance and close the listed sessions on database \
-                 `{}`, then start 1.6.0 again; nothing was written: {}",
+                "LIVE_WRITER: stop every 1.5.5 instance and check the other sessions on database \
+                 `{}` before retrying; nothing was written: {}",
                 escaped(db),
                 found.join("; ")
             ));
@@ -745,7 +793,7 @@ fn cast(kind: u8) -> &'static str {
 struct Spec {
     tag: u8,
     from: &'static str,
-    cols: &'static str,
+    cols: &'static [&'static str],
     kinds: &'static [u8],
     key: &'static [usize],
     pk: &'static [&'static str],
@@ -755,9 +803,22 @@ const SPECS: [Spec; 4] = [
     Spec {
         tag: table::CREDENTIAL,
         from: "credentials",
-        cols: "id, key_id, kind, slot::int8, \
-        public_id, secret, secret_form, created_at, updated_at, expires_at, revoked_at, \
-        revoke_reason, revision, id",
+        cols: &[
+            "id",
+            "key_id",
+            "kind",
+            "slot::int8",
+            "public_id",
+            "secret",
+            "secret_form",
+            "created_at",
+            "updated_at",
+            "expires_at",
+            "revoked_at",
+            "revoke_reason",
+            "revision",
+            "id",
+        ],
         kinds: b"tttitttiiiitit",
         key: &[0],
         pk: &["id"],
@@ -765,7 +826,7 @@ const SPECS: [Spec; 4] = [
     Spec {
         tag: table::REVISION,
         from: "store_revision",
-        cols: "revision, only_row::int4::int8",
+        cols: &["revision", "only_row::int4::int8"],
         kinds: b"ii",
         key: &[],
         pk: &["only_row::int4::int8"],
@@ -773,7 +834,7 @@ const SPECS: [Spec; 4] = [
     Spec {
         tag: table::DENY,
         from: "denylist",
-        cols: "sub, reason, created_at, sub",
+        cols: &["sub", "reason", "created_at", "sub"],
         kinds: b"ttit",
         key: &[0],
         pk: &["sub"],
@@ -781,8 +842,17 @@ const SPECS: [Spec; 4] = [
     Spec {
         tag: table::AUDIT,
         from: "audit_log",
-        cols: "seq, ts, action, resource, outcome, \
-        principal, prev_hash, hash, seq",
+        cols: &[
+            "seq",
+            "ts",
+            "action",
+            "resource",
+            "outcome",
+            "principal",
+            "prev_hash",
+            "hash",
+            "seq",
+        ],
         kinds: b"iitttttti",
         key: &[0],
         pk: &["seq"],
@@ -1075,6 +1145,44 @@ fn keyset(pk: &[(&str, u8)]) -> (String, String) {
     (order, after)
 }
 
+/// Bound the source result before the driver retains it. Count the projected bytes (including
+/// repeated cursor columns), not the potentially compressed size of a stored tuple. The sum of
+/// preceding rows starts at zero and increases strictly, so even a large first row makes progress
+/// and ordering by it preserves keyset order. Positional aliases disambiguate repeated columns.
+fn source_page_sql(
+    schema: &str,
+    table: &str,
+    cols: &[impl AsRef<str>],
+    kinds: &[u8],
+    order: &str,
+    filter: &str,
+) -> String {
+    debug_assert_eq!(cols.len(), kinds.len());
+    let mut size = format!("{}::bigint", 2 + 4 * cols.len());
+    let mut projection = Vec::with_capacity(cols.len());
+    let mut aliases = Vec::with_capacity(cols.len());
+    for (i, (col, kind)) in cols.iter().zip(kinds).enumerate() {
+        let col = col.as_ref();
+        projection.push(col);
+        aliases.push(format!("c{i}"));
+        if *kind == b'i' {
+            size.push_str(" + 8");
+        } else {
+            let _ = write!(size, " + coalesce(pg_catalog.octet_length({col}), 0)");
+        }
+    }
+    let projection = projection.join(", ");
+    let aliases = aliases.join(", ");
+    let table = ident(table);
+    format!(
+        "SELECT {aliases} FROM (SELECT {projection}, \
+         coalesce(pg_catalog.sum({size}) OVER (ORDER BY {order} \
+         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) \
+         FROM {schema}.{table}{filter} ORDER BY {order} LIMIT {PAGE}) p({aliases}, ahead) \
+         WHERE ahead < {BATCH_BYTES} ORDER BY ahead"
+    )
+}
+
 /// Copy one 1.5.5 table to its R0 rows, keyset page by keyset page.
 async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(), Stop> {
     let pk_kinds = &spec.kinds[spec.kinds.len() - spec.pk.len()..];
@@ -1089,11 +1197,7 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
     loop {
         let rows = {
             let filter = if cursor.is_some() { after.as_str() } else { "" };
-            let sql = format!(
-                "SELECT {} FROM {s}.{}{filter} ORDER BY {order} LIMIT {PAGE}",
-                spec.cols,
-                ident(spec.from)
-            );
+            let sql = source_page_sql(s, spec.from, spec.cols, spec.kinds, &order, filter);
             let params: Vec<Param<'_>> = cursor.iter().flatten().map(V::param).collect();
             owned(c.query(&sql, &params).await?, spec.kinds)?
         };
@@ -1111,7 +1215,7 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
             }
         }
         out.flush(c).await?;
-        if rows.len() < PAGE {
+        if rows.is_empty() {
             return Ok(());
         }
         cursor = rows.last().map(|r| r[r.len() - spec.pk.len()..].to_vec());
@@ -1140,11 +1244,7 @@ async fn copy_legacy(
     loop {
         let rows = {
             let filter = if cursor.is_some() { after.as_str() } else { "" };
-            let sql = format!(
-                "SELECT {} FROM {s}.{}{filter} ORDER BY {order} LIMIT {PAGE}",
-                table.cols.join(", "),
-                ident(table.name)
-            );
+            let sql = source_page_sql(s, table.name, &table.cols, &table.kinds, &order, filter);
             let params: Vec<Param<'_>> = cursor.iter().flatten().map(V::param).collect();
             owned(c.query(&sql, &params).await?, &table.kinds)?
         };
@@ -1157,7 +1257,7 @@ async fn copy_legacy(
             }
         }
         out.flush(c).await?;
-        if rows.len() < PAGE {
+        if rows.is_empty() {
             return Ok(());
         }
         cursor = rows
@@ -1269,15 +1369,10 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
          SET LOCAL lock_timeout = '30s'"
     ))
     .await
-    .map_err(legacy_locked)?;
+    .map_err(|e| legacy_locked(e, LegacyLock::Exclusive))?;
     gate(c, h, &s).await?;
     let tables = legacy(c, schema).await?;
-    crate::native::create(c, schema)
-        .await
-        .map_err(native_failed)?;
-    crate::native::validate_schema(c)
-        .await
-        .map_err(native_failed)?;
+    create_native(c, schema).await?;
     let mut out = Tally::new(h, tables.len());
     for spec in &SPECS {
         copy(c, &s, spec, &mut out).await?;
@@ -1311,7 +1406,9 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
         );
     }
     ddl.push_str(&stub(&s));
-    c.batch_execute(&ddl).await.map_err(legacy_locked)?;
+    c.batch_execute(&ddl)
+        .await
+        .map_err(|e| legacy_locked(e, LegacyLock::AccessExclusive))?;
     live(c, db, 1).await?;
     Ok(migrate_report(schema, &source, &out.rows))
 }
