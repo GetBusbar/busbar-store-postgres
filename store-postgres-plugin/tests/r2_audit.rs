@@ -349,7 +349,10 @@ impl MockPg {
                 ]),
             )
         } else if sql.contains("current_setting('fsync')") {
-            (vec![], Some(vec![("durable", OID_BOOL)]))
+            (
+                vec![],
+                Some(vec![("configured", OID_BOOL), ("writable", OID_BOOL)]),
+            )
         } else if sql.contains("pg_advisory_xact_lock_shared") {
             (vec![OID_INT8], Some(vec![("lock", OID_TEXT)]))
         } else if sql.contains("SELECT singleton,facts FROM busbar_persistence_v4.metadata") {
@@ -472,7 +475,7 @@ impl MockPg {
             );
             cmd_complete(out, "SELECT 1");
         } else if sql.contains("current_setting('fsync')") {
-            data_row(out, &[Some(&[1])]);
+            data_row(out, &[Some(&[1]), Some(&[1])]);
             cmd_complete(out, "SELECT 1");
         } else if sql.contains("pg_advisory_xact_lock_shared") {
             data_row(out, &[None]);
