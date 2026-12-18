@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
-//! Shared connector and configuration assertions; the primitive invariants live in `native_tests` and
-//! `requests_tests`.
+//! Shared connector and configuration assertions; the primitive invariants (requests' lock sets, time
+//! guards and slot columns included) live in `native_tests`.
 use super::*;
 
 mod sslmode_promised;

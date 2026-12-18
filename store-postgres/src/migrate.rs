@@ -124,18 +124,26 @@ fn ident(name: &str) -> String {
 
 /// Server-chosen text (a session's user, application, client, start) as a refusal quotes it: control
 /// characters escaped, as every other server diagnostic is (`render_pg_error`), so a name cannot
-/// write terminal escapes or forged lines into the operator's log.
+/// write terminal escapes or forged lines into the operator's log. Each is bounded to
+/// [`QUOTED_CHARS`], so a refusal quoting 16 sessions stays small whatever the server sends.
 fn escaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut out = String::with_capacity(text.len().min(QUOTED_CHARS));
+    let mut chars = text.chars();
+    for ch in chars.by_ref().take(QUOTED_CHARS) {
         if ch.is_control() {
             out.extend(ch.escape_default());
         } else {
             out.push(ch);
         }
     }
+    if chars.next().is_some() {
+        out.push_str(" [truncated]");
+    }
     out
 }
+
+/// The most characters of one server-chosen name a refusal quotes.
+const QUOTED_CHARS: usize = 256;
 
 /// THE DATA STEP: return once the store on this connection is native, current and bound to this
 /// deployment's schema (fresh or migrated first when it is not), or the refusal.
@@ -192,23 +200,20 @@ fn fail_of(text: String) -> Fail {
 }
 
 /// Refuse a server that would not keep a migration commit durably, matching [`crate::native::open`].
-fn admit_durability(durable: bool) -> Result<(), Stop> {
-    if !durable {
-        return Err(native_failed(crate::native::Failure::Invalid(
-            crate::native::NOT_DURABLE,
-        )));
-    }
-    Ok(())
+fn admit_durability(configured: bool, writable: bool) -> Result<(), Stop> {
+    crate::native::durable_verdict(configured, writable).map_err(native_failed)
 }
 
 async fn durable(c: &mut Client) -> Result<(), Stop> {
-    admit_durability(c.query_one(crate::native::DURABLE, &[]).await?.try_get(0)?)
+    let row = c.query_one(crate::native::DURABLE, &[]).await?;
+    admit_durability(row.try_get(0)?, row.try_get(1)?)
 }
 
 fn live_writer_locked_refusal(schema: &str, db: &str, held: &[String]) -> String {
     format!(
         "LIVE_WRITER: the 1.5.5 tables in schema `{}` of database `{}` stayed \
-         locked by another session for 10 s; stop every 1.5.5 instance and close the \
+         locked by another session past the step's lock timeout (10 s for the LOCK, 30 s for \
+         the renames); stop every 1.5.5 instance and close the \
          listed sessions, then start 1.6.0 again; nothing was written: {}",
         escaped(schema),
         escaped(db),
@@ -282,8 +287,9 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
             Ok(())
         }
         Err(stop) => {
-            c.batch_execute("ROLLBACK").await?;
-            if !matches!(stop, Stop::LegacyLocked) {
+            // The step's own stop is the cause; a failed ROLLBACK (the session is gone) never hides it.
+            let rolled_back = c.batch_execute("ROLLBACK").await.is_ok();
+            if !rolled_back || !matches!(stop, Stop::LegacyLocked) {
                 return Err(stop);
             }
             let held = sessions(c, HOLDERS, &[&schema]).await?;
@@ -315,6 +321,10 @@ async fn index(c: &mut Client, h: Ctx<'_>) -> Result<(), Stop> {
             return Ok(false);
         };
         c.batch_execute(crate::native::INDEX).await?;
+        // The schema is judged before the marker moves: a damaged format-3 store stays format 3.
+        crate::native::validate_schema(c)
+            .await
+            .map_err(native_failed)?;
         c.execute(
             "UPDATE busbar_persistence_v4.metadata SET facts=$1",
             &[&&facts[..]],
@@ -581,6 +591,9 @@ fn native_failed(f: crate::native::Failure) -> Stop {
 /// Fresh (r21): the native store, its marker bound to S, and the stub; one transaction.
 async fn create_fresh(c: &mut Client, schema: &str) -> Result<String, Stop> {
     crate::native::create(c, schema)
+        .await
+        .map_err(native_failed)?;
+    crate::native::validate_schema(c)
         .await
         .map_err(native_failed)?;
     c.batch_execute(&stub(&ident(schema))).await?;
@@ -936,7 +949,13 @@ struct Tally {
     heads: i64,
     digest: [u64; 4],
     batch: Batch,
+    /// The batch's locator, key and value bytes.
+    bytes: usize,
 }
+
+/// The batch bytes past which a copy inserts before its page ends: rows of up to 16 MiB each keep
+/// one INSERT's arrays far below the wire's i32 parameter bound however many fit a page.
+const BATCH_BYTES: usize = 32 << 20;
 
 /// The order-independent digest of a set of rows: the wrapping sum of each row's sha256.
 fn add(h: Ctx<'_>, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), Stop> {
@@ -994,7 +1013,12 @@ impl Tally {
             heads: 0,
             digest: [0; 4],
             batch: (Vec::new(), Vec::new(), Vec::new()),
+            bytes: 0,
         }
+    }
+    /// Whether the batch holds [`BATCH_BYTES`] or more: insert it before pushing more.
+    fn full(&self) -> bool {
+        self.bytes >= BATCH_BYTES
     }
     fn push(&mut self, tag: u8, key: SecureVec, value: SecureVec) -> Result<(), Stop> {
         if !crate::native::scan_row_fits(key.len(), value.len()) {
@@ -1008,6 +1032,11 @@ impl Tally {
             None => self.heads += 1,
         }
         add(self.h, &mut self.digest, &key, &value)?;
+        self.bytes = self
+            .bytes
+            .saturating_add(32)
+            .saturating_add(key.len())
+            .saturating_add(value.len());
         self.batch.0.push(locator(self.h, &key)?);
         self.batch.1.push(key);
         self.batch.2.push(value);
@@ -1017,6 +1046,7 @@ impl Tally {
     /// transaction, so a row can never overwrite another.
     async fn flush(&mut self, c: &mut Client) -> Result<(), Stop> {
         if !self.batch.1.is_empty() {
+            self.bytes = 0;
             let (l, k, v) = std::mem::take(&mut self.batch);
             c.execute(INSERT, &[&l, &&IMPORT_NS[..], &k, &v]).await?;
         }
@@ -1076,6 +1106,9 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
                 cells::key_secure(spec.tag, &key).map_err(overflow)?,
                 cells::value_secure(&cells).map_err(overflow)?,
             )?;
+            if out.full() {
+                out.flush(c).await?;
+            }
         }
         out.flush(c).await?;
         if rows.len() < PAGE {
@@ -1119,6 +1152,9 @@ async fn copy_legacy(
             let (key, value) = table.encode_secure(row)?;
             out.per_table[at] += 1;
             out.push(table::ROW, key, value)?;
+            if out.full() {
+                out.flush(c).await?;
+            }
         }
         out.flush(c).await?;
         if rows.len() < PAGE {
@@ -1132,10 +1168,15 @@ async fn copy_legacy(
 
 /// The count and summed SHA-256 digest are order independent. Every import row has a unique
 /// 32-byte locator, so its primary key can serve as a cursor starting after the empty byte string.
+/// A page also stops once the rows before it hold [`BATCH_BYTES`] (its first row always comes), so
+/// a page of large rows is not held whole; only an empty page ends the read.
 fn verification_page_sql(page: usize) -> String {
     format!(
-        "SELECT locator, key, value FROM busbar_persistence_v4.records WHERE namespace = \
-                          $1 AND locator > $2 ORDER BY locator LIMIT {page}"
+        "SELECT locator, key, value FROM (SELECT locator, key, value, \
+         sum(octet_length(key)::bigint + octet_length(value)::bigint) OVER (ORDER BY locator \
+         ROWS UNBOUNDED PRECEDING) - (octet_length(key)::bigint + octet_length(value)::bigint) \
+         AS ahead FROM busbar_persistence_v4.records WHERE namespace = $1 AND locator > $2 \
+         ORDER BY locator LIMIT {page}) p WHERE ahead < {BATCH_BYTES} ORDER BY locator"
     )
 }
 
@@ -1180,12 +1221,13 @@ async fn verify(
             }
             add(out.h, &mut back.1, key, value)?;
         }
+        // A page cut by its byte bound is short but not the last: only an empty one ends the read.
         match page.last() {
-            Some(last) if page.len() == PAGE => {
+            Some(last) => {
                 after.clear();
                 after.extend_from_slice(last.try_get(0)?);
             }
-            _ => break,
+            None => break,
         }
     }
     for (t, name) in NAMES.iter().enumerate().skip(1) {
@@ -1221,14 +1263,19 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
     let s = ident(schema);
     let all = RELATIONS.iter().map(|(t, _)| format!("{s}.{}", ident(t)));
     let all = all.collect::<Vec<_>>().join(", ");
+    // Only the LOCK waits 10 s; the rest of the step keeps the transaction's 30 s bound.
     c.batch_execute(&format!(
-        "SET LOCAL lock_timeout = '10s'; LOCK TABLE {all} IN EXCLUSIVE MODE"
+        "SET LOCAL lock_timeout = '10s'; LOCK TABLE {all} IN EXCLUSIVE MODE; \
+         SET LOCAL lock_timeout = '30s'"
     ))
     .await
     .map_err(legacy_locked)?;
     gate(c, h, &s).await?;
     let tables = legacy(c, schema).await?;
     crate::native::create(c, schema)
+        .await
+        .map_err(native_failed)?;
+    crate::native::validate_schema(c)
         .await
         .map_err(native_failed)?;
     let mut out = Tally::new(h, tables.len());

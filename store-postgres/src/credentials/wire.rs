@@ -260,11 +260,7 @@ impl Password {
             }
         }
         let nonce = nonce.ok_or(BAD)?;
-        if !nonce.starts_with(cnonce) || nonce.len() <= cnonce.len() {
-            return Err(Refused(
-                "the SCRAM server nonce does not extend the client nonce",
-            ));
-        }
+        extends_client_nonce(cnonce, nonce)?;
         let salt = base64::engine::general_purpose::STANDARD
             .decode(salt_b64.ok_or(BAD)?)
             .map_err(|_| BAD)?;
@@ -337,6 +333,17 @@ impl Password {
         ]);
         message(&body)
     }
+}
+
+/// RFC 5802: the server's nonce is the client's with a non-empty part of its own appended, so a proof
+/// is never computed over an unrelated or replayed nonce.
+fn extends_client_nonce(cnonce: &str, nonce: &str) -> Result<(), Refused> {
+    if !nonce.starts_with(cnonce) || nonce.len() <= cnonce.len() {
+        return Err(Refused(
+            "the SCRAM server nonce does not extend the client nonce",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
