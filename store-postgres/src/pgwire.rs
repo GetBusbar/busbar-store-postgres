@@ -1534,12 +1534,10 @@ impl Client {
                                 rows: &mut s.rows,
                                 start,
                                 budget: budget.as_mut(),
-                                stmt_rows: 0,
                             };
                             let ran = self.run(sql, &stmt, &mut queued).await;
-                            let stmt_rows = queued.stmt_rows;
                             if let Some(b) = budget.as_mut() {
-                                b.finish_bound(ran.is_ok(), stmt_rows, &mut s.rows);
+                                b.finish_statement(s.rows.len());
                             }
                             let failed = ran.is_err();
                             let count = s.rows.len().saturating_sub(start);
@@ -1619,7 +1617,7 @@ impl Client {
                 None => {
                     let ran = self.read_simple().await;
                     if let Some(b) = budget.as_mut() {
-                        b.record_simple(s.rows.len());
+                        b.finish_statement(s.rows.len());
                     }
                     ran.map(|()| (0, 0))
                 }
@@ -1629,12 +1627,10 @@ impl Client {
                         rows: &mut s.rows,
                         start,
                         budget: budget.as_mut(),
-                        stmt_rows: 0,
                     };
                     let ran = self.read_bound(&stmt.columns, &mut queued).await;
-                    let stmt_rows = queued.stmt_rows;
                     if let Some(b) = budget.as_mut() {
-                        b.finish_bound(ran.is_ok(), stmt_rows, &mut s.rows);
+                        b.finish_statement(s.rows.len());
                     }
                     if let Err(e) = &ran {
                         self.invalidate_if_stale(sql, e);
@@ -1898,7 +1894,7 @@ impl Rows for Vec<Row> {
 /// Streaming row-retention budget for a pipelined READ.
 ///
 /// Leading `skip` statements (BEGIN, Durable, locks, Bind, Now) are control rows and always
-/// retained. Every subsequent bound statement (`GET`) is charged against both the READ answer
+/// retained. Every subsequent lookup row (including a miss) is charged against both the READ answer
 /// framing ceiling (`answer_limit`) and a retained wire-byte ceiling (`retained_limit`). On
 /// overflow, previously retained value rows are released immediately and subsequent value rows
 /// are discarded while in-flight answers drain to `ReadyForQuery`.
@@ -1939,7 +1935,7 @@ impl ReadBudget {
         self.overflowed && self.seen >= self.skip
     }
 
-    fn record_simple(&mut self, rows_len: usize) {
+    fn finish_statement(&mut self, rows_len: usize) {
         if self.seen < self.skip {
             self.seen += 1;
             self.prefix_rows = rows_len;
@@ -1953,7 +1949,8 @@ impl ReadBudget {
         if self.overflowed {
             return false;
         }
-        let value_len = row.field_len(2).unwrap_or_else(|| row.wire_bytes());
+        // The LEFT JOIN sends NULL for a missing record. It costs only VALUE framing.
+        let value_len = row.field_len(2).unwrap_or(0);
         let Some(rec) = self
             .value_rec_overhead
             .checked_add(value_len)
@@ -1980,27 +1977,6 @@ impl ReadBudget {
         true
     }
 
-    fn finish_bound(&mut self, ok: bool, stmt_rows: usize, rows: &mut VecDeque<Row>) {
-        if self.seen < self.skip {
-            self.seen += 1;
-            self.prefix_rows = rows.len();
-            return;
-        }
-        self.seen += 1;
-        if ok && !self.overflowed && stmt_rows == 0 {
-            let rec = busbar_plugin_sdk::typed::store::room(self.value_rec_overhead);
-            if let Some(next_answer) = self
-                .answer_used
-                .checked_add(rec)
-                .filter(|&total| total <= self.answer_limit)
-            {
-                self.answer_used = next_answer;
-            } else {
-                self.overflow(rows);
-            }
-        }
-    }
-
     fn overflow(&mut self, rows: &mut VecDeque<Row>) {
         self.overflowed = true;
         self.retained_bytes = 0;
@@ -2013,12 +1989,10 @@ struct Queued<'a> {
     rows: &'a mut VecDeque<Row>,
     start: usize,
     budget: Option<&'a mut ReadBudget>,
-    stmt_rows: usize,
 }
 
 impl Rows for Queued<'_> {
     fn row(&mut self, row: Row) -> bool {
-        self.stmt_rows += 1;
         if let Some(budget) = self.budget.as_deref_mut() {
             if budget.seen >= budget.skip
                 && (!budget.admit_row(&row) || self.rows.try_reserve(1).is_err())

@@ -291,15 +291,21 @@ fn the_data_step_transaction_bounds_its_lock_waits() {
 /// is the retryable "open again once that session ends", not an instruction to stop 1.5.5 instances.
 #[test]
 fn only_a_lock_wait_on_the_legacy_relations_is_a_live_writer_refusal() {
-    use super::{legacy_locked, stopped, Stop};
+    use super::{legacy_locked, stopped, LegacyLock, Stop};
     use crate::pgwire::{Config, Error};
     use busbar_plugin_sdk::fail::failed;
 
     let lock_wait = || Error::server("55P03", "canceling statement due to lock timeout");
     assert!(matches!(Stop::from(lock_wait()), Stop::Locked));
-    assert!(matches!(legacy_locked(lock_wait()), Stop::LegacyLocked));
     assert!(matches!(
-        legacy_locked(Error::server("42501", "permission denied")),
+        legacy_locked(lock_wait(), LegacyLock::Exclusive),
+        Stop::LegacyLocked(LegacyLock::Exclusive)
+    ));
+    assert!(matches!(
+        legacy_locked(
+            Error::server("42501", "permission denied"),
+            LegacyLock::AccessExclusive
+        ),
         Stop::Db(_)
     ));
 
@@ -360,4 +366,73 @@ fn every_1_6_connection_is_named_so_the_live_writer_check_leaves_it_out() {
         "the check's pattern is bound from APPLICATION_NAME, not spelled"
     );
     assert!(!super::SESSIONS.contains("busbar-1.6"));
+}
+
+#[test]
+fn source_pages_bound_projected_bytes_before_the_driver_retains_rows() {
+    use super::{source_page_sql, BATCH_BYTES, PAGE, SPECS};
+    for spec in &SPECS {
+        assert_eq!(spec.cols.len(), spec.kinds.len());
+        let sql = source_page_sql("s", spec.from, spec.cols, spec.kinds, "pk", "");
+        assert!(sql.contains("ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"));
+        assert!(sql.contains(&format!("ORDER BY pk LIMIT {PAGE}")));
+        assert!(sql.ends_with(&format!("WHERE ahead < {BATCH_BYTES} ORDER BY ahead")));
+        assert_eq!(
+            sql.matches("pg_catalog.octet_length(").count(),
+            spec.kinds.iter().filter(|&&kind| kind != b'i').count()
+        );
+    }
+    let sql = source_page_sql(
+        "s",
+        "keys",
+        &["id::text", "payload", "n::int8"],
+        b"tbi",
+        "id",
+        " WHERE id > $1",
+    );
+    assert!(sql.contains("coalesce(pg_catalog.octet_length(payload), 0)"));
+    assert!(sql.contains("WHERE id > $1 ORDER BY id LIMIT"));
+}
+
+#[test]
+fn legacy_timeout_reports_only_possible_conflicting_holders() {
+    use super::{holders_sql, LegacyLock};
+    let lock = holders_sql(LegacyLock::Exclusive);
+    let rename = holders_sql(LegacyLock::AccessExclusive);
+    for sql in [&lock, &rename] {
+        assert!(sql.contains("a.datid = l.database"));
+        assert!(sql.contains("a.datname = current_database()"));
+        assert!(sql.contains("l.locktype = 'relation' AND l.granted"));
+        assert!(sql.contains("n.nspname = $1::text AND c.relname IN ("));
+        for (name, _) in super::RELATIONS {
+            assert!(sql.contains(&format!("'{name}'")));
+        }
+    }
+    assert!(lock.contains("l.mode <> 'AccessShareLock'"));
+    assert!(!rename.contains("AccessShareLock"));
+    let text = super::live_writer_locked_refusal("public", "db", &["pid 7".into()]);
+    assert!(text.contains("Possible holders") && text.contains("pid 7"));
+    assert!(!text.contains("close"));
+}
+
+#[test]
+fn migration_server_errors_share_runtime_classes_and_redact_diagnostics() {
+    use crate::pgwire::{Config, Error};
+    use busbar_plugin_sdk::fail::Fail;
+    let config = Config::parse("postgres://u:secret%0Aword@db/d?sslmode=disable").unwrap();
+    for state in ["42501", "28P01", "25006", "53100", "57014"] {
+        let error = Error::server(state, "denied secret\nword");
+        let code = crate::native::SqlCode::of(&error).unwrap();
+        let expected = Fail::from(crate::native::Failure::Server(code));
+        let got = super::stopped(error.into(), &config);
+        assert_eq!(
+            (got.status().0, got.code()),
+            (expected.status().0, expected.code())
+        );
+        assert!(
+            got.text().contains(&format!("{state}: denied <redacted>")),
+            "{}",
+            got.text()
+        );
+    }
 }
