@@ -44,8 +44,8 @@ foldhash = { workspace = true }
 
 [features]
 # Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
-# this image over the SDK's host side.
-golden = ["busbar-plugin-sdk/host"]
+# this image over the SDK's host side. The cluster test uses codec to decode URL options.
+golden = ["busbar-plugin-sdk/host", "busbar-plugin-sdk/codec"]
 
 [dev-dependencies]
 # A test oracle only: not in the image.

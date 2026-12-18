@@ -160,6 +160,7 @@ fn every_statement_binds_the_parameters_its_text_takes() {
         (Q::Bind, 0),
         (Q::Now, 0),
         (Q::Get(at), 1),
+        (Q::GetMany(&[&at.locator]), 1),
         (Q::Address(at), 1),
         (Q::Match(at, 1), 2),
         (Q::SlotRow(writer, 1), 2),
