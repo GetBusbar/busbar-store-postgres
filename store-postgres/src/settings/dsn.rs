@@ -174,11 +174,18 @@ impl Config {
                     c.target_session_attrs = match v.as_str() {
                         "any" => SessionAttrs::Any,
                         "read-write" => SessionAttrs::ReadWrite,
-                        "read-only" => SessionAttrs::ReadOnly,
+                        // Every op refuses a read-only server (`native::DURABLE`), so it could never open.
+                        "read-only" => {
+                            return Err(config_err(
+                                "invalid value for option `target_session_attrs`: the store \
+                                 needs a writable primary, so `read-only` cannot open \
+                                 (any or read-write)",
+                            ));
+                        }
                         _ => {
                             return Err(config_err(
                                 "invalid value for option `target_session_attrs` \
-                                 (any, read-write or read-only)",
+                                 (any or read-write)",
                             ));
                         }
                     }

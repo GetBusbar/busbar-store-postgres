@@ -123,7 +123,7 @@ The store captures the DSN password before it parses the public connection optio
 
 - `host`, `hostaddr` and `port`. Each accepts a comma-separated list of endpoints.
 - `user`, `password`, `dbname`, `application_name` and `options`. Every connection names itself `busbar-1.6`; a url's `application_name` is sent after that prefix, as `busbar-1.6:<name>`, so the 1.5.5 data step's live-writer check recognizes every 1.6 connection.
-- `target_session_attrs`: `any`, `read-write` or `read-only`.
+- `target_session_attrs`: `any` or `read-write`. `read-write` is checked again on a pooled connection, so a demoted server moves the op to the next endpoint. `read-only` is refused, because the store needs a writable primary.
 - `require_auth`, as described above.
 - `channel_binding`: `disable` or `prefer`.
 - `sslmode`: `disable`, `require`, `verify-ca` or `verify-full`. Absent means verified TLS, the same as `require`.
@@ -250,7 +250,7 @@ cargo build --release -p busbar-store-postgres-plugin --features dropped-in
 
 This produces `target/release/libbusbar_store_postgres_plugin.so` (Linux), `libbusbar_store_postgres_plugin.dylib` (macOS) or `busbar_store_postgres_plugin.dll` (Windows).
 
-The workspace suite includes tests that load the built image, so build the image first and point `BUSBAR_PLUGIN_CDYLIB` at it. The suite also needs a PostgreSQL server in `BUSBAR_TEST_POSTGRES_URL`:
+CI exports `BUSBAR_PLUGIN_CDYLIB` to point at the built image, but the workspace's Rust tests drive the linked header (`Admitted::linked`) and do not load that file. The suite needs a PostgreSQL server in `BUSBAR_TEST_POSTGRES_URL`:
 
 ```sh
 cargo build --release -p busbar-store-postgres-plugin --features dropped-in

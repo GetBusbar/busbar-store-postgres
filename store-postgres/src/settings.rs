@@ -55,7 +55,7 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
     };
     let (url, credentials) = url
         .map(|text| {
-            CredUrl::parse_postgres(text.trim())
+            CredUrl::parse_postgres(dsn_text(text))
                 .map(|creds| (text, creds))
                 .map_err(|_| format!("{BAD}: url: invalid credential DSN"))
         })
@@ -80,6 +80,17 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         dropped,
         canonical,
     })
+}
+
+/// The url text as parsed: a URI trimmed, a keyword DSN only at its start, since its trailing
+/// whitespace may be escaped (`dbname=team\ `) and unescaped whitespace is skipped anyway.
+fn dsn_text(text: &str) -> &str {
+    let text = text.trim_start();
+    if text.starts_with("postgres://") || text.starts_with("postgresql://") {
+        text.trim_end()
+    } else {
+        text
+    }
 }
 
 /// Whether `bag` is one valid JSON value of any kind (read, never decoded).
@@ -217,6 +228,20 @@ mod custody_tests {
             "invalid postgres plugin config: url: invalid type, expected a string"
         );
         assert!(parse(br#"{"url":"host=db user=u password=benign","x":"#).is_err());
+    }
+
+    /// A keyword url's escaped trailing space is part of its last value, as libpq reads it; a URI
+    /// and leading whitespace are still trimmed.
+    #[test]
+    fn an_escaped_trailing_space_in_a_keyword_url_is_kept() {
+        let parsed =
+            parse(br#"{"url":"  host=db user=u password=benign dbname=team\\ "}"#).unwrap();
+        assert_eq!(
+            parsed.store.shared().config.dbname.as_deref(),
+            Some("team ")
+        );
+        let parsed = parse(br#"{"url":" postgres://u:benign@db/team "}"#).unwrap();
+        assert_eq!(parsed.store.shared().config.dbname.as_deref(), Some("team"));
     }
 }
 
