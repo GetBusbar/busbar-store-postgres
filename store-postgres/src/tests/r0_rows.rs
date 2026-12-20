@@ -362,7 +362,9 @@ fn every_1_6_connection_is_named_so_the_live_writer_check_leaves_it_out() {
         .as_deref()
         .is_some_and(|name| name.starts_with(APPLICATION_NAME)));
     assert!(
-        super::SESSIONS.contains("coalesce(a.application_name, '') NOT LIKE ($1::text || '%')"),
+        super::SESSIONS.contains("coalesce(a.application_name, '') <> $1::text")
+            && super::SESSIONS
+                .contains("coalesce(a.application_name, '') NOT LIKE ($1::text || ':%')"),
         "the check's pattern is bound from APPLICATION_NAME, not spelled"
     );
     assert!(!super::SESSIONS.contains("busbar-1.6"));
