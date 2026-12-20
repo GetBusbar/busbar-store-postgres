@@ -75,7 +75,11 @@ impl Config {
                             None => (one.to_string(), None),
                         }
                     };
-                    hosts.push(decode(&host)?);
+                    let host = decode(&host)?;
+                    if one.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_err() {
+                        return Err(config_err("invalid bracketed IPv6 host"));
+                    }
+                    hosts.push(host);
                     ports.push(port.unwrap_or("").to_string());
                 }
                 if hosts.iter().any(|h| !h.is_empty()) {
