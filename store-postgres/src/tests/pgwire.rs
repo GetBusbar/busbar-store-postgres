@@ -560,6 +560,15 @@ fn prepared_statements_drop_the_least_recently_run_past_the_bound() {
 }
 
 #[test]
+fn bracketed_hosts_must_be_ipv6_literals() {
+    for host in ["[]", "[db]", "[127.0.0.1]", "[:::]", "[::1],[]"] {
+        let url = format!("postgres://user@{host}/db");
+        assert!(Config::parse(&url).is_err(), "{host}");
+    }
+    assert!(Config::parse("postgres://user@[%3A%3A1]:5432/db").is_ok());
+}
+
+#[test]
 fn text_after_a_bracketed_ipv6_host_is_not_silently_discarded() {
     for suffix in ["garbage", ":5432trailer"] {
         let url = format!("postgres://user:hidden@[::1]{suffix}/db");
