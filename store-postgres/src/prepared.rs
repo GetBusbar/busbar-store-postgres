@@ -87,7 +87,7 @@ impl Client {
                 }
                 Message::ErrorResponse(e) => {
                     let err = self.response(&e);
-                    self.drain().await?;
+                    let _ = self.drain().await;
                     return Err(err);
                 }
                 Message::ReadyForQuery(_) => break,
