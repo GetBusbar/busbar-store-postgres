@@ -640,7 +640,8 @@ const SESSIONS: &str = "SELECT a.pid, coalesce(a.usename::text, ''), coalesce(a.
     ''), coalesce(host(a.client_addr), ''), coalesce(a.backend_start::text, '') FROM \
     pg_catalog.pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> \
     pg_catalog.pg_backend_pid() AND a.usesysid IS NOT NULL AND coalesce(a.backend_type, 'client \
-    backend') = 'client backend' AND coalesce(a.application_name, '') NOT LIKE ($1::text || '%') \
+    backend') = 'client backend' AND coalesce(a.application_name, '') <> $1::text AND \
+    coalesce(a.application_name, '') NOT LIKE ($1::text || ':%') \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid = a.pid AND l.locktype = \
     'advisory' AND NOT l.granted AND l.classid = 1651864418::oid AND l.objid = 1634885488::oid AND \
     l.objsubid = 1) ORDER BY a.pid LIMIT 16";
