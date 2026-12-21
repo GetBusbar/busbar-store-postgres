@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Value conversions and the built-in type table (`pgtypes.rs`): the encodings and refusals the
-//! store's parameters and columns had under postgres-types.
-
 use super::*;
 
 #[test]

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native capture assertions transferred from the SDK. Secret bytes are observed only by test-seal.
 use super::*;
 fn password(url: &CredUrl) -> Option<Vec<u8>> {
     url.password().map(|value| value.original.to_vec())
@@ -70,8 +69,6 @@ fn raw_delimiters_do_not_turn_a_path_or_query_into_native_userinfo() {
     }
 }
 
-/// The strict decoder every captured spelling goes through (DEPENDENCY-LADDER S19): any `%` not
-/// followed by two hex digits refuses, and the decoded bytes must be UTF-8.
 #[test]
 fn strict_percent_decoding_refuses_malformed_escapes_and_non_utf8() {
     for (text, want) in [
@@ -159,8 +156,6 @@ fn unterminated_ipv6_invalid_ports_and_overlapping_password_redaction() {
 
 #[test]
 fn redact_echo_collapses_aliases_without_rescanning_markers_or_quadratic_search() {
-    // Alternating equal-length overridden aliases and aliases that collide with `<redacted>`
-    // must never amplify or re-redact emitted markers.
     let marker_aliases = CredUrl::parse_postgres(
         "host=db password=redacted password=aaaa password=bbbb password=aaaa password=bbbb password=secret",
     )
@@ -172,14 +167,12 @@ fn redact_echo_collapses_aliases_without_rescanning_markers_or_quadratic_search(
     );
     assert_eq!(marker_aliases.redact_echo("aaaabbbb"), "<redacted>");
 
-    // Partially overlapping spellings merge into one covered run without leaking the tail.
     let overlap = CredUrl::parse_postgres("host=db password=ab password=bc").unwrap();
     assert_eq!(
         overlap.redact_echo("prefix abc suffix"),
         "prefix <redacted> suffix"
     );
 
-    // Repeated-prefix needle in a long repeated-prefix haystack uses linear standard search.
     let needle = format!("{}b", "a".repeat(256));
     let dsn = format!("host=db password={needle}");
     let p = CredUrl::parse_postgres(&dsn).unwrap();

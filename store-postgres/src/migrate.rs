@@ -1,26 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! MIGRATE-ON-BOOT §A5, postgres: the store upgrades its own 1.5.5 data the first time it opens.
-//!
-//! Settings: the bag rule lives in [`crate::settings`] (the bag keeps exactly `url`, the one key 1.5.5 read;
-//! every other key is dropped with one report line naming it).
-//!
-//! The data step ([`data`], run by the ordinary open before the native admission). Detect reads the
-//! native marker in one statement: present → the marker verdict (current returns at once; the
-//! store must be bound to the schema this deployment's url resolves to). Absent → S =
-//! `current_schema()`, the schema 1.5.5's unqualified names resolved to, and one catalog query
-//! decides: fresh, migrate, or a refusal. Fresh and migrate are each ONE transaction under the
-//! advisory key 1.5.5's own migrate took, re-detected under it, so a kill anywhere before COMMIT
-//! leaves the store exactly as it was and the next open converges on the same result.
-//!
-//! Migrate, in that transaction: the live-writer check (every session on the database that is not a
-//! 1.6.0 connection; `pg_stat_clear_snapshot()` before each read, since PostgreSQL loads backend
-//! status once per transaction); `LOCK` of the nine 1.5.5 relations; the recoverable gate; the
-//! native DDL (the open's own `create`); the R0 rows into IMPORT, keyset-paged (every table no core-kind
-//! tag reads as opaque legacy rows, cell for cell); the verify (source counts per tag and per legacy table, and
-//! every IMPORT row read back); SUMMARY; the nine renames to `busbar155_*`
-//! and the `busbar_schema` stub that makes 1.5.5's own open fail; the live-writer check again; COMMIT.
+//! First-open initialization and 1.5.5-to-1.6.0 schema migration.
+//! Fast-paths native current stores in one query; fresh creation and 1.5.5 migration each run
+//! inside a single transaction serialized under `MIGRATE_KEY`.
 
 use crate::cells::{self, table, Cell, IMPORT_NS};
 use crate::native::{metadata, PHYSICAL_VERSION, UNINDEXED_VERSION};
@@ -36,20 +19,13 @@ use busbar_plugin_sdk::typed::Ctx;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-/// The advisory key 1.5.5's own `migrate` took (ASCII `busbar_p`): a 1.5.5 booting beside the data
-/// step waits, and so does a 1.6.0 peer, which then re-detects.
+// Advisory lock key (`busbar_p`) shared with 1.5.5 migration so concurrent startups serialize and re-detect.
 const MIGRATE_KEY: i64 = 0x6275_7362_6172_5f70;
-/// Rows per keyset page and per IMPORT insert.
 const PAGE: usize = 500;
-/// Start either schema migration with durable writes, a fresh snapshot per statement, and the same
-/// bounds every op's transaction has (`pgwire::begin_sql`), whatever the server's or the role's
-/// defaults: a relation lock waited for past 30 s (the format-3 index on the live records table, the
-/// catalog, the native DDL) stops the step with nothing written, instead of hanging the open and
-/// queueing the fleet's commits behind it. [`take_key`] alone waits for its key without that bound.
+// Bounds DDL/relation lock waits to 30s; `take_key` clears lock_timeout only while acquiring `MIGRATE_KEY`.
 const MIGRATION_BEGIN: &str =
     "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; \
     SET LOCAL idle_in_transaction_session_timeout = '60s'; SET LOCAL synchronous_commit = on";
-/// The nine relations of a 1.5.5 (store-postgres v1.0.6) store, each with the columns read here.
 const RELATIONS: [(&str, &str); 9] = [
     ("audit_log", "seq ts action resource outcome principal prev_hash hash"),
     ("busbar_schema", "version"),
@@ -61,9 +37,9 @@ const RELATIONS: [(&str, &str); 9] = [
     ("usage_metering", "key_id bucket model provider tokens_input tokens_output tokens_cache_read tokens_cache_write requests billable_requests key_group_at_use pricing_version"),
     ("usage_windows", "bucket_id window_start requests billable_requests"),
 ];
-/// The pre-1.5.0 names 1.5.5's drop predicate tests (`max(version)` < 5 and any of these → DROP).
+// Pre-1.5.0 tables dropped by 1.5.5 when schema version < 5.
 const LEGACY: [&str; 3] = ["usage_counters", "virtual_keys", "aws_credentials"];
-/// The R0 table names, by tag (1, 5 and 6 are retired tags this store never writes).
+// Indexed by R0 tag; tags 1, 5, and 6 are retired and exported as legacy `ROW` records.
 const NAMES: [&str; TAGS] = [
     "SUMMARY",
     "KEY",
@@ -76,21 +52,12 @@ const NAMES: [&str; TAGS] = [
     "ROW",
 ];
 
-/// How a data step stopped.
 enum Stop {
-    /// The server or the connection failed.
     Db(PgError),
-    /// A refusal, its text starting with the precise word (§4).
     Refuse(String),
-    /// A lock wait past `lock_timeout` anywhere but the 1.5.5 relations' own `LOCK` and renames:
-    /// another session held what the step needed (retryable).
     Locked,
-    /// The 1.5.5 relations' LOCK or renames waited past `lock_timeout`.
     LegacyLocked(LegacyLock),
-    /// The store changed while the step waited for the key: detect again.
     Raced,
-    /// The host answered a refusal or a failure of its own (the recoverable gate, the crypto): returned
-    /// unchanged.
     Host(Fail),
 }
 
@@ -110,7 +77,6 @@ enum LegacyLock {
     AccessExclusive,
 }
 
-/// A failure of the 1.5.5 relations' own `LOCK` or renames: its lock wait is [`Stop::LegacyLocked`].
 fn legacy_locked(e: PgError, requested: LegacyLock) -> Stop {
     match Stop::from(e) {
         Stop::Locked => Stop::LegacyLocked(requested),
@@ -122,15 +88,11 @@ fn refuse<T>(text: String) -> Result<T, Stop> {
     Err(Stop::Refuse(text))
 }
 
-/// An identifier, quoted, so no search_path entry can capture a name.
 fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Server-chosen text (a session's user, application, client, start) as a refusal quotes it: control
-/// characters escaped, as every other server diagnostic is (`render_pg_error`), so a name cannot
-/// write terminal escapes or forged lines into the operator's log. Each is bounded to
-/// [`QUOTED_CHARS`], so a refusal quoting 16 sessions stays small whatever the server sends.
+// Escape control chars and cap length so server-controlled text cannot inject log lines or terminal escapes.
 fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(QUOTED_CHARS));
     let mut chars = text.chars();
@@ -147,11 +109,8 @@ fn escaped(text: &str) -> String {
     out
 }
 
-/// The most characters of one server-chosen name a refusal quotes.
 const QUOTED_CHARS: usize = 256;
 
-/// THE DATA STEP: return once the store on this connection is native, current and bound to this
-/// deployment's schema (fresh or migrated first when it is not), or the refusal.
 pub(crate) async fn data(s: &mut Session, h: Ctx<'static>) -> Result<(), Fail> {
     let mut answer = Err(Stop::Raced);
     for _ in 0..3 {
@@ -163,15 +122,10 @@ pub(crate) async fn data(s: &mut Session, h: Ctx<'static>) -> Result<(), Fail> {
     answer.map_err(|stop| stopped(stop, &s.config))
 }
 
-/// The Fail a data step's stop stands for.
 fn stopped(stop: Stop, config: &crate::pgwire::Config) -> Fail {
     match stop {
         Stop::Refuse(text) => fail_of(text),
         Stop::Host(fail) => fail,
-        // A lock wait past `lock_timeout` outside the 1.5.5 relations' own LOCK and renames (the
-        // format-3 index step, the catalog, the native DDL): another session held what the step
-        // needed. Nothing was written, and the store is not damaged. (`step` answers a lock wait on
-        // the 1.5.5 relations with the LIVE_WRITER refusal; one reaching here is retryable too.)
         Stop::Locked | Stop::LegacyLocked(_) => Fail::failed_because(
             failed::F_UNAVAILABLE,
             "postgres store: the data step waited past lock_timeout for a lock another session \
@@ -195,7 +149,6 @@ fn stopped(stop: Stop, config: &crate::pgwire::Config) -> Fail {
     }
 }
 
-/// The refusal a data-step text stands for (the text's leading word names the class, §4).
 fn fail_of(text: String) -> Fail {
     let word = text.split([':', ' ']).next().unwrap_or_default();
     match word {
@@ -207,7 +160,6 @@ fn fail_of(text: String) -> Fail {
     }
 }
 
-/// Refuse a server that would not keep a migration commit durably, matching [`crate::native::open`].
 fn admit_durability(configured: bool, writable: bool) -> Result<(), Stop> {
     crate::native::durable_verdict(configured, writable).map_err(native_failed)
 }
@@ -299,14 +251,13 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
             Ok(())
         }
         Err(stop) => {
-            // The step's own stop is the cause; a failed ROLLBACK (the session is gone) never hides it.
+            // Preserve the original failure even if ROLLBACK fails on a dropped session.
             if c.batch_execute("ROLLBACK").await.is_err() {
                 return Err(stop);
             }
             let Stop::LegacyLocked(requested) = stop else {
                 return Err(stop);
             };
-            // A diagnostic query must never replace the original lock timeout.
             let held = sessions(c, &holders_sql(requested), &[&schema])
                 .await
                 .unwrap_or_default();
@@ -315,9 +266,7 @@ async fn step(c: &mut Client, h: Ctx<'static>) -> Result<(), Stop> {
     }
 }
 
-/// Store format 3 to 4, in place: the scan index, then the marker, in one transaction under the
-/// migration key (a peer that got there first leaves nothing to do). Format 3 read the whole
-/// records table for every scan page and range delete; its rows are unchanged.
+// Upgrades format 3 to 4 in place by adding the scan index before advancing the metadata marker.
 async fn index(c: &mut Client, h: Ctx<'_>) -> Result<(), Stop> {
     c.batch_execute(MIGRATION_BEGIN).await?;
     let done = async {
@@ -330,7 +279,6 @@ async fn index(c: &mut Client, h: Ctx<'_>) -> Result<(), Stop> {
             )
             .await?
             .try_get(0)?;
-        // Anything else is a peer's finished step, or a marker the admission judges.
         let Some(facts) = metadata::decode(&facts)
             .filter(|f| f.local && f.physical_version == UNINDEXED_VERSION)
             .and_then(|f| metadata::encode(&f.info))
@@ -338,7 +286,7 @@ async fn index(c: &mut Client, h: Ctx<'_>) -> Result<(), Stop> {
             return Ok(false);
         };
         c.batch_execute(crate::native::INDEX).await?;
-        // The schema is judged before the marker moves: a damaged format-3 store stays format 3.
+        // Validate schema before advancing marker so a damaged format-3 store stays format 3.
         crate::native::validate_schema(c)
             .await
             .map_err(native_failed)?;
@@ -368,19 +316,14 @@ async fn index(c: &mut Client, h: Ctx<'_>) -> Result<(), Stop> {
     }
 }
 
-/// What detect found of the native marker.
 enum Marker {
-    /// The store is native and current.
     Current,
-    /// The store is native, of the format before the scan index.
     Unindexed,
-    /// No marker: the schema and database of the marker-absent arm.
     Absent(String, String),
 }
 
 const CURRENT: &str = "SELECT current_schema()::text, current_database()::text";
 
-/// Detect's one statement and the marker verdict.
 async fn detect(c: &mut Client) -> Result<Marker, Stop> {
     const MARKER: &str = "SELECT facts, source_schema, current_schema()::text, \
                           current_database()::text FROM busbar_persistence_v4.metadata";
@@ -447,17 +390,13 @@ async fn detect(c: &mut Client) -> Result<Marker, Stop> {
     }
 }
 
-/// The marker-absent arm's decision.
 enum Arm {
     Fresh,
     Migrate,
-    /// The native schema exists without a metadata row (a peer is creating it, or damage).
     Native,
 }
 
-/// The marker-absent arm's catalog query. `name LIKE 'literal'` would resolve its operator as
-/// `~~(name, name)`, which pg_catalog does not have, so one in any schema on the search_path would be
-/// chosen: the operator is named in pg_catalog.
+// Qualify `~~` in `pg_catalog` to prevent search_path operator capture (CVE-2018-1058).
 fn catalog_sql() -> String {
     let names = RELATIONS
         .iter()
@@ -474,8 +413,6 @@ fn catalog_sql() -> String {
     )
 }
 
-/// The marker-absent arm from the catalog, read-only: in S, which 1.5.5 names exist; elsewhere,
-/// any `busbar_schema`; and the native schema. Run again under the key before any write.
 async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
     let found = c
         .query(&catalog_sql(), &[&schema])
@@ -551,7 +488,6 @@ async fn arm(c: &mut Client, schema: &str, db: &str) -> Result<Arm, Stop> {
     }
 }
 
-/// The exact 1.5.5 catalog: the nine relations in S, each a table with every column read here.
 async fn columns(c: &mut Client, schema: &str) -> Result<(), Stop> {
     let sql = "SELECT c.relname::text || '.' || a.attname::text FROM pg_catalog.pg_attribute a \
                JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON \
@@ -578,9 +514,7 @@ async fn columns(c: &mut Client, schema: &str) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The migration key: waited for as long as the peer or 1.5.5 holding it runs (its own transaction's
-/// bounds end it), so nodes booting together each wait and re-detect instead of failing; every lock
-/// after it has the transaction's bound again.
+// Waits unbounded for `MIGRATE_KEY` so concurrent startups serialize, then restores the 30s timeout.
 async fn take_key(c: &mut Client) -> Result<(), Stop> {
     let sql = format!(
         "SET LOCAL lock_timeout = 0; SELECT pg_catalog.pg_advisory_xact_lock({MIGRATE_KEY}); \
@@ -589,8 +523,7 @@ async fn take_key(c: &mut Client) -> Result<(), Stop> {
     Ok(c.batch_execute(&sql).await?)
 }
 
-/// The stub under 1.5.5's own name: its final `INSERT INTO busbar_schema` fails the CHECK, so its
-/// whole transaction rolls back. The key is named so it never meets the renamed table's index.
+// CHECK(false) stub makes 1.5.5's `INSERT INTO busbar_schema` fail; custom PK name avoids index collision.
 fn stub(s: &str) -> String {
     format!(
         "CREATE TABLE {s}.busbar_schema (version BIGINT CONSTRAINT busbar_migrated_to_1_6_pkey \
@@ -602,8 +535,7 @@ fn native_failed(f: crate::native::Failure) -> Stop {
     Stop::Host(f.into())
 }
 
-/// A previously nonexistent search_path entry can become first when the native schema appears.
-/// Refuse inside the creating transaction so the same URL can never commit an unusable binding.
+// Refuse inside the tx if creating `busbar_persistence_v4` shifts `current_schema()` via search_path.
 async fn create_native(c: &mut Client, schema: &str) -> Result<(), Stop> {
     crate::native::create(c, schema)
         .await
@@ -623,19 +555,13 @@ async fn create_native(c: &mut Client, schema: &str) -> Result<(), Stop> {
         .map_err(native_failed)
 }
 
-/// Fresh (r21): the native store, its marker bound to S, and the stub; one transaction.
 async fn create_fresh(c: &mut Client, schema: &str) -> Result<String, Stop> {
     create_native(c, schema).await?;
     c.batch_execute(&stub(&ident(schema))).await?;
     Ok(fresh_report(schema))
 }
 
-/// Every session on this database that is not a 1.6.0 connection: not named `busbar-1.6` or
-/// `busbar-1.6:<the url's application_name>` (`$1`, [`APPLICATION_NAME`], the name every 1.6.0
-/// connection starts with), and not waiting for the migration key this step holds (a 1.6.0 peer
-/// booting beside it; a 1.5.5 booting beside it waits there too, has written nothing, and then meets
-/// the stub). A bigint advisory key shows in `pg_locks` as its high half (`classid`), its low
-/// half (`objid`) and `objsubid` 1: [`MIGRATE_KEY`] is 1651864418, 1634885488.
+// Non-1.6 sessions excluding waiters on `MIGRATE_KEY` (classid 1651864418, objid 1634885488, objsubid 1).
 const SESSIONS: &str = "SELECT a.pid, coalesce(a.usename::text, ''), coalesce(a.application_name, \
     ''), coalesce(host(a.client_addr), ''), coalesce(a.backend_start::text, '') FROM \
     pg_catalog.pg_stat_activity a WHERE a.datname = current_database() AND a.pid <> \
@@ -646,8 +572,7 @@ const SESSIONS: &str = "SELECT a.pid, coalesce(a.usename::text, ''), coalesce(a.
     'advisory' AND NOT l.granted AND l.classid = 1651864418::oid AND l.objid = 1634885488::oid AND \
     l.objsubid = 1) ORDER BY a.pid LIMIT 16";
 
-/// After rollback we can only report candidates. EXCLUSIVE conflicts with every relation
-/// lock except ACCESS SHARE. The renames require ACCESS EXCLUSIVE, which conflicts with all.
+// EXCLUSIVE conflicts with everything except ACCESS SHARE; ACCESS EXCLUSIVE conflicts with all.
 fn holders_sql(requested: LegacyLock) -> String {
     let names = RELATIONS
         .iter()
@@ -685,8 +610,7 @@ async fn sessions(c: &mut Client, sql: &str, params: &[Param<'_>]) -> Result<Vec
     Ok(listed.collect::<Result<Vec<String>, PgError>>()?)
 }
 
-/// The live-writer check (255): before the lock retried each second for 10 s, at the point of no
-/// return once. Each read follows `pg_stat_clear_snapshot()` (P2 (5d)).
+// Must call `pg_stat_clear_snapshot()` before each check since PostgreSQL caches stats per tx.
 async fn live(c: &mut Client, db: &str, mut tries: u32) -> Result<(), Stop> {
     loop {
         c.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
@@ -708,8 +632,6 @@ async fn live(c: &mut Client, db: &str, mut tries: u32) -> Result<(), Stop> {
     }
 }
 
-/// The recoverable gate (§5): the count, read under the lock before any write, and the host's
-/// verdict, returned unchanged.
 async fn gate(c: &mut Client, h: Ctx<'_>, s: &str) -> Result<(), Stop> {
     let sql = format!("SELECT count(*) FROM {s}.credentials WHERE secret_form = 'recoverable'");
     let n: i64 = c.query_one(&sql, &[]).await?.try_get(0)?;
@@ -717,11 +639,9 @@ async fn gate(c: &mut Client, h: Ctx<'_>, s: &str) -> Result<(), Stop> {
     if n == 0 {
         return Ok(());
     }
-    // The host answers: admitted, or its own refusal (returned unchanged, nothing written).
     migrate_admit(h, n).map_err(Stop::Host)
 }
 
-/// One read value: what the R0 cell is made from.
 #[derive(Clone)]
 enum V {
     Null,
@@ -757,7 +677,7 @@ impl V {
     }
 }
 
-/// The rows of one page, each column read by its kind (`i` bigint, `t` text, `b` bytea; NULL kept).
+// Decodes rows by column kind (`i` bigint, `t` text, `b` bytea), keeping secrets in wiping buffers.
 fn owned(rows: &[crate::pgwire::Row], kinds: &[u8]) -> Result<Vec<Vec<V>>, PgError> {
     rows.iter()
         .map(|r| {
@@ -780,7 +700,6 @@ fn owned(rows: &[crate::pgwire::Row], kinds: &[u8]) -> Result<Vec<Vec<V>>, PgErr
         .collect()
 }
 
-/// The SQL type a cursor parameter of `kind` is cast to.
 fn cast(kind: u8) -> &'static str {
     match kind {
         b'i' => "bigint",
@@ -789,8 +708,7 @@ fn cast(kind: u8) -> &'static str {
     }
 }
 
-/// One core-kind R0 table read straight from one 1.5.5 table: `cols` are the value's cells in R0 order,
-/// then the primary key's columns for the keyset; `kinds` covers both; `key` indexes the value cells of the R0 key.
+// `cols` lists R0 value cells followed by keyset PK columns; `key` indexes value cells for the R0 key.
 struct Spec {
     tag: u8,
     from: &'static str,
@@ -860,17 +778,11 @@ const SPECS: [Spec; 4] = [
     },
 ];
 
-/// The 1.5.5 relation that holds only the store's own schema version (its bookkeeping): renamed, copied to nobody.
 const BOOKKEEPING: &str = "busbar_schema";
 
-/// One 1.5.5 table copied as legacy rows, as the catalog describes it: its name, each column's read expression
-/// (integers as bigint, bytea as bytes, every other type as its own text) with its kind, and the primary key's
-/// positions among the columns, in key order. The store gives no column a meaning.
 struct Legacy {
     name: &'static str,
-    /// The retired tag the table's records held in 1.5.5 (its `R0_HEAD` role).
     role: u8,
-    /// The column names in table order: the 1.5.5 reference names (this store's columns carry them).
     names: Vec<String>,
     cols: Vec<String>,
     kinds: Vec<u8>,
@@ -882,8 +794,6 @@ fn overflow(_: Overflow) -> Stop {
 }
 
 impl Legacy {
-    /// One row's legacy row (`R0_ROW`): key = the tag, the table id and the primary-key cells; value = the table id,
-    /// then every column's cell as read, in table order. Nothing is clamped, grouped or dropped.
     fn encode_secure(&self, row: &[V]) -> Result<(SecureVec, SecureVec), Stop> {
         let mut key = vec![Cell::Text(self.name)];
         key.extend(self.pk.iter().map(|i| row[*i].cell()));
@@ -896,7 +806,6 @@ impl Legacy {
     }
 }
 
-/// The 1.5.5 relations copied as legacy rows: every relation no core-kind spec reads, other than the bookkeeping.
 pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
     RELATIONS
         .iter()
@@ -904,9 +813,6 @@ pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
         .filter(|t| *t != BOOKKEEPING && SPECS.iter().all(|s| s.from != *t))
 }
 
-/// The role of each legacy table (DESIGN-REFINE R2): the retired R0 tag its records held in 1.5.5 (`usage_ledger`
-/// and `usage_windows` both held usage). The store states which of its own tables held which records; what a column
-/// means stays core's.
 pub(crate) fn role_of(name: &str) -> Option<u8> {
     use busbar_plugin_sdk::store::{R0_KEY, R0_METERING, R0_USAGE};
     [
@@ -920,8 +826,6 @@ pub(crate) fn role_of(name: &str) -> Option<u8> {
     .map(|r| r.1)
 }
 
-/// One legacy table's `R0_HEAD`: key = the tag and the TEXT table id; value = the TEXT table id, INT role, INT
-/// `pk_cells`, then the name of every cell that follows the table id in each of its rows.
 fn head_row_secure(
     name: &str,
     role: u8,
@@ -940,9 +844,7 @@ fn head_row_secure(
     ))
 }
 
-/// One legacy table's columns, their types and primary-key positions. `unnest(int2vector)` would be
-/// matched exactly by a function of that name in any schema on the search_path before pg_catalog's
-/// polymorphic one, so the function is named in pg_catalog.
+// Qualify `pg_catalog.unnest` to prevent search_path function capture (CVE-2018-1058).
 const LEGACY_COLUMNS: &str =
     "SELECT a.attname::text, t.typname::text, coalesce(k.position, 0)::int8 \
     FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = \
@@ -953,8 +855,6 @@ const LEGACY_COLUMNS: &str =
     WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.attisdropped \
     ORDER BY a.attnum";
 
-/// The legacy tables in S: every 1.5.5 relation no core-kind spec reads, other than the bookkeeping. A table
-/// without a primary key has no stable row identity and is refused.
 async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
     let mut out = Vec::new();
     for name in legacy_names() {
@@ -1002,33 +902,24 @@ async fn legacy(c: &mut Client, schema: &str) -> Result<Vec<Legacy>, Stop> {
     Ok(out)
 }
 
-/// The R0 tags SUMMARY counts, 0 (SUMMARY itself) through [`table::LAST`].
 const TAGS: usize = table::LAST as usize + 1;
 
-/// The rows a copy batches before one INSERT: locators, wiping keys, and wiping values.
 type Batch = (Vec<Vec<u8>>, Vec<SecureVec>, Vec<SecureVec>);
 
-/// What the convert wrote, counted as it wrote it.
 struct Tally {
-    /// The host, for the SHA-256 of every row.
     h: Ctx<'static>,
-    /// IMPORT rows per tag.
     rows: [i64; TAGS],
-    /// Legacy rows per legacy table (the order of [`legacy`]).
     per_table: Vec<i64>,
-    /// Legacy heads written (`R0_HEAD`, one per legacy table; SUMMARY never counts them).
     heads: i64,
     digest: [u64; 4],
     batch: Batch,
-    /// The batch's locator, key and value bytes.
     bytes: usize,
 }
 
-/// The batch bytes past which a copy inserts before its page ends: rows of up to 16 MiB each keep
-/// one INSERT's arrays far below the wire's i32 parameter bound however many fit a page.
+// Flushes INSERT batches well below PostgreSQL's i32 parameter length limit.
 const BATCH_BYTES: usize = 32 << 20;
 
-/// The order-independent digest of a set of rows: the wrapping sum of each row's sha256.
+// Order-independent set digest via wrapping sum of per-row SHA-256 digests.
 fn add(h: Ctx<'_>, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<(), Stop> {
     let length = (key.len() as u64).to_le_bytes();
     let total = length
@@ -1047,7 +938,6 @@ fn add(h: Ctx<'_>, digest: &mut [u64; 4], key: &[u8], value: &[u8]) -> Result<()
     Ok(())
 }
 
-/// SHA-256 by the host's crypto.
 fn sha256(h: Ctx<'_>, bytes: &[u8]) -> Result<[u8; 32], Stop> {
     let mut digest = Digest::empty();
     h.services()
@@ -1061,7 +951,6 @@ fn sha256(h: Ctx<'_>, bytes: &[u8]) -> Result<[u8; 32], Stop> {
     })
 }
 
-/// A record's locator, as the native store computes it: sha256(namespace ‖ key).
 fn locator(h: Ctx<'_>, key: &[u8]) -> Result<Vec<u8>, Stop> {
     let mut bytes = Vec::with_capacity(IMPORT_NS.len() + key.len());
     bytes.extend_from_slice(&IMPORT_NS);
@@ -1069,9 +958,8 @@ fn locator(h: Ctx<'_>, key: &[u8]) -> Result<Vec<u8>, Stop> {
     Ok(sha256(h, &bytes)?.to_vec())
 }
 
-/// The multi-argument `unnest` here is the SQL-standard form, which PostgreSQL's parser rewrites to one
-/// `pg_catalog.unnest` per argument (so no search_path entry can capture it); qualifying the name
-/// would turn it into a call of a three-argument function that does not exist.
+// Multi-argument `unnest` must stay unqualified: PostgreSQL rewrites the SQL-standard form to
+// per-argument `pg_catalog.unnest`, whereas qualifying it looks up a nonexistent 3-arg function.
 const INSERT: &str = "INSERT INTO busbar_persistence_v4.records(locator, namespace, key, value) \
     SELECT l, $2::bytea, k, v FROM unnest($1::bytea[], $3::bytea[], $4::bytea[]) AS t(l, k, v)";
 
@@ -1087,7 +975,6 @@ impl Tally {
             bytes: 0,
         }
     }
-    /// Whether the batch holds [`BATCH_BYTES`] or more: insert it before pushing more.
     fn full(&self) -> bool {
         self.bytes >= BATCH_BYTES
     }
@@ -1113,8 +1000,6 @@ impl Tally {
         self.batch.2.push(value);
         Ok(())
     }
-    /// Insert what was pushed: plain INSERTs into the IMPORT namespace, created empty in this
-    /// transaction, so a row can never overwrite another.
     async fn flush(&mut self, c: &mut Client) -> Result<(), Stop> {
         if !self.batch.1.is_empty() {
             self.bytes = 0;
@@ -1125,7 +1010,6 @@ impl Tally {
     }
 }
 
-/// The keyset order and the cursor filter over `pk` (read expressions with their kinds).
 fn keyset(pk: &[(&str, u8)]) -> (String, String) {
     let order = pk.iter().map(|(col, kind)| {
         if *kind == b't' {
@@ -1146,10 +1030,10 @@ fn keyset(pk: &[(&str, u8)]) -> (String, String) {
     (order, after)
 }
 
-/// Bound the source result before the driver retains it. Count the projected bytes (including
-/// repeated cursor columns), not the potentially compressed size of a stored tuple. The sum of
-/// preceding rows starts at zero and increases strictly, so even a large first row makes progress
-/// and ordering by it preserves keyset order. Positional aliases disambiguate repeated columns.
+// Bound projected bytes before transfer (not compressed tuple size). The running sum of
+// preceding rows starts at zero and increases strictly, so a large first row still makes
+// progress and ordering by it preserves keyset order. Positional aliases disambiguate
+// repeated cursor columns.
 fn source_page_sql(
     schema: &str,
     table: &str,
@@ -1184,7 +1068,6 @@ fn source_page_sql(
     )
 }
 
-/// Copy one 1.5.5 table to its R0 rows, keyset page by keyset page.
 async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(), Stop> {
     let pk_kinds = &spec.kinds[spec.kinds.len() - spec.pk.len()..];
     let pk: Vec<(&str, u8)> = spec
@@ -1223,8 +1106,6 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
     }
 }
 
-/// Copy one legacy table, every row as one legacy row (the table id, then its cells as stored), keyset page by
-/// keyset page over its primary key.
 async fn copy_legacy(
     c: &mut Client,
     s: &str,
@@ -1267,10 +1148,7 @@ async fn copy_legacy(
     }
 }
 
-/// The count and summed SHA-256 digest are order independent. Every import row has a unique
-/// 32-byte locator, so its primary key can serve as a cursor starting after the empty byte string.
-/// A page also stops once the rows before it hold [`BATCH_BYTES`] (its first row always comes), so
-/// a page of large rows is not held whole; only an empty page ends the read.
+// Pages by unique locator and caps preceding bytes at `BATCH_BYTES` so large rows never accumulate.
 fn verification_page_sql(page: usize) -> String {
     format!(
         "SELECT locator, key, value FROM (SELECT locator, key, value, \
@@ -1281,9 +1159,6 @@ fn verification_page_sql(page: usize) -> String {
     )
 }
 
-/// Verify, both directions: per tag, the IMPORT rows written equal the source rows counted independently, and
-/// per legacy table its legacy rows equal its row count; every IMPORT row read back equals what was converted
-/// (count per tag and the row digest), so nothing was dropped or invented. Answers the source counts.
 async fn verify(
     c: &mut Client,
     s: &str,
@@ -1322,7 +1197,7 @@ async fn verify(
             }
             add(out.h, &mut back.1, key, value)?;
         }
-        // A page cut by its byte bound is short but not the last: only an empty one ends the read.
+        // Byte-bounded pages may be shorter than `PAGE`; only an empty page ends iteration.
         match page.last() {
             Some(last) => {
                 after.clear();
@@ -1358,13 +1233,12 @@ async fn verify(
     Ok(source)
 }
 
-/// Migrate (one transaction, the caller's): see the module doc for the order.
 async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Result<String, Stop> {
     live(c, db, 10).await?;
     let s = ident(schema);
     let all = RELATIONS.iter().map(|(t, _)| format!("{s}.{}", ident(t)));
     let all = all.collect::<Vec<_>>().join(", ");
-    // Only the LOCK waits 10 s; the rest of the step keeps the transaction's 30 s bound.
+    // LOCK waits 10s; restore the transaction's 30s bound immediately afterward.
     c.batch_execute(&format!(
         "SET LOCAL lock_timeout = '10s'; LOCK TABLE {all} IN EXCLUSIVE MODE; \
          SET LOCAL lock_timeout = '30s'"
@@ -1383,8 +1257,7 @@ async fn migrate(c: &mut Client, h: Ctx<'static>, schema: &str, db: &str) -> Res
     }
     let source = verify(c, &s, &tables, &out).await?;
     let to = i64::from(PHYSICAL_VERSION);
-    // SUMMARY: the versions, then per tag 1..=LAST `source_rows`, `emitted`, `consumed` (0); the headless cells
-    // (none: the store groups nothing), `ignored` (0) and the digest.
+    // SUMMARY layout: [from_ver, to_ver, (source, emitted, consumed=0) per tag 1..=LAST, 0, 0, digest].
     let mut summary = vec![Cell::Int(6), Cell::Int(to)];
     for (src, rows) in source.iter().zip(&out.rows).skip(1) {
         summary.extend([Cell::Int(*src), Cell::Int(*rows), Cell::Int(0)]);

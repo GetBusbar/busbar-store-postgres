@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The libpq connection string, parsed once when the store opens: the URL form and the keyword
-//! form into [`Config`]. Nothing here runs on an op.
+//! Parses libpq URI and keyword connection strings into [`Config`] during `open` and `check`.
 
 use crate::credentials::{well_formed, CredUrl, RequireAuth};
 use crate::pgwire::{
@@ -11,25 +10,20 @@ use crate::pgwire::{
 };
 use percent_encoding::percent_decode_str;
 
-/// How long the host's connector lets a dialled socket sit idle before the OS probes it
-/// (`busbar-core-connector`'s `KEEPALIVE_IDLE`, 1.5.5's `tcp_keepalive(60s)`), in seconds.
+// Matches host connector's fixed TCP keepalive idle timeout.
 const KEEPALIVE_IDLE_SECS: i64 = 60;
 
-/// Why a nondefault socket-tuning request cannot be honoured.
 const FIXED_SOCKET_POLICY: &str =
     "the host's connector dials every connection with TCP keepalive on, \
                             probing after 60 s idle at the OS's interval and count, and has no \
                             per-store setting for it";
 
 impl Config {
-    /// Parse a libpq connection string: `postgres[ql]://user:pass@host:port/db?key=value&...` or
-    /// `host=... port=... user=... password=... dbname=... sslmode=...`.
     #[cfg(test)]
     pub fn parse(s: &str) -> Result<Self, Error> {
         Self::captured(CredUrl::parse_postgres(s).map_err(config_err)?)
     }
 
-    /// Parse only public connection text, after `credentials` has captured every password spelling.
     pub(crate) fn captured(captured: CredUrl) -> Result<Self, Error> {
         let s = captured.public();
         let mut pairs: Vec<(String, String)> = Vec::new();
@@ -111,7 +105,7 @@ impl Config {
             dbname: None,
             application_name: None,
             options: None,
-            // A missing sslmode asks for verified TLS to every host (TRANSPORT-SECURITY-POLICY §5).
+            // Default to verified TLS when `sslmode` is omitted.
             ssl: SslMode::Require,
             target_session_attrs: SessionAttrs::Any,
         };
@@ -170,15 +164,14 @@ impl Config {
                         )
                     })?;
 
-                    // Accepted as libpq spells it. The host's own dial and step timeouts bound a
-                    // connect (a Need answers TIMEOUT); there is no per-store bound to set.
+                    // Syntax-validated for libpq compatibility; host dial/step timeouts govern connections.
                     let _ = secs;
                 }
                 "target_session_attrs" => {
                     c.target_session_attrs = match v.as_str() {
                         "any" => SessionAttrs::Any,
                         "read-write" => SessionAttrs::ReadWrite,
-                        // Every op refuses a read-only server (`native::DURABLE`), so it could never open.
+                        // Store requires a writable primary (`native::DURABLE`).
                         "read-only" => {
                             return Err(config_err(
                                 "invalid value for option `target_session_attrs`: the store \
@@ -298,8 +291,7 @@ pub(crate) fn target(host: &str, port: u16) -> String {
     }
 }
 
-/// libpq's host, hostaddr and port lists, paired by position: one port for every endpoint, or one
-/// per endpoint; a hostaddr is the address to dial (an IP) and its host the name.
+// Pairs libpq `host`, `hostaddr`, and `port` lists positionally; `hostaddr` sets the dial IP.
 fn endpoints(
     hosts: Option<&str>,
     hostaddrs: Option<&str>,
@@ -321,7 +313,6 @@ fn endpoints(
             if p.is_empty() {
                 Ok(5432)
             } else {
-                // libpq refuses a port outside 1..=65535 ("invalid port number").
                 p.parse::<u16>()
                     .ok()
                     .filter(|port| *port != 0)
@@ -349,8 +340,7 @@ fn endpoints(
                 (false, false) => (if name.starts_with('/') { addr } else { name }, addr),
             };
             let port = ports[if ports.len() == 1 { 0 } else { i }];
-            // A host that is a directory path is a Unix socket there (libpq's `<dir>/.s.PGSQL.<port>`):
-            // OPEN states it as `unix:` with no TLS, and core judges it (rule 14).
+            // Leading `/` denotes a libpq Unix socket directory (`<dir>/.s.PGSQL.<port>`).
             let unix = dial.starts_with('/');
             let address = if unix {
                 format!("unix:{}/.s.PGSQL.{port}", dial.trim_end_matches('/'))
@@ -377,8 +367,6 @@ fn decode(s: &str) -> Result<String, Error> {
     String::from_utf8(out).map_err(|_| config_err("invalid percent encoding"))
 }
 
-/// The libpq keyword form: `key=value` pairs, whitespace around `=` allowed, single-quoted values
-/// with `\'` and `\\` escapes.
 pub(crate) fn keywords(s: &str) -> Result<Vec<(String, String)>, Error> {
     let mut out = Vec::new();
     let mut it = s.chars().peekable();

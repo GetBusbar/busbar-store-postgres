@@ -3,12 +3,8 @@
 // Derived from rust-postgres' postgres-protocol 0.6.12 (message/backend.rs; MIT OR Apache-2.0,
 // Copyright (c) 2016 Steven Fackler), cut to the messages this store reads.
 
-//! Backend (server to client) message parsing. Every slice a parsed message hands out stays inside
-//! the one `Bytes` frame it came in, so the receive buffer's owner (which wipes on drop) is the only
-//! owner of what the server sent.
-//!
-//! This module is the store's own copy of the protocol codec: the store authenticates through the
-//! host's crypto (`credentials`), so it links no hash, MAC or RNG crate of its own.
+//! PostgreSQL wire protocol v3 backend message parser.
+//! Parsed messages retain slices of the input `Bytes` frame so the wiping receive owner remains sole owner.
 
 use std::io;
 use std::ops::Range;
@@ -24,7 +20,6 @@ fn eof() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF")
 }
 
-/// The first `N` bytes of `buf`, which moves past them.
 fn take<const N: usize>(buf: &mut &[u8]) -> io::Result<[u8; N]> {
     let Some((head, rest)) = buf.split_first_chunk::<N>() else {
         return Err(io::Error::new(
@@ -36,7 +31,6 @@ fn take<const N: usize>(buf: &mut &[u8]) -> io::Result<[u8; N]> {
     Ok(*head)
 }
 
-/// Where the NUL that ends the string at the front of `buf` is.
 fn find_null(buf: &[u8]) -> io::Result<usize> {
     buf.iter().position(|b| *b == 0).ok_or_else(eof)
 }
@@ -45,8 +39,7 @@ fn get_str(buf: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-/// A backend message. The ones whose contents the store never reads are parsed (and so checked)
-/// and kept as their kind alone.
+// Payloads the store does not inspect are still validated and discarded.
 pub(crate) enum Message {
     AuthenticationCleartextPassword,
     AuthenticationGss,
@@ -81,7 +74,6 @@ pub(crate) enum Message {
     RowDescription(RowDescriptionBody),
 }
 
-/// A frame's body as it is read: the frame, and how far into it the reader is.
 struct Buffer {
     bytes: Bytes,
     idx: usize,
@@ -111,7 +103,6 @@ impl Buffer {
         self.take().map(i32::from_be_bytes)
     }
 
-    /// Check and skip a NUL-terminated string.
     fn skip_cstr(&mut self) -> io::Result<()> {
         self.idx += find_null(self.slice())? + 1;
         Ok(())
@@ -136,7 +127,6 @@ impl Buffer {
 }
 
 impl Message {
-    /// The first whole message at the front of `buf`, split off it; `None` while `buf` holds less.
     #[cfg(test)]
     pub(crate) fn parse(buf: &mut bytes::BytesMut) -> io::Result<Option<Message>> {
         let Some(header) = buf.get(1..5) else {
@@ -153,8 +143,7 @@ impl Message {
         Self::parse_owned(buf.split_to(total).freeze()).map(Some)
     }
 
-    /// Parse exactly one complete frame (tag, length word, body), keeping the caller's byte owner:
-    /// every slice of the parsed message is a slice of `bytes`. A short or overlong frame is refused.
+    // Parses one exact complete frame while preserving `bytes` ownership for zero-copy slicing.
     pub(crate) fn parse_owned(bytes: Bytes) -> io::Result<Message> {
         let Some(&[tag, a, b, c, d]) = bytes.first_chunk::<5>() else {
             return Err(io::Error::new(
@@ -295,7 +284,6 @@ impl Message {
     }
 }
 
-/// `AuthenticationMD5Password`: the salt.
 pub(crate) struct AuthenticationMd5PasswordBody {
     salt: [u8; 4],
 }
@@ -306,7 +294,6 @@ impl AuthenticationMd5PasswordBody {
     }
 }
 
-/// `AuthenticationSASL`: the mechanisms the server offers.
 pub(crate) struct AuthenticationSaslBody(Bytes);
 
 impl AuthenticationSaslBody {
@@ -338,7 +325,6 @@ impl<'a> FallibleIterator for SaslMechanisms<'a> {
     }
 }
 
-/// `AuthenticationSASLContinue` and `AuthenticationSASLFinal`: the server's SCRAM message.
 pub(crate) struct AuthenticationSaslData(Bytes);
 
 impl AuthenticationSaslData {
@@ -347,7 +333,6 @@ impl AuthenticationSaslData {
     }
 }
 
-/// `CommandComplete`: the command tag.
 pub(crate) struct CommandCompleteBody {
     tag: Bytes,
 }
@@ -358,7 +343,6 @@ impl CommandCompleteBody {
     }
 }
 
-/// `DataRow`: the fields, each a length word and its bytes (`-1`: NULL). A clone shares the frame.
 #[derive(Clone)]
 pub(crate) struct DataRowBody {
     storage: Bytes,
@@ -378,14 +362,12 @@ impl DataRowBody {
         &self.storage
     }
 
-    /// The frame the fields are slices of (tests check that slices keep its owner).
     #[cfg(test)]
     pub(crate) fn buffer_bytes(&self) -> &Bytes {
         &self.storage
     }
 }
 
-/// Each field's range in [`DataRowBody::buffer`] (`None`: NULL).
 pub(crate) struct DataRowRanges<'a> {
     buf: &'a [u8],
     len: usize,
@@ -425,7 +407,6 @@ impl FallibleIterator for DataRowRanges<'_> {
     }
 }
 
-/// `ErrorResponse`: its fields.
 pub(crate) struct ErrorResponseBody {
     storage: Bytes,
 }
@@ -461,7 +442,6 @@ impl<'a> FallibleIterator for ErrorFields<'a> {
     }
 }
 
-/// One field of an `ErrorResponse`: its code and value.
 pub(crate) struct ErrorField<'a> {
     type_: u8,
     value: &'a [u8],
@@ -477,7 +457,6 @@ impl ErrorField<'_> {
     }
 }
 
-/// `ParameterDescription`: the parameters' type OIDs.
 pub(crate) struct ParameterDescriptionBody {
     storage: Bytes,
     len: u16,
@@ -518,7 +497,6 @@ impl FallibleIterator for Parameters<'_> {
     }
 }
 
-/// `ReadyForQuery`: the transaction status.
 pub(crate) struct ReadyForQueryBody {
     status: u8,
 }
@@ -529,7 +507,6 @@ impl ReadyForQueryBody {
     }
 }
 
-/// `RowDescription`: the result columns.
 pub(crate) struct RowDescriptionBody {
     storage: Bytes,
     len: u16,
@@ -564,8 +541,7 @@ impl<'a> FallibleIterator for Fields<'a> {
         let end = find_null(self.buf)?;
         let name = get_str(&self.buf[..end])?;
         self.buf = &self.buf[end + 1..];
-        // Table OID (4) and column number (2), then the type OID; the type's size (2), modifier (4)
-        // and format code (2) follow it.
+        // Skip table OID (4) + column num (2); read type OID (4); skip size (2) + modifier (4) + format (2).
         take::<6>(&mut self.buf)?;
         let type_oid = u32::from_be_bytes(take(&mut self.buf)?);
         take::<8>(&mut self.buf)?;
@@ -578,7 +554,6 @@ impl<'a> FallibleIterator for Fields<'a> {
     }
 }
 
-/// One result column: its name and type OID.
 pub(crate) struct Field<'a> {
     name: &'a str,
     type_oid: u32,

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The Postgres frontend protocol over the host's connector: a small async client whose every byte
-//! goes through the op's one connection ([`Wire`], the host's Need steps), so this store opens no
-//! socket of its own.
+//! Async PostgreSQL wire protocol v3 client over host-mediated [`Wire`] connections.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -25,35 +23,21 @@ use crate::wire::{why, Dial, Registry, Wire};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::Ctx;
 
-// The protocol codec: the messages this store reads and writes, and nothing of authentication
-// (the host holds that crypto).
 pub(crate) mod backend;
 pub(crate) mod frontend;
 mod receive;
 use receive::ReceiveBuffer;
 
-/// Whether the connection is secured (libpq's `sslmode`; TRANSPORT-SECURITY-POLICY §5). `require`,
-/// `verify-ca`, `verify-full` **and a missing sslmode** (the secure default, for every host,
-/// loopback included) ask for TLS in band (an SSLRequest, then the host's verified upgrade against
-/// busbar's trust store, `advanced.tls`), and a server that declines fails the connect.
-/// `disable` is plaintext, which busbar's host decides on (the instance's explicit
-/// `insecure_transport` acceptance); the store applies no loopback rule of its own. `prefer` and
-/// `allow` are opportunistic (an on-path attacker can strip them to plaintext) and are refused
-/// (BUSBAR-3142).
+// Missing `sslmode` defaults to `Require` (in-band TLS); `prefer`/`allow` are refused as opportunistic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
-    /// Plaintext.
     Plain,
-    /// TLS, or no connection.
     Require,
 }
 
-/// What every connection is called unless its url names it: a 1.6.0 connection.
 pub(crate) const APPLICATION_NAME: &str = "busbar-1.6";
 
-/// The refusal of an opportunistic `sslmode` (`prefer` or `allow`; BUSBAR-3142).
 pub(crate) fn opportunistic_refused(mode: &str) -> Error {
-    // Rendered once, in the cold module: only a refused DSN reaches here.
     config_err(crate::cold::rendered(&format_args!(
         "BUSBAR-3142: sslmode={mode} is opportunistic: it falls back to plaintext without telling \
          anyone, which busbar never does. The accepted sslmode values are verify-full, verify-ca and \
@@ -63,8 +47,6 @@ pub(crate) fn opportunistic_refused(mode: &str) -> Error {
     )))
 }
 
-/// The failure of a TLS connect whose server answers the SSLRequest with `N` (BUSBAR-3142,
-/// TRANSPORT-SECURITY-POLICY §5): no plaintext fallback, and the line that would accept it.
 pub(crate) fn declined_tls(address: &str) -> Error {
     policy_err(format_args!(
         "error performing TLS handshake: BUSBAR-3142: the postgres server at {address} does not \
@@ -74,8 +56,6 @@ pub(crate) fn declined_tls(address: &str) -> Error {
     ))
 }
 
-/// The failure of a TLS connect whose server answers the SSLRequest with neither `S` nor `N`
-/// (libpq: an `E` is a server failure, reported, never a reason to retry without TLS).
 pub(crate) fn ssl_request_failed(address: &str) -> Error {
     tls_err(format_args!(
         "the postgres server at {address} answered the TLS request with an error instead of \
@@ -83,44 +63,27 @@ pub(crate) fn ssl_request_failed(address: &str) -> Error {
     ))
 }
 
-/// Which kind of session a connect accepts (libpq's `target_session_attrs`): the others libpq has
-/// are refused, `read-only` and the standby kinds too, since the store writes on every op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionAttrs {
-    /// Any server.
     Any,
-    /// A server that accepts writes (`transaction_read_only` is off).
     ReadWrite,
 }
 
-/// One server to try: the name it is known by (the TLS check's server name, and what is shown), the
-/// address the connector dials (libpq's `hostaddr` when given, else the name) and its port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub(crate) name: String,
     pub(crate) dial: String,
     pub(crate) port: u16,
-    /// The connector's OPEN destination: `host:port` (`[v6]:port` for an IPv6 address), or
-    /// `unix:<dir>/.s.PGSQL.<port>` for a socket directory; written once at parse so a connect
-    /// formats nothing.
     pub(crate) address: String,
-    /// `address` is a `unix:` path: never an SSLRequest, plaintext for core's transport policy to judge.
     pub(crate) unix: bool,
 }
 
-/// A parsed connection string (the URL or the libpq keyword form).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
-    /// The servers, in the DSN's order (libpq's multi-host list). A connect tries the endpoint that
-    /// last connected first, then the rest in this order.
     pub(crate) endpoints: Vec<Endpoint>,
     pub user: String,
-    /// Public connection text and captured passwords in wiping buffers, including redaction aliases:
-    /// one copy, shared with every connection's client.
     pub(crate) credentials: Arc<CredUrl>,
     pub dbname: Option<String>,
-    /// What the connection names itself when the url names it: `busbar-1.6:<the url's
-    /// application_name>` (none: [`APPLICATION_NAME`]).
     pub application_name: Option<String>,
     pub options: Option<String>,
     pub ssl: SslMode,
@@ -143,19 +106,13 @@ pub(crate) fn config_err(what: impl Into<String>) -> Error {
     Error::new(Kind_::Config(what.into()))
 }
 
-/// The most a data row may declare (`32 MiB`), keeping large rows bounded near `ANSWER_MAX`.
 const MAX_DATA_MESSAGE_LEN: u32 = 32 * 1024 * 1024;
-/// The most a diagnostic or description frame may declare (`1 MiB`) after authentication.
 const MAX_DIAGNOSTIC_MESSAGE_LEN: u32 = 1_048_576;
-/// The most a message may declare in unit proof bounds: Postgres' 1 GiB ceiling plus length word.
 #[cfg(test)]
 const MAX_MESSAGE_LEN: u32 = (1 << 30) + 4;
 const MAX_CONTROL_MESSAGE_LEN: u32 = 30_000;
-/// Maximum consecutive asynchronous messages skipped in [`Client::read`] without making progress.
 const MAX_ASYNC_MESSAGES: usize = 4096;
-/// Maximum non-terminal messages accepted during startup before authentication completes or `ReadyForQuery`.
 const MAX_STARTUP_MESSAGES: usize = 1024;
-/// Maximum bytes retained per [`DbError`] field (`4 * MAX_ERROR_CHARS` plus redaction headroom).
 const MAX_DB_ERROR_FIELD_BYTES: usize = 16 * 1024;
 
 fn message_limit(tag: u8, authenticated: bool) -> u32 {
@@ -164,7 +121,7 @@ fn message_limit(tag: u8, authenticated: bool) -> u32 {
     } else if authenticated && matches!(tag, b'E' | b'N' | b'A' | b'd' | b'T') {
         MAX_DIAGNOSTIC_MESSAGE_LEN
     } else if authenticated && tag == b't' {
-        // ParameterDescription: length word, u16 count, then one u32 OID per parameter.
+        // ParameterDescription: length word (4) + u16 count (2) + up to u16::MAX u32 OIDs.
         4 + 2 + 4 * u32::from(u16::MAX)
     } else {
         MAX_CONTROL_MESSAGE_LEN
@@ -172,26 +129,22 @@ fn message_limit(tag: u8, authenticated: bool) -> u32 {
 }
 
 impl Config {
-    /// Scrub a peer's echoed password using the captured wiping credential spellings.
     pub(crate) fn redact(&self, text: String) -> String {
         let text = SecureString::from(text);
         self.credentials.redact_echo(text.as_str())
     }
 }
 
-/// A SQLSTATE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlState(String);
 
 impl SqlState {
-    /// The five-character code.
     #[must_use]
     pub fn code(&self) -> &str {
         &self.0
     }
 }
 
-/// A server-side failure (an `ErrorResponse`).
 #[derive(Clone)]
 pub struct DbError {
     severity: SecureString,
@@ -208,7 +161,7 @@ impl fmt::Debug for DbError {
     }
 }
 
-/// Decode `bytes` straight into a bounded [`SecureString`] without unzeroized intermediate copies.
+// Decodes directly into a bounded wiping string without unzeroized intermediates.
 fn decode_error_field(bytes: &[u8]) -> SecureString {
     let bounded = &bytes[..bytes.len().min(MAX_DB_ERROR_FIELD_BYTES)];
     let mut len = 0usize;
@@ -237,8 +190,6 @@ impl DbError {
         let mut has_message = false;
         let mut fields = body.fields();
         while let Some(f) = fields.next().map_err(parse_err)? {
-            // Only the fields kept here are converted; each moves straight into wiping custody
-            // bounded to `MAX_DB_ERROR_FIELD_BYTES`.
             if !matches!(f.type_(), b'S' | b'C' | b'M' | b'n') {
                 continue;
             }
@@ -274,19 +225,16 @@ impl DbError {
         })
     }
 
-    /// The SQLSTATE.
     #[must_use]
     pub fn code(&self) -> &SqlState {
         &self.code
     }
 
-    /// The primary message.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
 
-    /// The violated constraint, if one.
     #[must_use]
     pub fn constraint(&self) -> Option<&str> {
         self.constraint.as_ref().map(SecureString::as_str)
@@ -301,8 +249,7 @@ enum Kind_ {
     Closed,
     Parse(String),
     Tls(String),
-    /// The transport policy refused the connection (BUSBAR-3142): the store's own text, which the
-    /// operator acts on in the settings, never a server's.
+    // Store-originated transport policy refusal; never constructed from server text.
     Policy(String),
     Authentication(String),
     Config(String),
@@ -313,7 +260,6 @@ enum Kind_ {
     Parameters(usize, usize),
 }
 
-/// A driver error, in the `postgres` crate's words.
 #[derive(Debug)]
 pub struct Error(Box<Kind_>);
 
@@ -329,7 +275,6 @@ impl Error {
         }
     }
 
-    /// The server's failure, when it is one.
     #[must_use]
     pub fn as_db_error(&self) -> Option<&DbError> {
         match &*self.0 {
@@ -338,20 +283,16 @@ impl Error {
         }
     }
 
-    /// The server's SQLSTATE, when it is a server failure.
     #[must_use]
     pub fn code(&self) -> Option<&SqlState> {
         self.as_db_error().map(DbError::code)
     }
 
-    /// A connect failure (the host's connector could not reach the server).
     #[must_use]
     pub fn connect(cause: impl fmt::Display) -> Self {
         Self::new(Kind_::Connect(crate::cold::rendered(&cause)))
     }
 
-    /// The transport policy refused the connect (BUSBAR-3142) on every endpoint it tried: a settings
-    /// refusal, decided by the failure's kind and never by what any text contains.
     #[must_use]
     pub fn is_policy(&self) -> bool {
         matches!(&*self.0, Kind_::Policy(_))
@@ -388,7 +329,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One endpoint's failure added to the refusal that names every endpoint's cause.
 fn named(text: Option<String>, ep: &Endpoint, e: &Error) -> String {
     crate::cold::named_failure(text, &ep.name, ep.port, &crate::render_pg_error(e))
 }
@@ -405,20 +345,14 @@ fn tls_err(e: impl fmt::Display) -> Error {
     Error::new(Kind_::Tls(crate::cold::rendered(&e)))
 }
 
-/// The transport policy's refusal of one endpoint (BUSBAR-3142).
 fn policy_err(e: impl fmt::Display) -> Error {
     Error::new(Kind_::Policy(crate::cold::rendered(&e)))
 }
 
-/// Every endpoint's failure so far, for the one error a connect answers when none connected.
 struct Failures<'a> {
-    /// The one failure so far, and the endpoint it names.
     first: Option<(&'a Endpoint, Error)>,
-    /// Once a second endpoint fails: the refusal text naming every endpoint's cause, `; ` between
-    /// them, built in the cold module.
     joined: Option<String>,
-    /// Every endpoint so far failed on the transport policy: only then is the connect a settings
-    /// refusal, whatever text any server sent.
+    // True only if every failed endpoint was a transport policy refusal.
     policy: bool,
 }
 
@@ -443,8 +377,6 @@ impl<'a> Failures<'a> {
         self.joined = Some(named(self.joined.take(), endpoint, &e));
     }
 
-    /// The connect's error: the one endpoint's own, or every endpoint's cause joined, a policy
-    /// refusal only when each of them was one.
     fn refusal(self) -> Error {
         match (self.joined, self.first) {
             (Some(joined), _) if self.policy => Error::new(Kind_::Policy(joined)),
@@ -455,12 +387,10 @@ impl<'a> Failures<'a> {
     }
 }
 
-/// A parameter that could not be written: its position and why.
 fn to_sql_err(i: usize, why: impl fmt::Display) -> Error {
     Error::new(Kind_::ToSql(i, crate::cold::rendered(&why)))
 }
 
-/// A column that could not be read as asked: its name and why.
 fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
     Error::new(Kind_::FromSql(
         crate::cold::rendered(&name),
@@ -468,14 +398,12 @@ fn from_sql_err(name: &str, why: impl fmt::Display) -> Error {
     ))
 }
 
-/// A result column.
 #[derive(Debug, Clone)]
 pub struct Column {
     pub(crate) name: String,
     pub(crate) type_: Type,
 }
 
-/// What names a column of a [`Row`]: its index or its name.
 pub trait RowIndex: fmt::Display + Copy {
     #[doc(hidden)]
     fn index(&self, columns: &[Column]) -> Option<usize>;
@@ -493,11 +421,9 @@ impl RowIndex for &str {
     }
 }
 
-/// One result row. Its receive allocation is wiped after the final row lease.
 pub struct Row {
     columns: Arc<[Column]>,
     body: DataRowBody,
-    /// How many fields the row carries (each one's range was checked when the row came in).
     fields: usize,
 }
 
@@ -510,7 +436,6 @@ impl fmt::Debug for Row {
 }
 
 impl Row {
-    /// Column `idx` as `T`.
     pub fn try_get<'a, I: RowIndex, T: FromSql<'a>>(&'a self, idx: I) -> Result<T, Error> {
         let Some(i) = idx.index(&self.columns) else {
             return Err(Error::new(Kind_::Column(crate::cold::rendered(&idx))));
@@ -547,7 +472,6 @@ impl Row {
         T::from_sql_nullable(raw).map_err(|e| from_sql_err(name, e))
     }
 
-    /// Byte length of column `idx` when present and non-null.
     pub(crate) fn field_len(&self, idx: usize) -> Option<usize> {
         if idx >= self.fields {
             return None;
@@ -561,67 +485,41 @@ impl Row {
             .map(|r| r.len())
     }
 
-    /// Raw wire bytes retained by this row's receive buffer slice.
     pub(crate) fn wire_bytes(&self) -> usize {
         self.body.buffer().len()
     }
 }
 
-/// A statement prepared on the connection: its name there, and what its Describe answered.
 pub(crate) struct Statement {
     pub(crate) name: String,
     pub(crate) types: Vec<Type>,
     pub(crate) columns: Arc<[Column]>,
 }
 
-/// How many statements a connection keeps prepared: past it, the least recently run is closed
-/// (the store's variable-arity batches would otherwise prepare one per batch size, without end).
 pub(crate) const STATEMENTS_KEPT: usize = 256;
 
-/// The connection's prepared statements, by SQL text. Kept WITH the connection (the wire's session:
-/// a kept connection hands it to the next op, a new connection starts empty and a closed one takes
-/// it along), so an entry names a statement that exists on exactly that server session. An entry
-/// goes in only once the server answered its Parse (a failed Parse prepares nothing), and stays
-/// across a rolled-back transaction (a prepared statement is not transactional).
+// Per-connection prepared statement LRU; prepared statements persist across transaction rollbacks.
 #[derive(Default)]
 pub(crate) struct Cache {
     pub(crate) by_sql: foldhash::HashMap<Arc<str>, (Arc<Statement>, u64)>,
-    /// Each cached SQL text by its last use: the least recently run is the first entry.
     pub(crate) by_use: std::collections::BTreeMap<u64, Arc<str>>,
-    /// The use clock (least recently run goes first) and the next statement's number.
     pub(crate) tick: u64,
     pub(crate) next: u64,
-    /// Statements dropped from the cache whose Close goes out ahead of the next Parse.
     pub(crate) closing: Vec<Arc<Statement>>,
-    /// The connection's answer buffers between ops: each op's client takes them, and gives them
-    /// back, emptied, when the connection is kept.
     spare: Scratch,
 }
 
-/// The buffers a connection's pipelines and row-returning queries fill, kept WITH the connection
-/// ([`Cache::spare`]) and cleared per use, so an op's statements answer into storage the
-/// connection already holds.
 #[derive(Default)]
 struct Scratch {
-    /// The last pipeline's answers not yet read, in statement order: how many rows each carries
-    /// (in `rows`) and how many rows it affected.
     answers: VecDeque<Result<(usize, u64), Error>>,
-    /// Those answers' rows, in order.
     rows: VecDeque<Row>,
-    /// Rows of the answer last read that are still at the front of `rows`.
     owed: usize,
-    /// What the batch in flight answers, in order: its text and its prepared statement (none: a
-    /// simple query).
     sent: Vec<(&'static str, Option<Arc<Statement>>)>,
-    /// The rows of the last [`Client::query`].
     queried: Vec<Row>,
-    /// Whether the last budgeted pipeline overflowed its row-retention budget.
     budget_overflowed: bool,
 }
 
 impl Scratch {
-    /// Empty every buffer, keeping its room. A row is dropped here, so its receive allocation is
-    /// wiped.
     fn clear(&mut self) {
         self.answers.clear();
         self.rows.clear();
@@ -629,8 +527,7 @@ impl Scratch {
         self.sent.clear();
         self.queried.clear();
         self.budget_overflowed = false;
-        // The room is kept with the connection, for up to `KEPT_SESSIONS` connections: an
-        // unusually large answer does not keep its room past the op that needed it.
+        // Shrink pooled buffers so an unusually large op does not retain memory across sessions.
         self.answers.shrink_to(KEPT_ROWS);
         self.rows.shrink_to(KEPT_ROWS);
         self.sent.shrink_to(KEPT_ROWS);
@@ -638,16 +535,13 @@ impl Scratch {
     }
 }
 
-/// The most entries each of a kept connection's answer buffers keeps room for between ops.
 const KEPT_ROWS: usize = 1024;
 
-/// [`Cache`], shared with the wire's session.
 pub(crate) type Statements = Arc<Mutex<Cache>>;
 
 impl Cache {
     fn get(&mut self, sql: &str) -> Option<Arc<Statement>> {
         let (s, used) = self.by_sql.get_mut(sql)?;
-        // Consecutive uses of the same statement already have the right LRU order.
         if *used != self.tick {
             self.tick += 1;
             if let Some(text) = self.by_use.remove(&*used) {
@@ -671,41 +565,24 @@ impl Cache {
     }
 }
 
-/// A cached statement's run failed because the server no longer has it as prepared: `26000`
-/// (`invalid_sql_statement_name`, the session's statements were deallocated) or `0A000` (a schema
-/// change altered its result type, "cached plan must not change result type").
+// 26000: deallocated statement name; 0A000: cached plan result type changed.
 fn is_stale_statement(e: &Error) -> bool {
     matches!(e.code().map(SqlState::code), Some("26000" | "0A000"))
 }
 
-/// One connection to the server, over the op's wire. The connection is KEPT for the instance's
-/// next op (the host's pool, with this store's statements keyed by the pooled-connection id) only
-/// when [`Client::finish`] finds the session idle: the last message read was `ReadyForQuery` with
-/// status `I` (no transaction open or failed), nothing is left unread and no transaction awaits
-/// its rollback.
 pub struct Client {
     wire: Wire,
-    /// The host, for the crypto of the authentication exchange.
     h: Ctx<'static>,
     authenticated: bool,
     credentials: Arc<CredUrl>,
     buf: ReceiveBuffer,
-    /// A `Transaction` was dropped uncommitted: roll it back before the next statement.
     rollback_pending: bool,
-    /// The transaction status of the last `ReadyForQuery` (`I` idle, `T` in a transaction, `E` in
-    /// a failed one).
     status: u8,
-    /// The last message read was `ReadyForQuery` and nothing was sent after it.
     at_ready: bool,
-    /// [`Client::finish`] found the session idle: keep the connection.
     keep: bool,
-    /// The statements prepared on this connection (the instance's per-session state).
     statements: Statements,
-    /// Where the instance keeps `statements` for this pooled connection between ops.
     registry: Arc<Registry<Statements>>,
-    /// The connection's answer buffers, taken from [`Cache::spare`] for this op.
     scratch: Scratch,
-    /// Row bytes the current call may still keep ([`RETAINED_MAX`], reset per query or pipeline).
     retain_room: usize,
 }
 
@@ -730,8 +607,7 @@ fn auth_err(why: impl fmt::Display) -> Error {
     Error::new(Kind_::Authentication(crate::cold::rendered(&why)))
 }
 
-/// Keep postgres-protocol's ordered, extension-free server-first grammar and its 100,000
-/// iteration ceiling.
+// Enforces strict RFC 5802 ordered server-first grammar and a 100,000 iteration cap.
 fn scram_server_first(bytes: &[u8]) -> Result<&str, Error> {
     let bad = || auth_err("malformed SCRAM server-first message");
     let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
@@ -774,8 +650,7 @@ fn scram_base64(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'=')
 }
 
-/// No ambiguous attributes: the server-final is one verifier or one refusal. Peer-provided
-/// refusal text is withheld because it may echo credential material.
+// Withholds peer refusal text (`e=...`) because it may echo credential material.
 fn scram_server_final(bytes: &[u8]) -> Result<&str, Error> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| auth_err("malformed SCRAM server-final message"))?;
@@ -792,10 +667,8 @@ fn scram_server_final(bytes: &[u8]) -> Result<&str, Error> {
     Err(auth_err("malformed SCRAM server-final message"))
 }
 
-/// The one SASL mechanism the store speaks.
 const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 
-/// A parameter.
 pub type Param<'a> = &'a (dyn ToSql + Sync);
 
 impl Client {
@@ -813,8 +686,6 @@ impl Client {
         error
     }
 
-    /// Connect through the host (OPEN) to the server `cfg` names, secure the connection when `cfg`
-    /// asks, and authenticate; a pooled connection the host hands back is already both.
     pub async fn connect(
         h: Ctx<'static>,
         registry: &Arc<Registry<Statements>>,
@@ -837,8 +708,6 @@ impl Client {
         Err(failures.refusal())
     }
 
-    /// One endpoint's connect: dial, secure, authenticate, check the session's kind. A failure
-    /// closes the connection (never pooled).
     async fn attempt(
         h: Ctx<'static>,
         registry: &Arc<Registry<Statements>>,
@@ -863,8 +732,6 @@ impl Client {
         }
     }
 
-    /// A client over `wire`: a pooled connection takes back the statements this instance kept
-    /// for it (IF §6.1 rule (b)); a new one starts empty.
     fn over(
         h: Ctx<'static>,
         registry: &Arc<Registry<Statements>>,
@@ -902,7 +769,6 @@ impl Client {
         (client, known)
     }
 
-    /// The connection is bad: close it, never pooled.
     async fn discard(&mut self) {
         self.keep = false;
         self.wire.close(false).await;
@@ -916,21 +782,17 @@ impl Client {
         known: bool,
     ) -> Result<(), Error> {
         if self.wire.reused() {
-            // OPEN(TLS_INBAND) answers fresh, or REUSED with TLS_DONE; a reused plaintext connection
-            // that was never upgraded is refused (no plaintext continuation, round 29).
+            // Refuse reused in-band connections that never completed TLS upgrade.
             if dial == Dial::Inband && !self.wire.tls_done() {
                 return Err(tls_err(
                     "the host handed back a pooled connection without its TLS upgrade",
                 ));
             }
-            // A pooled connection the instance holds no state for (evicted, or never kept): the
-            // server session's statements are unknown, so reset it in band before anything relies
-            // on them (IF §6.1 rule (c)).
+            // Evicted pooled connection has unknown server-side prepared statements; reset before use.
             if !known {
                 self.batch_execute("DISCARD ALL").await?;
             }
-            // A pooled server may have changed role since it was dialed (a failover): judged again,
-            // so a mismatch moves on to the next endpoint.
+            // Re-verify writable role in case a failover demoted this pooled endpoint.
             return self.check_session_attrs(cfg).await;
         }
         self.handshake(cfg, endpoint).await?;
@@ -943,8 +805,7 @@ impl Client {
             let mut out = SecureVec::new();
             frontend::ssl_request(&mut out);
             self.send(&out).await?;
-            // Only `N` declines TLS. Anything else (an `E` from a server that cannot start a
-            // session, say too many clients) is that failure, not advice to go plaintext.
+            // Only `N` declines TLS; other responses (e.g. `E`) are server errors, not plaintext triggers.
             match self.read_byte().await? {
                 b'S' => {}
                 b'N' => return Err(declined_tls(&endpoint.address)),
@@ -956,7 +817,6 @@ impl Client {
         self.check_session_attrs(cfg).await
     }
 
-    /// Secure the stream after the server's `S`: always verified against the host's trust store.
     async fn upgrade(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
         if !self.buf.is_empty() {
             return Err(tls_err("server sent unencrypted data after accepting TLS"));
@@ -982,9 +842,7 @@ impl Client {
     }
 
     async fn startup(&mut self, cfg: &Config) -> Result<(), Error> {
-        // Every 1.6.0 connection's name starts with `busbar-1.6` (a url's own application_name
-        // follows it, `busbar-1.6:<name>`), so the 1.5.5 data step's live-writer check
-        // (`crate::migrate`) never counts one.
+        // Prefix `application_name` with `busbar-1.6` so migration's live-writer check excludes peers.
         let params = [
             Some(("client_encoding", "UTF8")),
             Some(("user", cfg.user.as_str())),
@@ -1050,7 +908,6 @@ impl Client {
                         return Err(auth_err("require_auth does not allow SCRAM-SHA-256"));
                     }
 
-                    // `n,,n=,r=<nonce>`, written inline: the bare message is its tail after `n,,`.
                     let nonce = pg_scram_nonce(self.h).map_err(auth_err)?;
                     let mut client_first = [0u8; 32];
                     client_first[..8].copy_from_slice(b"n,,n=,r=");
@@ -1107,7 +964,6 @@ impl Client {
         }
         Err(parse_err("too many startup messages before ReadyForQuery"))
     }
-    /// An authentication message, a server failure answered as one.
     async fn read_auth(&mut self) -> Result<Message, Error> {
         match self.read().await? {
             Message::ErrorResponse(e) => Err(self.response(&e)),
@@ -1115,14 +971,11 @@ impl Client {
         }
     }
 
-    /// Whether the session is idle and whole: fit to be kept for the next op.
     #[must_use]
     pub(crate) fn is_idle(&self) -> bool {
         self.at_ready && self.status == b'I' && !self.rollback_pending && self.buf.is_empty()
     }
 
-    /// The op is done with the connection: CLOSE it, pooled (with this instance's statements put back
-    /// for its pooled-connection id) if the session is idle and whole, else dropped.
     pub async fn finish(&mut self) {
         let settled = !(self.rollback_pending
             && self.at_ready
@@ -1141,7 +994,6 @@ impl Client {
         self.wire.write_all(bytes).await.map_err(|e| io_err(why(e)))
     }
 
-    /// A credential-bearing frame: wiped when it drops (the host zeroes its copy of the step).
     async fn send_sealed(&mut self, message: SecureVec) -> Result<(), Error> {
         self.at_ready = false;
         self.wire
@@ -1158,7 +1010,7 @@ impl Client {
         let buf = &mut self.buf;
         self.wire.input(|i| {
             buf.append(i);
-            // What the server sent may echo a credential: wipe the staging buffer, not just empty it.
+            // Wipe staging buffer since server frames may echo credentials.
             i.clear();
         });
         Ok(())
@@ -1173,7 +1025,6 @@ impl Client {
         Ok(b)
     }
 
-    /// The next message the server sent; asynchronous notices and parameter changes skipped.
     pub(crate) async fn read(&mut self) -> Result<Message, Error> {
         let mut skipped = 0usize;
         loop {
@@ -1210,7 +1061,6 @@ impl Client {
         }
     }
 
-    /// Read to `ReadyForQuery`, after a failure.
     pub(crate) async fn drain(&mut self) -> Result<(), Error> {
         loop {
             if let Message::ReadyForQuery(_) = self.read().await? {
@@ -1219,8 +1069,6 @@ impl Client {
         }
     }
 
-    /// Roll back a transaction dropped uncommitted. A session the server last reported idle has none
-    /// open (its `COMMIT` went out behind its statements, [`Transaction::committed`]): nothing is sent.
     async fn settle(&mut self) -> Result<(), Error> {
         if std::mem::take(&mut self.rollback_pending) && !(self.at_ready && self.status == b'I') {
             self.simple("ROLLBACK").await?;
@@ -1235,7 +1083,6 @@ impl Client {
         self.read_simple().await
     }
 
-    /// A simple query's answer: everything to its `ReadyForQuery`, the first failure kept.
     async fn read_simple(&mut self) -> Result<(), Error> {
         let mut failed = None;
         loop {
@@ -1252,9 +1099,7 @@ impl Client {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Run `COMMIT` through the simple query protocol and require the server's `CommandComplete`
-    /// tag to confirm `COMMIT` (PostgreSQL answers `COMMIT` in an aborted transaction with a
-    /// `ROLLBACK` tag and no `ErrorResponse`).
+    // Require CommandComplete tag "COMMIT": PostgreSQL answers COMMIT on an aborted tx with "ROLLBACK" and no error.
     async fn commit_simple(&mut self) -> Result<(), Error> {
         self.settle().await?;
         let mut out = SecureVec::new();
@@ -1294,7 +1139,6 @@ impl Client {
         Ok(())
     }
 
-    /// Run `sql` (one or more statements, no parameters) through the simple query protocol.
     pub async fn batch_execute(&mut self, sql: &str) -> Result<(), Error> {
         self.settle().await?;
         self.simple(sql).await
@@ -1318,9 +1162,6 @@ impl Client {
         true
     }
 
-    /// Run one statement with `params`: its rows go to `rows`, and the rows it affected are
-    /// returned. A statement the connection has prepared runs in one round trip; one it has not
-    /// is prepared first.
     async fn run<R: Rows, P: Params + ?Sized>(
         &mut self,
         sql: &str,
@@ -1345,8 +1186,6 @@ impl Client {
         }
     }
 
-    /// Run the prepared `stmt` with `params` (one round trip): its rows go to `rows`, and the
-    /// rows it affected are returned. A failed run leaves `rows` empty.
     async fn bind_execute<R: Rows, P: Params + ?Sized>(
         &mut self,
         stmt: &Statement,
@@ -1359,17 +1198,13 @@ impl Client {
         self.read_bound(&stmt.columns, rows).await
     }
 
-    /// Check native binary parameter lengths before any transaction write. A maximum generated
-    /// name length can prove that a Bind fits; refusal uses this session's actual prepared name.
-    /// Parse/Describe/Sync prepare the statement without executing it. A successful check says
-    /// nothing about later allocation, server, transport or commit errors.
+    // Fast-paths with max generated name length (`"s"` + 20-digit u64 = 21); prepares only to verify exact borderline refusal.
     pub(crate) async fn bind_representable(
         &mut self,
         sql: &str,
         lengths: &[usize],
         types: &[Type],
     ) -> Result<bool, Error> {
-        // `prepare` names statements "s" followed by a decimal u64 (at most 20 digits).
         if bind_length(21, lengths).is_some() {
             return Ok(true);
         }
@@ -1393,9 +1228,6 @@ impl Client {
         Ok(bind_length(stmt.name.len(), lengths).is_some())
     }
 
-    /// A bound statement's answer, everything to its `ReadyForQuery`, the first failure kept: its
-    /// rows go to `rows`, and the rows it affected are returned. A failed answer leaves `rows`
-    /// empty.
     async fn read_bound<R: Rows>(
         &mut self,
         columns: &Arc<[Column]>,
@@ -1412,7 +1244,6 @@ impl Client {
                 Message::BindComplete | Message::EmptyQueryResponse => {}
                 Message::DataRow(body) => {
                     if failed.is_none() {
-                        // Every field's range is checked now; `Row::try_get` reads it again.
                         let mut fields = 0;
                         {
                             let mut it = body.ranges();
@@ -1426,7 +1257,6 @@ impl Client {
                             fields,
                         };
                         let size = row.wire_bytes();
-                        // A row kept past the call's room fails it: the rest drain unkept.
                         if rows.row(row) {
                             match self.retain_room.checked_sub(size) {
                                 Some(left) => self.retain_room = left,
@@ -1459,24 +1289,8 @@ impl Client {
         }
     }
 
-    /// Run `stmts` in order, as many as fit in one write ahead of reading their answers. The
-    /// answers, one per statement sent, in order, are read with [`Client::answer`] and
-    /// [`Client::row`] (they replace the previous pipeline's).
-    ///
-    /// The server sees exactly the messages, in exactly the order, that running each statement
-    /// in turn would send (each statement keeps its own `Sync`); only the waiting differs. A caller
-    /// therefore reads the answers in order and stops at the first failure or refusal, as it would
-    /// have stopped running: inside a transaction, every statement after a server failure fails
-    /// unexecuted, so the only extra work a pipelined caller can cause is the statements after a
-    /// refusal the CALLER decides on a successful answer. Callers pipeline only statements whose
-    /// running after such a refusal changes nothing the transaction keeps (it rolls back).
-    ///
-    /// A statement the connection has not prepared runs on its own (prepared first, as
-    /// [`Client::query`] would). A statement that cannot be encoded answers its error and
-    /// stops the pipeline there, unsent, as running it would; no later statement is sent or
-    /// answers (reading past the last answer finds none). Requests in flight together stay under
-    /// [`PIPELINE_BYTES`], so a write never waits on a server that is itself waiting for its
-    /// answers to be read.
+    // Batches up to `PIPELINE_BYTES` in flight (each statement retains its own `Sync`); uncached
+    // statements flush first so they can prepare and run individually.
     pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: &mut (dyn Iterator<Item = Q> + Send)) {
         self.pipeline_budgeted(stmts, None).await;
     }
@@ -1486,7 +1300,6 @@ impl Client {
         stmts: &mut (dyn Iterator<Item = Q> + Send),
         mut budget: Option<ReadBudget>,
     ) {
-        // The connection's buffers, out of `self` while the pipeline runs on it.
         let mut s = std::mem::take(&mut self.scratch);
         s.answers.clear();
         s.rows.clear();
@@ -1507,7 +1320,6 @@ impl Client {
         budget: &mut Option<ReadBudget>,
     ) {
         if let Err(e) = self.settle().await {
-            // Running in turn stops at the first statement's settle.
             s.answers.push_back(Err(e));
             return;
         }
@@ -1523,7 +1335,6 @@ impl Client {
                     match cached {
                         Some(p) => (sql, Some(p)),
                         None => {
-                            // Not prepared here yet: flush, then prepare and run it on its own.
                             if !self.flush_pipeline(&mut out, s, budget).await
                                 || budget.as_ref().is_some_and(ReadBudget::stop_sending)
                             {
@@ -1543,7 +1354,6 @@ impl Client {
                             let count = s.rows.len().saturating_sub(start);
                             s.answers.push_back(ran.map(|n| (count, n)));
                             if failed || budget.as_ref().is_some_and(ReadBudget::stop_sending) {
-                                // Running in turn stops here: nothing after it is sent.
                                 return;
                             }
                             continue;
@@ -1564,8 +1374,6 @@ impl Client {
                 return;
             }
             if base > 0 && out.0.len() > PIPELINE_BYTES {
-                // Over the bound with this statement: send the batch before it, then start the
-                // next batch with it.
                 if !self.flush_pipeline_prefix(&mut out, base, s, budget).await
                     || budget.as_ref().is_some_and(ReadBudget::stop_sending)
                 {
@@ -1578,8 +1386,6 @@ impl Client {
         self.flush_pipeline(&mut out, s, budget).await;
     }
 
-    /// Send the batch in `out` and read its answers onto `s`. `false`: the connection failed (its
-    /// later answers are not read; the session is no longer whole).
     async fn flush_pipeline(
         &mut self,
         out: &mut Outgoing,
@@ -1590,9 +1396,7 @@ impl Client {
         self.flush_pipeline_prefix(out, bytes, s, budget).await
     }
 
-    /// Send and consume only the prefix belonging to the pending batch; retain the next statement.
-    /// `false`: the connection failed or a statement in the batch returned an error (do not send
-    /// subsequent statements).
+    // Returns `false` if the connection failed or any statement errored so later batches are not sent.
     async fn flush_pipeline_prefix(
         &mut self,
         out: &mut Outgoing,
@@ -1611,7 +1415,6 @@ impl Client {
         out.0.consume(bytes);
         let mut failed = false;
         for (sql, prepared) in s.sent.drain(..) {
-            // Until this answer's `ReadyForQuery`, the session is not at rest: more is owed.
             self.at_ready = false;
             let answer = match &prepared {
                 None => {
@@ -1639,7 +1442,6 @@ impl Client {
                     ran.map(|n| (count, n))
                 }
             };
-            // An answer cut short (I/O, a malformed message) leaves the session unread.
             let whole = answer.is_ok() || self.at_ready;
             if answer.is_err() {
                 failed = true;
@@ -1652,9 +1454,6 @@ impl Client {
         !failed
     }
 
-    /// The last pipeline's next answer: how many rows it carries (taken with [`Client::row`]) and
-    /// how many rows it affected. The previous answer's rows not taken are dropped first. None:
-    /// every answer was read (or the pipeline stopped before this statement).
     pub(crate) fn answer(&mut self) -> Option<Result<(usize, u64), Error>> {
         let s = &mut self.scratch;
         for _ in 0..std::mem::take(&mut s.owed) {
@@ -1667,7 +1466,6 @@ impl Client {
         Some(answer)
     }
 
-    /// The next row of the answer last read ([`Client::answer`]), if it has one left.
     pub(crate) fn row(&mut self) -> Option<Row> {
         let s = &mut self.scratch;
         if s.owed == 0 {
@@ -1677,7 +1475,6 @@ impl Client {
         s.rows.pop_front()
     }
 
-    /// The rows `sql` answers, held by the connection until its next query.
     pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<&[Row], Error> {
         let mut rows = std::mem::take(&mut self.scratch.queried);
         rows.clear();
@@ -1688,12 +1485,10 @@ impl Client {
         Ok(&self.scratch.queried)
     }
 
-    /// How many rows `sql` affected.
     pub async fn execute(&mut self, sql: &str, params: &[Param<'_>]) -> Result<u64, Error> {
         self.run(sql, params, &mut Discard).await
     }
 
-    /// The one row `sql` answers.
     pub async fn query_one(&mut self, sql: &str, params: &[Param<'_>]) -> Result<Row, Error> {
         let mut rows = First::default();
         self.retain_room = RETAINED_MAX;
@@ -1707,9 +1502,6 @@ impl Client {
         }
     }
 
-    /// Begin a READ COMMITTED transaction, with `then` pipelined behind the `BEGIN` inside it:
-    /// the transaction, whose next answers ([`Transaction::answer`]) are those to `then`. A failed
-    /// `BEGIN` is the error, and no transaction is open.
     pub(crate) async fn transaction_then_budgeted<Q: Query + Send>(
         &mut self,
         then: &mut (dyn Iterator<Item = Q> + Send),
@@ -1728,20 +1520,13 @@ impl Client {
     }
 }
 
-/// The most request bytes a pipeline keeps in flight ahead of reading answers: well under the
-/// socket buffering between the store and the server, so a write always completes even while the
-/// server waits for its own answers to be read.
+// Stays well below socket buffer limits so writes never deadlock waiting on unread server answers.
 const PIPELINE_BYTES: usize = 8 * 1024;
 
-/// What a parameter's conversion answers ([`ToSql::to_sql_checked`]).
 pub(crate) type Converted = Result<IsNull, crate::pgtypes::BoxError>;
 
-/// A statement's parameters, handed to the encoder one at a time: a parameter can be made from
-/// the caller's own data at that moment (a digest, a number) instead of living in a list.
 pub(crate) trait Params {
-    /// How many parameters the statement takes.
     fn count(&self) -> usize;
-    /// Hand parameter `k` (below [`Params::count`]) to `to`, answering what it answers.
     fn put(&self, k: usize, to: &mut dyn FnMut(Param<'_>) -> Converted) -> Converted;
 }
 
@@ -1754,22 +1539,16 @@ impl Params for [Param<'_>] {
     }
 }
 
-/// A statement's text, and how it runs.
 #[derive(Clone, Copy)]
 pub(crate) enum Sql {
-    /// A simple query ([`Client::batch_execute`]); it takes no parameters.
     Simple(&'static str),
-    /// A statement bound to its parameters ([`Client::query`]).
     Bound(&'static str),
 }
 
-/// One statement of a [`Client::pipeline`]: its text and its parameters.
 pub(crate) trait Query: Params {
-    /// The statement's text, and how it runs.
     fn sql(&self) -> Sql;
 }
 
-/// A transaction's pipeline: its `BEGIN`, then the caller's statements.
 enum Led<Q> {
     Begin,
     Then(Q),
@@ -1799,25 +1578,16 @@ impl<Q: Query> Query for Led<Q> {
     }
 }
 
-/// Request bytes on their way out. They carry the op's keys and values, which the store holds
-/// only in wiping storage, so what is cut from this buffer, and what is left in it when it
-/// drops, is wiped first.
 #[derive(Default)]
 struct Outgoing(SecureVec);
 
 impl Outgoing {
-    /// Wipe and drop everything from `at` on.
     fn cut(&mut self, at: usize) {
         self.0.truncate(at);
     }
 }
 
-/// The exact declared Bind length used by `frontend::bind` in `encode_bind`: four length
-/// bytes, empty portal terminator, statement terminator, three u16 counts, one binary
-/// result format, and one binary format plus i32 length for each non-null parameter.
-/// Native statements use no null parameters. Both parameter lengths and the complete
-/// declared frame must fit signed i32; the format/parameter counts must fit u16.
-/// This is the frontend representation, independent of the receive-message policy.
+// Exact Bind frame length for non-null binary parameters; enforces u16 param count and i32 lengths.
 pub(crate) fn bind_length(name: usize, lengths: &[usize]) -> Option<usize> {
     u16::try_from(lengths.len()).ok()?;
     let mut length = 14usize.checked_add(name)?;
@@ -1829,7 +1599,6 @@ pub(crate) fn bind_length(name: usize, lengths: &[usize]) -> Option<usize> {
     Some(length)
 }
 
-/// Bind `params` to the prepared `stmt` and execute it, onto `out`: Bind, Execute, Sync.
 fn encode_bind<P: Params + ?Sized>(
     stmt: &Statement,
     params: &P,
@@ -1840,7 +1609,6 @@ fn encode_bind<P: Params + ?Sized>(
     if types.len() != count {
         return Err(Error::new(Kind_::Parameters(types.len(), count)));
     }
-    // The parameter whose conversion failed; its error comes back as the bind's own.
     let mut failed: Option<usize> = None;
     let bound = frontend::bind(
         "",
@@ -1866,18 +1634,12 @@ fn encode_bind<P: Params + ?Sized>(
     Ok(())
 }
 
-/// Where a statement's rows go: [`Client::query`] keeps them all, [`Client::execute`] none, and
-/// [`Client::query_one`] the first and a count.
 trait Rows {
-    /// Take a row; whether it is kept (charged against the call's [`RETAINED_MAX`]).
     fn row(&mut self, row: Row) -> bool;
-    /// The run failed: forget the rows it sent.
     fn clear(&mut self);
 }
 
-/// The most received row bytes one call (a query or a pipeline) keeps: far above any answer the
-/// store asks for (a 16 MiB page or read, a migration page), so only a server that ignores the
-/// statement's own bounds reaches it, and it fails the call instead of exhausting the host.
+// Per-call retained row cap preventing an unbounded server response from exhausting host memory.
 const RETAINED_MAX: usize = 128 << 20;
 const OVER_RETAINED: &str = "the server answered more rows than the store keeps for one call";
 
@@ -1891,13 +1653,8 @@ impl Rows for Vec<Row> {
     }
 }
 
-/// Streaming row-retention budget for a pipelined READ.
-///
-/// Leading `skip` statements (BEGIN, Durable, locks, Bind, Now) are control rows and always
-/// retained. Every subsequent lookup row (including a miss) is charged against both the READ answer
-/// framing ceiling (`answer_limit`) and a retained wire-byte ceiling (`retained_limit`). On
-/// overflow, previously retained value rows are released immediately and subsequent value rows
-/// are discarded while in-flight answers drain to `ReadyForQuery`.
+// Streaming budget for pipelined READs: keeps leading `skip` control rows, charges lookup rows
+// against reply and wire caps, and drops retained lookup rows on overflow while draining.
 pub(crate) struct ReadBudget {
     skip: usize,
     seen: usize,
@@ -1984,7 +1741,6 @@ impl ReadBudget {
     }
 }
 
-/// One pipelined answer's rows, appended to the connection's row queue after `start`.
 struct Queued<'a> {
     rows: &'a mut VecDeque<Row>,
     start: usize,
@@ -2009,7 +1765,6 @@ impl Rows for Queued<'_> {
     }
 }
 
-/// The rows are not wanted.
 struct Discard;
 
 impl Rows for Discard {
@@ -2019,7 +1774,6 @@ impl Rows for Discard {
     fn clear(&mut self) {}
 }
 
-/// The first row, and how many came.
 #[derive(Default)]
 struct First {
     row: Option<Row>,
@@ -2040,14 +1794,11 @@ impl Rows for First {
     }
 }
 
-/// Begin with an explicit isolation level, operation timeouts and synchronous commit, independent
-/// of DSN and server defaults: one simple query.
 #[must_use]
 fn begin_sql() -> &'static str {
     "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '30s'; SET LOCAL idle_in_transaction_session_timeout = '60s'; SET LOCAL synchronous_commit = on"
 }
 
-/// A transaction; rolled back unless committed.
 pub struct Transaction<'a> {
     client: &'a mut Client,
     done: bool,
@@ -2066,18 +1817,13 @@ impl Transaction<'_> {
         self.client
     }
 
-    /// Commit.
     pub async fn commit(mut self) -> Result<(), Error> {
         self.done = true;
         self.client.commit_simple().await
     }
 
-    /// The transaction's `COMMIT` went out as the last statement of its pipeline: its answer,
-    /// which is the pipeline's last (answers not read before it are dropped). Only a transaction
-    /// that wrote nothing commits this way: the server has committed before the caller judged
-    /// any answer. A pipeline that stopped early ends in its failure, and the transaction stays
-    /// open to be rolled back. An unread answer's failure is the error: a `COMMIT` in an aborted
-    /// transaction answers its `ROLLBACK` without one, so the last answer alone would hide it.
+    // For read-only pipelines ending in `COMMIT`: drains all remaining answers so an unread
+    // statement error is not hidden by PostgreSQL answering `COMMIT` on an aborted tx with `ROLLBACK`.
     pub(crate) fn committed(mut self) -> Result<(), Error> {
         let mut answered = false;
         let mut failed = None;
@@ -2108,27 +1854,22 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    /// [`Client::pipeline`] inside the transaction.
     pub(crate) async fn pipeline<Q: Query>(&mut self, stmts: &mut (dyn Iterator<Item = Q> + Send)) {
         self.client.pipeline(stmts).await;
     }
 
-    /// [`Client::answer`] inside the transaction.
     pub(crate) fn answer(&mut self) -> Option<Result<(usize, u64), Error>> {
         self.client.answer()
     }
 
-    /// [`Client::row`] inside the transaction.
     pub(crate) fn row(&mut self) -> Option<Row> {
         self.client.row()
     }
 
-    /// [`Client::query`] inside the transaction.
     pub async fn query(&mut self, sql: &str, params: &[Param<'_>]) -> Result<&[Row], Error> {
         self.client.query(sql, params).await
     }
 
-    /// [`Client::execute`] inside the transaction.
     pub async fn execute(&mut self, sql: &str, params: &[Param<'_>]) -> Result<u64, Error> {
         self.client.execute(sql, params).await
     }

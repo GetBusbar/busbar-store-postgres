@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A deterministic host: a fixed clock, a counter for randomness (reset per transcript), a stable mix for every
-//! digest, MAC and key derivation, each answered at its algorithm's own output length (MD5 16 bytes). A store
-//! transcript then depends only on the image and the requests.
+//! Deterministic host (fixed clock, resettable RNG counter, and deterministic digest mix) for repeatable transcripts.
 
 use std::cell::Cell;
 
@@ -11,19 +9,16 @@ use busbar_plugin_sdk::ffi::{Ctx, HostFns};
 use busbar_plugin_sdk::host::{alg, Host};
 use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
 
-/// The clock every crossing reads: 2026-01-01T00:00:00Z, in nanoseconds.
 const NOW_NS: u64 = 1_767_225_600_000_000_000;
 
 std::thread_local! {
     static DRAWS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Restart the random counter (each transcript starts at the same draw).
 pub fn reset() {
     DRAWS.set(0);
 }
 
-/// Every digest, MAC and key derivation this host answers: a stable mix of the algorithm, key and data.
 pub fn mix(alg: u32, key: &[u8], data: &[u8], out: &mut [u8]) {
     for (lane, chunk) in out.chunks_mut(8).enumerate() {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ lane as u64;
@@ -81,7 +76,6 @@ extern "C" fn now(_: Ctx<'_>) -> u64 {
 
 const BASE: Host = host::<Det>();
 
-/// The host table: `host::<Det>()` with the fixed clock.
 pub static HOST: Host = Host::new(
     0,
     HostFns {

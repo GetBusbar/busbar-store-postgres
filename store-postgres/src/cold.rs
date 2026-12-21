@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE COLD SIBLING of the request-path modules (LINT-RULES LR-157): the text a failure keeps (a
-//! cause rendered once), made only when an op or a connection fails, out of line and outside the
-//! request-path marker.
+//! Cold error-formatting helpers kept out of line and outside the request-path lint module.
 
 use std::fmt;
 
-/// The text a failure keeps of its cause, rendered once.
 #[cold]
 #[inline(never)]
 pub(crate) fn rendered(cause: &dyn fmt::Display) -> String {
     format!("{cause}")
 }
 
-/// The refusal naming every failed endpoint: `text` so far, then `; ` and this endpoint's
-/// `name:port: cause`. Built only when every endpoint of a connect failed.
 #[cold]
 #[inline(never)]
 pub(crate) fn named_failure(text: Option<String>, name: &str, port: u16, cause: &str) -> String {

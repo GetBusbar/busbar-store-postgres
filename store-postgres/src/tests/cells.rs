@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The R0 cell encoding read back through the SDK's own record reader.
-
 use super::*;
 use busbar_plugin_sdk::records::Records;
 
-/// What the SDK's own reader sees in a value: every cell a well-formed `CellRec` record.
 #[test]
 fn a_value_is_a_run_of_cell_records_the_sdk_reads_back() {
     let bytes = value_secure(&[

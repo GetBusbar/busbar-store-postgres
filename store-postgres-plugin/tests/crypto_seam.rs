@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE CRYPTO SEAM (core #289, busbar-store-postgres#11): the store hashes, MACs and draws random
-//! numbers only through the host (busbar-crypto, by way of busbar-plugin-sdk). No crate this
-//! repository resolves takes a hash, MAC or RNG crate of its own: SHA-2 and HMAC have no dependent
-//! at all, and MD5 and `rand` are reached only from busbar-crypto's own backend (the Q9a legacy
-//! MD5 exception, and the DTLS stack's RNG) or core's metrics. `deny.toml` bans the same set over
-//! the shipped graph; this test reads the whole lock, test-only crates included.
+//! Enforces that the store only performs hashing, MACs, and RNG through the host crypto facade.
+//! Checks the full `Cargo.lock` graph (including dev-dependencies), complementing `deny.toml`.
 
-/// Each crate the seam keeps out, and the only crates that may depend on it.
 const SEAM: [(&str, &[&str]); 4] = [
     ("sha2", &[]),
     ("hmac", &[]),
@@ -16,9 +11,7 @@ const SEAM: [(&str, &[&str]); 4] = [
     ("rand", &["dimpl", "metrics-util"]),
 ];
 
-/// Hash, MAC, RNG and crypto crates no crate of this workspace may depend on directly, whatever else reaches
-/// them: a store that drew its own random numbers or took its own digest would pass [`SEAM`] by naming a crate
-/// it does not list (`getrandom` is already in the lock, so adding it would add only the store's edge).
+// Direct deps banned on workspace crates even when already present transitively in Cargo.lock.
 const DIRECT: [&str; 13] = [
     "getrandom",
     "rand",
@@ -35,7 +28,6 @@ const DIRECT: [&str; 13] = [
     "aws-lc-rs",
 ];
 
-/// Every (dependent, dependency) edge of a Cargo.lock, by crate name.
 fn edges(lock: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut package = "";
@@ -52,7 +44,6 @@ fn edges(lock: &str) -> Vec<(&str, &str)> {
         } else if in_dependencies && line == "]" {
             in_dependencies = false;
         } else if in_dependencies {
-            // `"name"`, `"name version"` or `"name version (source)"`.
             let entry = line.trim_end_matches(',').trim_matches('"');
             let name = entry.split(' ').next().unwrap_or(entry);
             out.push((package, name));

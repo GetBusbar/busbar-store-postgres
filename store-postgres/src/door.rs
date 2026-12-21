@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the PostgreSQL store on the typed store trait (`busbar_plugin_sdk::typed::store::Store`, IF §8.1).
-//! Every method copies what it must keep across awaits out of its request view, takes one connection through the
-//! host's Need steps (OPEN, STARTTLS, WRITE, READ, CLOSE: core owns the socket, its pool and its TLS), runs M1 over
-//! it and writes the answer.
-//!
-//! Round 31: `open` is this store's migration. It settles the settings bag, `opened` runs the 1.5.5 data step
-//! (`migrate::data`: one marker read when the store is current, nothing written then), asks the recoverable
-//! gate (`migrate_admit`) before the first data, DDL or marker write, and only then admits the native store.
-//! The wire `check` declares every endpoint the url names (TRANSPORT-SECURITY-POLICY §2, §5: the store applies
-//! no loopback, unix or plaintext rule of its own; core judges what it is told).
+//! Typed `Store` plugin implementation over host connection Needs.
+//! `opened` runs 1.5.5 schema migration/initialization before admitting the native dataset.
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::{level, HostExt};
@@ -26,33 +18,24 @@ use busbar_plugin_sdk::typed::{egress, Ctx, Describe, Endpoints, Full, Plugin, S
 use crate::native::{self, Info, Page, Read};
 use crate::{settings, ConnectionSettings, Session};
 
-/// The JSON Schema of the settings bag. It covers every shape `open` accepts (round 31): the current one and a
-/// 1.5.x bag, whose other keys the store drops and states back through CONFIG.
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB), which a
-/// scan page stops short of ([`native::ANSWER_MAX`]).
 const OUT_MAX: u64 = native::ANSWER_MAX as u64;
 
-/// One instance: one PostgreSQL dataset reached over the host's connections.
+/// PostgreSQL store plugin instance backed by host-managed connections.
 pub struct PostgresStore {
     store: ConnectionSettings,
-    /// The dataset `opened` admitted.
     info: Option<Info>,
-    /// The canonical bag `open` converted an older one to; `settled` states it back to core.
+    // Canonicalized settings bag emitted back via `settled` when unknown keys were dropped.
     canonical: Option<crate::secure::SecureVec>,
 }
 
-/// The refusal of a settings bag that does not parse.
 fn config_fail(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
-/// A connect failure: a transport-policy refusal on every endpoint (BUSBAR-3142, known by its kind,
-/// never by its text) is the store's own text, the operator's to read; everything else is the fixed
-/// words (no server text, no settings value) in the Fail, and the cause (each endpoint's SQLSTATE or
-/// transport error, its password redacted, its control characters escaped, bounded) in the host's log
-/// at WARN, so a refused role or a full server is not only "unavailable".
+// Policy refusals surface operator-readable `R_CONFIG`; transport/auth errors log redacted details
+// at WARN and return fixed `F_UNAVAILABLE` so peer text never leaks in the Fail payload.
 fn connect_fail(cx: Ctx<'static>, fail: crate::ConnectFail) -> Fail {
     if fail.policy {
         Fail::refused_because(refused::R_CONFIG, fail.text)
@@ -62,9 +45,7 @@ fn connect_fail(cx: Ctx<'static>, fail: crate::ConnectFail) -> Fail {
     }
 }
 
-/// The report line for one dropped settings key. The key is the bag's, decoded from JSON escapes, so
-/// its control characters are escaped (and its length bounded) as every other operator-log text is:
-/// a key cannot write terminal escapes or forged lines into the operator's log.
+// Escape control chars and bound length so JSON keys cannot inject terminal escapes or forged lines.
 pub(crate) fn dropped_line(key: &str) -> String {
     format!(
         "removed settings `{}`: busbar 1.5.5's postgres store read only `url`, so this key never \
@@ -74,7 +55,6 @@ pub(crate) fn dropped_line(key: &str) -> String {
 }
 
 impl PostgresStore {
-    /// One connection for one op.
     async fn session(&self, cx: Ctx<'static>) -> Result<Session, Fail> {
         Session::open(cx, self.store.shared())
             .await
@@ -108,8 +88,6 @@ impl Plugin for PostgresStore {
             .await
             .map_err(|fail| connect_fail(cx, fail))?;
         let admitted = async {
-            // The 1.5.5 data step: a current store returns at once; a 1.5.5 or empty one is migrated or
-            // created, bound to its schema, before the admission.
             crate::migrate::data(&mut s, cx).await?;
             native::open(&mut s).await.map_err(Fail::from)
         }
@@ -141,19 +119,14 @@ impl Plugin for PostgresStore {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        // `ATOMIC_COMMIT` (M17): `native::commit` runs the candidate as one READ COMMITTED transaction: the
-        // per-namespace locks, the slot row, the fences, the guard and every predicate are read under the locks
-        // before any write, and the slot row, the mutations and the generations are written in that transaction and
-        // made durable by its one COMMIT. An error, a dropped transaction or a lost connection rolls it back. The
-        // crash injection (`native::cut`) cuts a commit after each of its native writes.
+        // `ATOMIC_COMMIT`: `native::commit` executes locks, checks, and writes in one READ COMMITTED
+        // transaction so any error or disconnect rolls back cleanly.
         d.max_out(OUT_MAX)
             .ref_path("/url")
             .endpoint_path(endpoint_purpose::FETCH, "/url");
     }
 }
 
-/// The TLS mode an endpoint's OPEN states: in-band (SSLRequest, then STARTTLS) for every `sslmode` that
-/// asks for TLS, none for `sslmode=disable` and for a `unix:` path.
 pub(crate) fn tls_of(endpoint: &crate::pgwire::Endpoint, store: &ConnectionSettings) -> u32 {
     if endpoint.unix || store.shared().config.ssl == crate::pgwire::SslMode::Plain {
         need_flag::TLS_NONE
@@ -165,7 +138,6 @@ pub(crate) fn tls_of(endpoint: &crate::pgwire::Endpoint, store: &ConnectionSetti
 impl Store for PostgresStore {
     const ATOMIC_COMMIT: bool = true;
 
-    /// The most bytes of one request the store decodes (the same ceiling as the store's reply).
     fn admit(&self, size: usize) -> Result<(), Fail> {
         if size > native::ANSWER_MAX {
             return Err(Fail::refused_because(
@@ -259,12 +231,9 @@ impl Store for PostgresStore {
     }
 
     async fn commit(&self, cx: Ctx<'static>, c: CommitReq) -> Result<Committed, Fail> {
-        // The candidate is held, wiped on drop, across the connection's awaits.
         let held = c.hold();
         let commit = held.commit()?;
         let order = native::lock_plan(&commit)?;
-        // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate
-        // is the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
         let fp = c.fingerprint()?;
         let info = self.info_of()?;
         let mut s = self.session(cx).await?;

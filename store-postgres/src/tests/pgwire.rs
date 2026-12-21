@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests for `pgwire.rs`.
-
 use super::*;
 
 #[test]
@@ -37,15 +35,12 @@ fn what_the_host_cannot_dial_is_refused() {
     assert!(Config::parse("host=db user=u bogus=1 sslmode=disable").is_err());
     assert!(Config::parse("host=db user=u sslmode=sometimes").is_err());
     assert!(Config::parse("host=a,b port=1,2,3 user=u sslmode=disable").is_err());
-    // libpq refuses port 0 ("invalid port number"), in both forms and inside a list.
     assert!(Config::parse("host=db port=0 user=u sslmode=disable").is_err());
     assert!(Config::parse("postgres://u@db:0/x?sslmode=disable").is_err());
     assert!(Config::parse("host=a,b port=5432,0 user=u sslmode=disable").is_err());
     assert!(Config::parse("host=db port=65535 user=u sslmode=disable").is_ok());
 }
 
-/// libpq's MULTI-HOST list (busbar oracle store.boot|postgres|multi-host): every endpoint, in
-/// order, each with its own port or the one shared; a connect the first refuses tries the next.
 #[test]
 fn a_multi_host_list_names_every_endpoint_in_order() {
     let c = Config::parse("postgres://u:p@127.0.0.1:1,db:5433,[::1]/d?sslmode=disable").unwrap();
@@ -58,10 +53,6 @@ fn a_multi_host_list_names_every_endpoint_in_order() {
     assert_eq!(c.targets()[1], ("b", "b:2".to_string()));
 }
 
-/// D11 (RED before: `host` and `hostaddr` shared one slot, the last won): `hostaddr` is the
-/// address that is dialled and `host` the name the TLS check and the errors use (libpq, and the
-/// 1.5.5 driver), paired by position; a hostaddr that is no IP, or a list of another length, is
-/// refused.
 #[test]
 fn hostaddr_is_dialled_and_host_is_the_name() {
     let c = Config::parse("host=db.internal hostaddr=10.1.2.3 port=6000 user=u sslmode=disable")
@@ -85,9 +76,6 @@ fn hostaddr_is_dialled_and_host_is_the_name() {
     assert_eq!(c.targets()[1].1, "10.0.0.2:2");
 }
 
-/// D10 (RED before: any value was accepted and ignored): `target_session_attrs` is `any` or
-/// `read-write`; anything else is refused naming them. `read-only` is refused at parse: every op
-/// needs a writable server, so it could never open.
 #[test]
 fn target_session_attrs_takes_the_drivers_values_only() {
     for ok in ["any", "read-write"] {
@@ -108,9 +96,6 @@ fn target_session_attrs_takes_the_drivers_values_only() {
     assert!(e.to_string().contains("writable primary"), "{e}");
 }
 
-/// D9 (RED before: both were accepted and silently ignored): this client has no SCRAM-PLUS, so
-/// `channel_binding=require` could not be honoured, and the connection is verified against
-/// busbar's trust anchors, so a per-store `sslrootcert` could not be.
 #[test]
 fn what_this_client_cannot_honour_is_refused_not_ignored() {
     let e = Config::parse("host=db user=u channel_binding=require sslmode=disable").unwrap_err();
@@ -124,9 +109,6 @@ fn what_this_client_cannot_honour_is_refused_not_ignored() {
     assert!(e.to_string().contains("sslrootcert"), "{e}");
 }
 
-/// `prefer` and `allow` are refused as opportunistic (BUSBAR-3142, TRANSPORT-SECURITY-POLICY §5):
-/// the text names verified TLS and the one explicit acceptance, for every host, loopback
-/// included. The password is never echoed by the refusal.
 #[test]
 fn sslmode_prefer_and_allow_are_refused() {
     for mode in ["prefer", "allow"] {
@@ -153,8 +135,6 @@ fn sslmode_prefer_and_allow_are_refused() {
     }
 }
 
-/// A server that answers the SSLRequest with `N` fails the connect with the policy's text
-/// (TRANSPORT-SECURITY-POLICY §5): the server, no fallback, and the one line that would accept it.
 #[test]
 fn a_declined_tls_names_the_server_and_the_acceptance_line() {
     assert_eq!(
@@ -166,8 +146,6 @@ fn a_declined_tls_names_the_server_and_the_acceptance_line() {
     );
 }
 
-/// A server that answers the SSLRequest with an error (`E`) failed: the connect names that, not
-/// BUSBAR-3142, so it is not a settings refusal and does not suggest plaintext.
 #[test]
 fn an_error_answer_to_the_tls_request_is_not_a_declined_tls() {
     let text = ssl_request_failed("db.internal:5432").to_string();
@@ -176,9 +154,6 @@ fn an_error_answer_to_the_tls_request_is_not_a_declined_tls() {
     assert!(!text.contains("sslmode=disable"), "{text}");
 }
 
-/// A connect is a policy refusal (the settings' R_CONFIG) by the failures' kind, never by their text:
-/// only when every endpoint declined TLS. One endpoint that declined beside one that is down, or a
-/// server whose own message spells the policy's marker, is an outage, not a settings refusal.
 #[test]
 fn a_connect_is_a_policy_refusal_only_when_every_endpoint_refused_on_policy() {
     let cfg = Config::parse("host=a.internal,b.internal user=u").unwrap();
@@ -232,9 +207,6 @@ fn a_connect_is_a_policy_refusal_only_when_every_endpoint_refused_on_policy() {
     assert!(!Failures::start().refusal().is_policy());
 }
 
-/// A missing sslmode asks for verified TLS (TLS_INBAND) to every host, loopback included: the
-/// secure default (TRANSPORT-SECURITY-POLICY §5, owner D5; it replaces the loopback-plaintext
-/// rule this test asserted before). Only `sslmode=disable` is plaintext.
 #[test]
 fn a_missing_sslmode_asks_for_verified_tls_to_every_host() {
     for dsn in [
@@ -264,8 +236,6 @@ fn a_missing_sslmode_asks_for_verified_tls_to_every_host() {
     }
 }
 
-/// Each accepted `sslmode`: `disable` is plaintext (the host admits it only to loopback or an
-/// exact plaintext entry); the `require` family insists, verified.
 #[test]
 fn sslmode_values_map_to_their_modes() {
     assert_eq!(
@@ -278,7 +248,6 @@ fn sslmode_values_map_to_their_modes() {
     }
 }
 
-/// Accept settings implemented by the connector; refuse requests whose behavior is unavailable.
 #[test]
 fn socket_options_accept_only_effective_settings() {
     let logged = |dsn: &str| -> Result<(), String> {
@@ -377,9 +346,6 @@ fn socket_options_accept_only_effective_settings() {
     }
 }
 
-/// `connect_timeout` is whole seconds as libpq reads it, a number that is not one is refused. The
-/// host's own dial and step timeouts bound a connect (a Need answers TIMEOUT), so there is no
-/// per-store bound to set.
 #[test]
 fn connect_timeout_is_whole_seconds() {
     for ok in ["5", "0", "-1"] {
@@ -395,10 +361,6 @@ fn connect_timeout_is_whole_seconds() {
     assert!(fractional.to_string().contains("whole number of seconds"));
 }
 
-/// D26 (RED before: the unparsed fragment was echoed): a configuration error never repeats a
-/// token of the string that is not a well-formed `key=`, because a password with a space, a `?`
-/// or a missing `user:` prefix splits there and its tail would be echoed; an unknown option's
-/// key is named only when the string carries no password.
 #[test]
 fn a_config_error_never_echoes_a_password_tail() {
     for dsn in [
@@ -429,8 +391,6 @@ fn a_config_error_never_echoes_a_password_tail() {
     assert!(!e.contains("zq9key") && e.contains("unknown option"), "{e}");
 }
 
-/// A host that is a directory path is a Unix socket endpoint: OPEN states `unix:<dir>/.s.PGSQL.<port>` with no
-/// TLS (core judges it, rule 14), whatever the `sslmode` (a socket is never asked for an SSLRequest).
 #[test]
 fn a_socket_directory_host_is_a_unix_endpoint_in_every_url_form() {
     for dsn in [
@@ -455,8 +415,6 @@ fn a_socket_directory_host_is_a_unix_endpoint_in_every_url_form() {
     );
 }
 
-/// 1.5.5 dialled `hostaddr` and used `host` only as a name, so a socket-path host beside a
-/// hostaddr worked; the Unix-socket refusal is of what is DIALLED (RED before: refused).
 #[test]
 fn a_socket_path_host_beside_a_hostaddr_is_dialled_by_address() {
     let c = Config::parse("host=/tmp hostaddr=127.0.0.1 user=u sslmode=disable").unwrap();
@@ -465,8 +423,6 @@ fn a_socket_path_host_beside_a_hostaddr_is_dialled_by_address() {
     assert_eq!(c.targets(), [("127.0.0.1", "127.0.0.1:5432".to_string())]);
 }
 
-/// D28 (RED before: `ranges[i]` indexed out of bounds, a panic): a DataRow with fewer fields
-/// than the RowDescription named columns is an error on the missing column, not a panic.
 #[test]
 fn a_data_row_short_of_its_columns_is_an_error_not_a_panic() {
     use crate::pgtypes::Type;
@@ -503,10 +459,6 @@ fn a_primitive_transaction_pins_isolation_and_timeouts() {
     );
 }
 
-/// Request bytes carry the op's keys and values. What the outgoing buffer gives up (a batch that
-/// was sent, a statement that failed to encode) is wiped in place before its length shrinks; the
-/// bytes before the cut are the batch still to send, untouched. (The wiped room itself cannot be
-/// read back without `unsafe`, which this crate forbids.)
 #[test]
 fn the_outgoing_buffer_keeps_the_batch_before_a_cut() {
     let mut out = super::Outgoing::default();
@@ -756,7 +708,6 @@ fn captured_dsn_redaction_covers_raw_decoded_and_superseded_passwords() {
 }
 
 impl Config {
-    /// Every endpoint, in the order a connect tries them: `(name, dial host:port)`.
     #[must_use]
     fn targets(&self) -> Vec<(&str, String)> {
         self.endpoints
@@ -766,7 +717,6 @@ impl Config {
     }
 }
 impl Error {
-    /// A server failure with SQLSTATE `code` and `message`, as an `ErrorResponse` decodes.
     #[must_use]
     pub fn server(code: &str, message: &str) -> Self {
         Self::new(Kind_::Db(DbError {
@@ -877,8 +827,6 @@ fn native_database_error_debug_redacts_source_values() {
     assert_eq!(error.code().unwrap().code(), "23514");
 }
 
-/// The URL form's own strict decoding of user, host, dbname and query pairs (DEPENDENCY-LADDER
-/// S19): two hex digits after every `%`, UTF-8 after decoding, and `+` stays a plus.
 #[test]
 fn url_parts_percent_decode_strictly() {
     let c = Config::parse("postgres://a%2Fb@h%2Dx/d%20b?application_name=a%2Bb+c&sslmode=require")

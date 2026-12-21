@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The wire golden recorder (test code; the engine's busbar-plugin-test `golden::store`, which this repository does
-//! not link): drives this store's linked image through its real entries, the crossings core makes, over a
-//! deterministic host, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`.
-//! Equal transcripts are identical wire bytes.
+//! Wire golden recorder driving the linked store over a deterministic host (`<label> <status> <hex>`).
 
 use std::fmt::Write as _;
 
@@ -17,21 +14,15 @@ use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::watch::{ENTRY_DESCRIBE, ENTRY_OPEN, ENTRY_RESUME};
 use busbar_plugin_sdk::types::Status;
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
-/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
-/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+// Active entry owner required for host `random` and `crypto`.
 const SLOT: u32 = 1;
 
-/// A method's entry index (its slot), as core's guard records it.
 fn method(slot: usize) -> u8 {
     u8::try_from(slot).expect("a method slot below 56")
 }
 
-/// One crossing, recorded as a line: `f` runs as entry
-/// `entry_index` of [`SLOT`] inside the entry guard. Returns its answer bytes.
 fn cross(
     log: &mut String,
     label: &str,
@@ -52,8 +43,7 @@ fn cross(
     bytes
 }
 
-/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder; the records are parsed and every other byte is kept.
+// Zeroes the per-run INSTANCE heap handle in `open` answers so transcripts are deterministic.
 fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     let mut bytes = answer.to_vec();
     if label != "open" && !label.starts_with("open.") {
@@ -72,19 +62,15 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
-/// A deterministic host: a fixed clock, a counter for randomness (reset per transcript), a stable mix for every
-/// digest and MAC. A store transcript then depends only on the image and the requests.
 #[path = "../common/det.rs"]
 pub mod det;
 
-/// A store image's transcript over the deterministic host ([`det`]): describe; check, then open, with `settings`
-/// (answering each NEED step of the open with `answer`); then info. The open's NEED steps are recorded as `open.<n>`.
+/// Records describe, check, open (with `open.<n>` NEED steps), and info over [`det`].
 pub fn store(
     plugin: &'static LinkedPlugin,
     settings: &[u8],
@@ -146,9 +132,7 @@ pub fn store(
     log
 }
 
-/// Core's answer to one open NEED step when the database cannot be reached (no server runs under the recorder): one
-/// NEED_RES per NEED record of `need`, in order (§6.1): the first UNAVAILABLE, the rest of the step SKIPPED, each
-/// echoing its op with no data. Every field native-endian, each record padded to 8.
+/// Answers an open NEED step as unreachable: first NEED gets UNAVAILABLE, the rest SKIPPED.
 pub fn unreachable(need: &[u8]) -> Vec<u8> {
     use busbar_plugin_sdk::need::need_status;
     use busbar_plugin_sdk::records::{tag, Records};
@@ -168,7 +152,6 @@ pub fn unreachable(need: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&40_u32.to_ne_bytes());
         out.extend_from_slice(op);
         out.extend_from_slice(&status.to_ne_bytes());
-        // a, b, lens[2], _r: all zero (a non-OK answer carries only its status).
         out.extend_from_slice(&[0; 32]);
     }
     out

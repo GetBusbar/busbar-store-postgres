@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The lenient percent decoder's table (DEPENDENCY-LADDER S19): a `%` not followed by two hex
-//! digits stays literal and the scan resumes at the next byte; `+` is never a space.
-
 use super::decode::decode;
 
 #[test]

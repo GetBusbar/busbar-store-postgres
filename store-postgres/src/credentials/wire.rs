@@ -3,7 +3,7 @@ use super::*;
 use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt};
 use busbar_plugin_sdk::typed::Ctx;
 
-/// Why a credential message was not made: a fixed text, never a value.
+// Static refusal reason (never embeds secret material).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refused(pub(crate) &'static str);
 
@@ -13,12 +13,10 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// The host's crypto said no (the module failed or refuses the algorithm): the exchange stops.
 fn crypto(_: CryptoErr) -> Refused {
     Refused("the host's crypto module could not complete the exchange")
 }
 
-/// RULING S4: a Postgres server asked for the password in clear.
 pub(crate) const PG_CLEARTEXT_REFUSED: Refused = Refused(
     "the server asked for the password in clear (AuthenticationCleartextPassword), which the \
      operator's connection string does not allow: busbar sends only SCRAM-SHA-256 unless \
@@ -26,32 +24,28 @@ pub(crate) const PG_CLEARTEXT_REFUSED: Refused = Refused(
      server)",
 );
 
-/// RULING S4: a Postgres server asked for MD5.
 pub(crate) const PG_MD5_REFUSED: Refused = Refused(
     "the server asked for MD5 password authentication, which the operator's connection string \
      does not allow: busbar sends only SCRAM-SHA-256 unless `require_auth` allows the weaker \
      method (add `require_auth=md5`, or set the role's password with SCRAM on the server)",
 );
 
-/// The operator's `require_auth` leaves SCRAM-SHA-256 out (libpq's rule).
 pub(crate) const PG_SCRAM_REFUSED: Refused = Refused(
     "the server asked for SCRAM-SHA-256, which the operator's `require_auth` does not name",
 );
 
-/// A PostgreSQL SCRAM nonce: 24 printable ASCII bytes (comma excluded), held inline.
 #[derive(Clone, Copy)]
 pub(crate) struct ScramNonce([u8; 24]);
 
 impl std::ops::Deref for ScramNonce {
     type Target = str;
     fn deref(&self) -> &str {
-        // Every byte is printable ASCII (see `pg_scram_nonce`), so the text is always UTF-8.
+        // Every byte is printable ASCII (constructed in `pg_scram_nonce`).
         std::str::from_utf8(&self.0).unwrap_or_default()
     }
 }
 
-/// A fresh 24-character PostgreSQL SCRAM nonce (printable ASCII excluding comma), from the host's
-/// random source.
+// 24 printable ASCII bytes excluding `,` (RFC 5802), drawn from host RNG.
 pub(crate) fn pg_scram_nonce(cx: Ctx<'_>) -> Result<ScramNonce, Refused> {
     let h = cx.services();
     let mut nonce = [0u8; 24];
@@ -76,22 +70,18 @@ pub(crate) fn pg_scram_nonce(cx: Ctx<'_>) -> Result<ScramNonce, Refused> {
     Ok(ScramNonce(nonce))
 }
 
-/// What a SCRAM exchange left to check: the server's signature, held until the server-final. The caller owns the
-/// link before the exchange and the host writes the signature into it in place (`HostExt::hmac_into`,
-/// DIGEST-INTO), so no `Digest` is returned or moved by value.
+// Holds expected SCRAM ServerSignature in place (`HostExt::hmac_into` writes without moving `Digest`).
 pub(crate) struct ScramLink {
     server_sig: Digest,
 }
 
 impl ScramLink {
-    /// A link with no signature yet, for [`Password::pg_scram_sha256_postgres`] to fill.
     pub(crate) const fn empty() -> ScramLink {
         ScramLink {
             server_sig: Digest::empty(),
         }
     }
 
-    /// Whether `server_final` (`v=<base64>`) proves the server knew the password.
     pub(crate) fn verify(&self, server_final: &str) -> bool {
         let mut attrs = server_final.split(',');
         let Some(v) = attrs.next().and_then(|a| a.strip_prefix("v=")) else {
@@ -124,7 +114,7 @@ impl ScramLink {
     }
 }
 
-/// `parts` joined into one exact-size wiping owner: sized once, filled in place, never grown.
+// Exact-sized wiping allocation filled in place without reallocation.
 fn concat(parts: &[&[u8]]) -> SecureVec {
     let mut out = SecureVec::zeroed(parts.iter().map(|p| p.len()).sum());
     let mut at = 0;
@@ -135,7 +125,6 @@ fn concat(parts: &[&[u8]]) -> SecureVec {
     out
 }
 
-/// A frontend `p` message around `body`, wiped on drop.
 fn message(body: &[u8]) -> Result<SecureVec, Refused> {
     let total = body
         .len()
@@ -154,9 +143,7 @@ fn hex_lower(bytes: &[u8]) -> SecureVec {
     out
 }
 
-/// The SCRAM client proof (`ClientKey XOR ClientSignature`) as its base64 text. The XOR lands in a
-/// 32-byte owner and the text in a 44-byte one (32 bytes always encode to 44), so no plain `String`
-/// or `Vec` ever holds either.
+// Computes base64(ClientKey XOR ClientSignature) directly in wiping buffers.
 fn scram_proof(key: &[u8], sig: &[u8]) -> Result<SecureVec, Refused> {
     if key.len() != 32 || sig.len() != 32 {
         return Err(Refused("the SCRAM keys are not 32 bytes"));
@@ -222,7 +209,6 @@ impl Password {
         self.scram(cx, client_first_bare, server_first, channel_binding, link)
     }
 
-    /// The client-final message; the server signature is written into `link` in place.
     fn scram(
         &self,
         cx: Ctx<'_>,
@@ -297,7 +283,6 @@ impl Password {
         )
         .map_err(crypto)?;
         let binding = base64::engine::general_purpose::STANDARD.encode(channel_binding);
-        // `client-first-bare,server-first,c=<binding>,r=<nonce>`.
         let auth_message = concat(&[
             client_first_bare.as_bytes(),
             b",",
@@ -335,8 +320,7 @@ impl Password {
     }
 }
 
-/// RFC 5802: the server's nonce is the client's with a non-empty part of its own appended, so a proof
-/// is never computed over an unrelated or replayed nonce.
+// RFC 5802: server nonce must strictly extend the client nonce.
 fn extends_client_nonce(cnonce: &str, nonce: &str) -> Result<(), Refused> {
     if !nonce.starts_with(cnonce) || nonce.len() <= cnonce.len() {
         return Err(Refused(

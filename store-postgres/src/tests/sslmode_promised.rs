@@ -1,17 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
-//! The website's promise (data/plugins.ts:345): "store-postgres accepts sslmode verify-full, require
-//! and verify-ca only; prefer and allow are refused". A store connection carries every key record and
-//! the ledger, so a mode that silently falls back to clear is never accepted.
-//!
-//! Existing proofs: `a_bag_with_an_opportunistic_sslmode_is_refused_before_any_endpoint` (prefer and allow,
-//! URL form, lower case) and `check_declares_the_sslmode_endpoint_table` (an absent sslmode asks for TLS).
-//! This file adds the keyword form, letter case, the accepted trio, a repeated sslmode, and the message.
-//!
-//! Decision (logged in DECISIONS-LOG): `sslmode=disable` stays parseable because TRANSPORT-SECURITY-POLICY
-//! section 5 makes plaintext an explicit, per-instance `insecure_transport` acceptance that core decides
-//! (the endpoint is declared TLS_NONE and core refuses it without that line). An ABSENT sslmode is not a
-//! clear-capable mode: it means `require`.
 
 use super::*;
 use crate::pgwire::SslMode;

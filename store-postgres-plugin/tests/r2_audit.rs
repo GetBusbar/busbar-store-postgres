@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Round 2 audit regression tests driven through the real linked Postgres store image over an
-//! in-process Postgres v3 wire server behind core's connection Needs:
-//! 1. READ enforces its 16 MiB byte budget while streaming pipelined rows rather than after
-//!    buffering every batch, stopping further batches and leaving the connection settled.
-//! 2. 1.5.5 migration refuses an oversized `denylist.reason` row that cannot fit a one-row scan
-//!    page with continuation space and rolls back without writing IMPORT rows or publishing a
-//!    native marker.
+//! In-process PostgreSQL wire v3 regression tests for READ streaming budgets, migration limits, and golden open/INFO.
 
 use std::collections::HashMap;
 
@@ -290,7 +284,6 @@ impl MockPg {
         } else if sql.contains("c.relname::text || '.' || a.attname::text") {
             (vec![OID_TEXT], Some(vec![("col", OID_TEXT)]))
         } else if sql.contains("pg_stat_activity") {
-            // The live-writer check binds the 1.6 connection name; the lock holders, the schema.
             (
                 vec![OID_TEXT],
                 Some(vec![
@@ -883,15 +876,13 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
     assert_eq!(status.0, Status::OK.0, "native store opens");
     let inst = inst.expect("opened instance");
 
-    // Two full groups exceed one 8 KiB batch. The first 20 rows return 1 MiB each,
-    // so the first group overflows mid-stream and the second must never be sent.
+    // 256 keys span two 128-key groups; 1 MiB values overflow mid-stream on group 1.
     let keys: Vec<Vec<u8>> = (0..256_u32)
         .map(|i| format!("read-key-{i:04}").into_bytes())
         .collect();
     server.read_keys = keys.clone();
     server.value_size = 1 << 20;
 
-    // 1. Unguarded READ overflows mid-pipeline, stops fetching later batches, rolls back cleanly.
     server.reset_op_counters();
     let unguarded = kind::TimeGuard {
         flags: 0,
@@ -914,7 +905,6 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
         "drained and rolled-back connection stays reusable"
     );
 
-    // 2. Failing time guard still answers READ_TIME_GUARD_FAILED even when values overflow.
     server.reset_op_counters();
     let failing_guard = kind::TimeGuard {
         flags: kind::TIME_NOT_BEFORE,
@@ -946,8 +936,7 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
 #[test]
 fn migration_refuses_oversized_denylist_reason_and_rolls_back() {
     let mut server = MockPg::new(Mode::Legacy);
-    // Fits one row without NEXT, overflows once ScanDone + RowRec + NEXT continuation is included
-    // (16 MiB - 128 bytes of reason text + denylist sub/cell headers > 16 MiB with continuation).
+    // Fits alone, but overflows 16 MiB once ScanDone + RowRec + NEXT continuation are included.
     server.denylist_reason = "x".repeat(MAX_OUT - 128);
 
     let (status, answer, inst) = open_plugin(&mut server);
@@ -989,10 +978,8 @@ fn successful_open_and_info_match_the_wire_golden() {
     let unreachable = golden::store(plugin, bag, golden::unreachable);
     let mut server = MockPg::new(Mode::Native);
     let wire = golden::store(plugin, bag, |need| server.answer(need));
-    // Describe and check are identical. Each open NEED has its own continuation token.
+    // Describe and check match verbatim; pin terminal open and info answers byte-for-byte.
     assert!(wire.lines().take(2).eq(unreachable.lines().take(2)));
-    // Ignore how many network NEEDs the open took. Pin both terminal answers byte for byte,
-    // with only the per-run instance address zeroed by the recorder.
     let mut lines = wire.lines().rev();
     assert_eq!(
         lines.next(),

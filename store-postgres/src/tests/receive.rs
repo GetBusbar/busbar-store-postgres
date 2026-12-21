@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Receive-buffer ownership and erasure tests (`pgwire/receive.rs`).
-
 use super::*;
 use fallible_iterator::FallibleIterator;
 use std::sync::{Arc, Mutex};
@@ -167,9 +165,7 @@ fn rejected_owned_frames_erase_their_allocations() {
 
 #[test]
 fn streaming_misaligned_frames_keeps_capacity_proportional_to_live_bytes() {
-    // 300-byte rows arriving in 1000-byte chunks never end a chunk on a frame boundary until the
-    // very end, so the buffer never drains exactly. Capacity must track the live (unconsumed)
-    // bytes, not the total traffic since the last exact drain.
+    // 300-byte rows in 1000-byte chunks stay misaligned until EOF; capacity must track live bytes.
     let row = data_row(&[b'r'; 290]);
     let stream: Vec<u8> = std::iter::repeat_n(row.as_slice(), 4_000)
         .flatten()
@@ -212,7 +208,6 @@ fn a_mostly_consumed_buffer_compacts_in_place_without_reallocating() {
     assert_eq!(buffer.allocation.bytes.len(), 10 + input.len());
 }
 
-/// What a parsed message says, for comparing two parses.
 fn said(m: &Message) -> String {
     match m {
         Message::ParseComplete => "ParseComplete".into(),
@@ -226,8 +221,6 @@ fn said(m: &Message) -> String {
     }
 }
 
-/// Every static frame is a whole, well-formed message, and one received is answered exactly as
-/// its owned parse would answer it, with its bytes erased and the receive allocation kept.
 #[test]
 fn fixed_frames_parse_as_their_owned_copies_and_erase_what_was_received() {
     for frame in FIXED {
@@ -254,7 +247,6 @@ fn fixed_frames_parse_as_their_owned_copies_and_erase_what_was_received() {
         );
         assert!(log.iter().all(|e| e.zero), "{frame:?}");
     }
-    // Near misses take the owned path and parse (or refuse) exactly as before.
     for frame in [
         &b"C\0\0\0\x0dSELECT 2\0"[..],
         &b"Z\0\0\0\x05X"[..],
@@ -273,7 +265,6 @@ fn fixed_frames_parse_as_their_owned_copies_and_erase_what_was_received() {
 
 #[test]
 fn data_row_ranges_and_error_fields_validate_null_truncation_and_trailing_bytes() {
-    // DataRow with 2 columns: field 0 is NULL (-1), field 1 is b"ok".
     let mut null_and_ok = Vec::new();
     null_and_ok.push(b'D');
     null_and_ok.extend_from_slice(&16_u32.to_be_bytes());
@@ -288,7 +279,6 @@ fn data_row_ranges_and_error_fields_validate_null_truncation_and_trailing_bytes(
     assert_eq!(ranges, [None, Some(8..10)]);
     assert_eq!(&body.buffer()[8..10], b"ok");
 
-    // Truncated field length (claims 5 bytes, only 2 present).
     let mut truncated = Vec::new();
     truncated.push(b'D');
     truncated.extend_from_slice(&12_u32.to_be_bytes());
@@ -300,7 +290,6 @@ fn data_row_ranges_and_error_fields_validate_null_truncation_and_trailing_bytes(
     };
     assert!(body.ranges().next().is_err());
 
-    // Extra trailing bytes after declared column count.
     let mut trailing = Vec::new();
     trailing.push(b'D');
     trailing.extend_from_slice(&13_u32.to_be_bytes());
@@ -314,7 +303,6 @@ fn data_row_ranges_and_error_fields_validate_null_truncation_and_trailing_bytes(
     assert_eq!(it.next().unwrap(), Some(Some(4..6)));
     assert!(it.next().is_err());
 
-    // ErrorFields with trailing bytes after terminating 0 byte.
     let mut err_frame = Vec::new();
     err_frame.push(b'E');
     let err_body = b"Mmsg\0\0extra";

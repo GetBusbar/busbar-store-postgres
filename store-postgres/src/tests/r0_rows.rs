@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! DESIGN-REFINE R2 (ARCH X08, OP-S2): the 1.5.5 data step heads every legacy table with one `R0_HEAD` (its role,
-//! its key-cell count, the name of every cell of its rows), so core reads the legacy rows by name, never by this
-//! backend's table names or column order.
-
 use crate::cells::{self, table, Cell};
 use busbar_plugin_sdk::store::{R0_HEAD, R0_KEY, R0_METERING, R0_USAGE};
 
-/// Every legacy relation has a role (`usage_ledger` and `usage_windows` both held usage; `keys` held keys), and a
-/// head is the tag and the TEXT table id, then the table id, the role, `pk_cells` and one TEXT name per cell.
 #[test]
 fn r0_rows_head_names_every_cell() {
     assert_eq!(table::HEAD, R0_HEAD);
@@ -43,7 +37,6 @@ fn r0_rows_head_names_every_cell() {
     );
 }
 
-/// A value's cells as the SDK's own reader sees them: each cell's kind and its tail.
 fn read_back(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
     let mut recs = busbar_plugin_sdk::records::Records::new(bytes);
     let mut out = Vec::new();
@@ -57,11 +50,6 @@ fn read_back(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
     out
 }
 
-/// OP-S1..S3 (ARCH X08, money), server-free: one 1.5.5 `usage_ledger` row as the store reads it (bigint as INT,
-/// text as TEXT) becomes one legacy row whose key is the tag, the table id and the primary-key cells in key order,
-/// and whose value is the table id then every column as read: a negative count stays negative, the largest stays
-/// whole, nothing is clamped, grouped or dropped. Read back through the SDK's reader, every counter column's
-/// total over the legacy rows equals its total over the rows read, exactly.
 #[test]
 fn r0_rows_round_trip_totals_exact() {
     use super::V;
@@ -81,7 +69,6 @@ fn r0_rows_round_trip_totals_exact() {
         names: names.iter().map(|n| (*n).to_owned()).collect(),
         cols: names.iter().map(|n| (*n).to_owned()).collect(),
         kinds: b"titiiii".to_vec(),
-        // The primary key (bucket_id, window_start, model), in key order.
         pk: vec![0, 1, 2],
     };
     let text = |t: &str| V::T(t.to_owned());
@@ -147,7 +134,6 @@ fn r0_rows_round_trip_totals_exact() {
     assert_eq!(copied, [i128::from(i64::MAX) + 11, 2, 10, 17]);
 }
 
-/// Native failures keep the same ABI classification through migration as through native open.
 #[test]
 fn native_creation_failures_keep_their_fail_codes() {
     use busbar_plugin_sdk::fail::{failed, refused};
@@ -174,8 +160,6 @@ fn native_creation_failures_keep_their_fail_codes() {
     }
 }
 
-/// A LIVE_WRITER refusal quotes server-chosen session text (user, application name) with its control
-/// characters escaped, so a name cannot write terminal escapes or forged lines into the operator's log.
 #[test]
 fn live_writer_session_text_is_control_escaped() {
     assert_eq!(
@@ -185,7 +169,6 @@ fn live_writer_session_text_is_control_escaped() {
     assert_eq!(super::escaped("plain café"), "plain café");
 }
 
-/// A server-chosen name is quoted to a bound: a multi-MiB application name cannot grow the refusal.
 #[test]
 fn live_writer_session_text_is_bounded() {
     let quoted = super::escaped(&"é".repeat(1 << 20));
@@ -202,9 +185,6 @@ fn live_writer_session_text_is_bounded() {
     );
 }
 
-/// The live-writer check leaves out a session waiting for the migration key, as `pg_locks` shows a bigint
-/// advisory key: its high half, its low half, `objsubid` 1. A 1.6.0 peer booting beside the data step with its
-/// own `application_name` waits there, and is not a 1.5.5 writer.
 #[test]
 fn the_live_writer_check_leaves_out_waiters_on_the_migration_key() {
     let (high, low) = (super::MIGRATE_KEY >> 32, super::MIGRATE_KEY & 0xffff_ffff);
@@ -235,13 +215,11 @@ fn migration_durability_check_matches_native_open_refusal() {
         Err(super::Stop::Host(fail)) => fail,
         other => panic!("expected Host refusal, got {}", other.is_ok()),
     };
-    // A configuration that loses commits is invalid, whatever the server's state.
     for writable in [true, false] {
         let fail = refusal(false, writable);
         assert_eq!(fail.code(), refused::R_INVALID);
         assert_eq!(fail.text(), crate::native::NOT_DURABLE);
     }
-    // A standby or read-only session is the server's state: R_CONFLICT, as its own 25006 is.
     let fail = refusal(true, false);
     assert_eq!(fail.code(), refused::R_CONFLICT);
     assert!(fail.text().ends_with("(SQLSTATE 25006)"), "{}", fail.text());
@@ -269,11 +247,6 @@ fn migration_diagnostic_identifiers_escape_control_characters() {
     assert_eq!(super::ident(bad_schema), "\"pub\x1b[2J\nlic\"");
 }
 
-/// The data step's transaction has the bounds every op's has, whatever the server's or the role's defaults:
-/// a relation lock (the format-3 `CREATE INDEX` on the live records table) waited for past 30 s stops the
-/// step with nothing written, instead of hanging the open while the fleet's commits queue behind it. The
-/// migration key alone is waited for without a lock timeout (a peer's step waits, then re-detects), and the
-/// bound is set again right after it.
 #[test]
 fn the_data_step_transaction_bounds_its_lock_waits() {
     for bound in [
@@ -286,9 +259,6 @@ fn the_data_step_transaction_bounds_its_lock_waits() {
     }
 }
 
-/// A lock wait past `lock_timeout` is the LIVE_WRITER refusal only on the 1.5.5 relations' own `LOCK` and
-/// renames; anywhere else (the format-3 index, the catalog, the native DDL, a role's own `lock_timeout`) it
-/// is the retryable "open again once that session ends", not an instruction to stop 1.5.5 instances.
 #[test]
 fn only_a_lock_wait_on_the_legacy_relations_is_a_live_writer_refusal() {
     use super::{legacy_locked, stopped, LegacyLock, Stop};
@@ -316,10 +286,7 @@ fn only_a_lock_wait_on_the_legacy_relations_is_a_live_writer_refusal() {
     assert!(!fail.text().contains("LIVE_WRITER"));
 }
 
-/// The data step's SQL resists search_path capture (CVE-2018-1058): a call or operator whose pg_catalog
-/// candidate is polymorphic, or takes other argument types, is named in pg_catalog, so a same-named object
-/// in a schema another role can write is never chosen. The IMPORT insert's multi-argument `unnest` stays
-/// unqualified: PostgreSQL rewrites that standard form to one `pg_catalog.unnest` per argument itself.
+// CVE-2018-1058: polymorphic calls/operators are `pg_catalog`-qualified; multi-arg `unnest` is rewritten by PostgreSQL.
 #[test]
 fn the_data_step_names_its_polymorphic_calls_in_pg_catalog() {
     let catalog = super::catalog_sql();
@@ -336,9 +303,9 @@ fn the_data_step_names_its_polymorphic_calls_in_pg_catalog() {
     assert!(super::INSERT.contains(" FROM unnest($1::bytea[], $3::bytea[], $4::bytea[]) "));
 }
 
-/// Every 1.6.0 connection names itself with `busbar-1.6` first, a url's own `application_name` after it, and
-/// the live-writer check leaves out exactly those names, matched from the same constant: two 1.6 nodes
-/// whose url names `fleet-a` are never each other's live writer.
+// Connections prefix `application_name` with `APPLICATION_NAME` (`busbar-1.6`), and `SESSIONS`
+// excludes that prefix via the same constant so peers with custom `application_name` values are
+// never treated as 1.5.5 live writers.
 #[test]
 fn every_1_6_connection_is_named_so_the_live_writer_check_leaves_it_out() {
     use crate::pgwire::{Config, APPLICATION_NAME};
