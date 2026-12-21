@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! STATEMENT PREPARATION, the sibling of the request-path `pgwire` module and outside its marker: a statement is
-//! prepared once per SQL text per connection, and what it keeps (its name on the connection, its parameter types,
-//! its columns and the cached SQL text) is allocated then, never per op. A later run of the same
-//! text finds it in the cache (`pgwire::Cache::get`) and comes nowhere near this module.
+//! Cold statement preparation kept outside the request-path `pgwire` module.
+//! Each SQL text is prepared once per connection and served from `pgwire::Cache` thereafter.
 
 use std::sync::Arc;
 
@@ -16,21 +14,19 @@ use crate::secure::SecureVec;
 use fallible_iterator::FallibleIterator;
 
 impl Cache {
-    /// Keep `stmt` for `sql`, closing the least recently run statement when the cache is full.
     pub(crate) fn insert(&mut self, sql: &str, stmt: Arc<Statement>) {
         self.tick += 1;
         let tick = self.tick;
         if let Some((_, used)) = self.by_sql.remove(sql) {
             self.by_use.remove(&used);
         } else if self.by_sql.len() >= STATEMENTS_KEPT {
-            // The least recently run is the first use entry: O(log n), no sweep.
+            // Evict least-recently-used entry in O(log n).
             if let Some((_, oldest)) = self.by_use.pop_first() {
                 if let Some((s, _)) = self.by_sql.remove(&oldest) {
                     self.closing.push(s);
                 }
             }
         }
-        // The cache keeps each SQL text once per connection, when it is first prepared (off the request path).
         let sql = Arc::<str>::from(sql);
         self.by_use.insert(tick, Arc::clone(&sql));
         self.by_sql.insert(sql, (stmt, tick));
@@ -38,15 +34,13 @@ impl Cache {
 }
 
 impl Client {
-    /// Prepare `sql` under a new name (the parameter and column types: one round trip, which also
-    /// closes the statements the cache dropped) and cache it.
+    // Prepares `sql` and flushes any pending evicted statement closes in one round trip.
     pub(crate) async fn prepare(&mut self, sql: &str) -> Result<Arc<Statement>, Error> {
         let next = {
             let mut c = self.cache();
             c.next += 1;
             c.next
         };
-        // A statement is named once, when its SQL text is first prepared on this connection.
         let name = format!("s{next}");
         let mut tail = SecureVec::new();
         frontend::parse(&name, sql, std::iter::empty(), &mut tail).map_err(parse_err)?;
@@ -58,8 +52,6 @@ impl Client {
         }
         crate::pgtypes::append(&mut out, &tail).map_err(parse_err)?;
         self.send(&out).await?;
-        // A statement's parameter types and columns are kept once, when its SQL text is first
-        // prepared on this connection: each is the exact collection the statement keeps.
         let mut types: Vec<Type> = Vec::new();
         let mut columns: Vec<Column> = Vec::new();
         loop {
@@ -73,7 +65,6 @@ impl Client {
                         .map_err(parse_err)?;
                 }
                 Message::RowDescription(r) => {
-                    // A column's name is kept once, when its statement is first prepared.
                     columns = r
                         .fields()
                         .map(|f| {

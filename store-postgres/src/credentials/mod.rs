@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! PostgreSQL owns DSN interpretation, permitted authentication methods and SCRAM framing.
-//! Password preprocessing occurs only during initial ingestion, before capture into SDK custody.
+//! DSN credential capture, auth policy, SASLprep, and SCRAM/MD5/cleartext framing.
+//! Passwords are kept in wiping buffers and preprocessed only at ingestion.
 
 use crate::secure::{SecureString, SecureVec};
 use base64::Engine as _;
@@ -82,7 +82,7 @@ pub(crate) use wire::{pg_scram_nonce, ScramLink};
 
 type Bytes = SecureVec;
 
-/// The password as the operator spelled it and as SASLprep prepared it, both wiped on drop.
+// Holds both original and SASLprep-prepared bytes in wiping storage.
 #[derive(Clone)]
 pub(crate) struct Password {
     original: Bytes,
@@ -115,8 +115,7 @@ impl Password {
     }
 }
 
-/// The connection string with its password taken out: the public text, the password and the spellings
-/// a server might echo it back in.
+// Parsed DSN with password stripped from `public` and retained in wiping storage with echo aliases.
 #[derive(Clone)]
 pub(crate) struct CredUrl {
     public: String,
@@ -138,8 +137,7 @@ impl CredUrl {
     pub(crate) fn floor(&self) -> RequireAuth {
         self.floor
     }
-    /// `text` with every spelling of the password (raw, percent-encoded, base64) replaced by
-    /// `<redacted>`: what a peer echoes of it never reaches a log or a refusal.
+    // Replaces raw, percent-encoded, and base64 password spellings with `<redacted>`.
     pub(crate) fn redact_echo(&self, text: &str) -> String {
         let mut spellings: Vec<Bytes> = Vec::new();
         for secret in self
@@ -169,8 +167,7 @@ impl CredUrl {
             encoded.truncate(len);
             spellings.push(encoded);
         }
-        // Longest first, then lexicographically so equal-length duplicate aliases sort adjacent
-        // and collapse under deduplication.
+        // Longest first, then lexicographically so equal-length duplicate aliases collapse on dedup.
         spellings.sort_by(|a, b| {
             b.len()
                 .cmp(&a.len())
@@ -188,16 +185,12 @@ impl CredUrl {
     }
 }
 
-/// Marker substituted for each covered run of secret spellings.
 const REDACTED: &str = "<redacted>";
 
-/// Maximum bytes emitted by [`CredUrl::redact_echo`] / [`redact_covered`], bounding memory growth
-/// when a short secret repeats across a large message.
+// Bounds memory growth when a short secret repeats across a large message.
 const MAX_REDACT_BYTES: usize = 64 * 1024;
 
-/// Match every UTF-8 spelling against the original `text` using linear standard string search,
-/// keep the coverage mask and intermediate output in wiping custody, and emit one [`REDACTED`]
-/// marker for each contiguous covered run without re-scanning emitted markers.
+// Marks all spelling spans in a wiping mask so emitted `<redacted>` markers are never re-scanned.
 fn redact_covered(text: &str, spellings: &[Bytes]) -> String {
     let mut covered = SecureVec::zeroed(text.len());
     for spelling in spellings {

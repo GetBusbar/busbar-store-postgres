@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE STORE'S ONE CONNECTION, over the host's Need steps (IF §6.1): OPEN, STARTTLS, WRITE, READ, CLOSE.
-//! The store opens no socket of its own. Core owns the socket, its pool and its TLS; this module owns what
-//! the server tied to that socket: the prepared statements (named `s<n>`, kept per pooled connection in a
-//! bounded per-instance LRU keyed by the pooled-connection id, IF §6.1 rules (a)-(e), C-POOL-STATE).
+//! Host-mediated connection wrapper (`OPEN`, `STARTTLS`, `WRITE`, `READ`, `CLOSE`) and a bounded
+//! per-instance LRU tracking prepared statements per pooled connection ID.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -12,40 +10,27 @@ use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::conn::{Conn, Tls};
 use busbar_plugin_sdk::typed::{egress, Ctx, NeedErr, TrustHandle};
 
-/// The most pooled connections whose statement state the instance remembers: the template default
-/// (IF §6.1 rule (e)); past it the least recently kept goes, and its server session is reset before reuse.
+// Max pooled connections whose statement state is tracked; evicted sessions reset before reuse.
 pub(crate) const KEPT_SESSIONS: usize = 64;
 
-/// How much one READ asks for.
 const READ_MAX: u32 = 32 * 1024;
 
-/// How a connection is dialled: plaintext now with an in-band upgrade after the server's `S` (every
-/// `sslmode` that asks for TLS), or plaintext for good (`sslmode=disable`, a `unix:` path), which core's
-/// transport policy judges (TRANSPORT-SECURITY-POLICY, rule 14), not this store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dial {
-    /// OPEN with `TLS_INBAND`: this store sends the SSLRequest and then STARTTLS.
     Inband,
-    /// OPEN with `TLS_NONE`.
     Plain,
 }
 
-/// One host connection and what is read from it.
 pub(crate) struct Wire {
     cx: Ctx<'static>,
     conn: Option<Conn>,
-    /// The pooled-connection id (OPEN's data1): the key of this session's kept state.
     pooled: u64,
-    /// OPEN handed back a pooled connection.
     reused: bool,
-    /// OPEN handed back a pooled connection whose in-band TLS already completed.
     tls_done: bool,
-    /// What the last READ appended: the client moves it out.
     input: SecureVec,
 }
 
 impl Wire {
-    /// OPEN `dest` (`host:port` or `unix:/path`) for the server named `sni`.
     pub(crate) async fn open(
         cx: Ctx<'static>,
         dest: &str,
@@ -86,7 +71,6 @@ impl Wire {
         self.tls_done
     }
 
-    /// STARTTLS after the server's `S`: verified, always, against the host's trust store.
     pub(crate) async fn upgrade_secure(&mut self, sni: &str) -> Result<(), NeedErr> {
         let conn = self.conn.as_ref().ok_or(NeedErr::Closed)?;
         self.cx
@@ -106,7 +90,7 @@ impl Wire {
         self.cx.write(conn, bytes).await
     }
 
-    /// Read at least one byte into the input buffer, or answer 0 at the peer's EOF.
+    // Reads at least one byte into `input`, or returns 0 on EOF.
     pub(crate) async fn fill(&mut self) -> Result<usize, NeedErr> {
         let conn = self.conn.as_ref().ok_or(NeedErr::Closed)?;
         let before = self.input.len();
@@ -117,12 +101,10 @@ impl Wire {
         Ok(self.input.len() - before)
     }
 
-    /// The bytes the last [`Wire::fill`] read, for the caller to take.
     pub(crate) fn input(&mut self, take: impl FnOnce(&mut SecureVec)) {
         take(&mut self.input);
     }
 
-    /// CLOSE: pooled when `reusable` (the session is idle and whole), else dropped. Never fails.
     pub(crate) async fn close(&mut self, reusable: bool) {
         if let Some(conn) = self.conn.take() {
             let _ = self.cx.close(conn, reusable).await;
@@ -130,7 +112,6 @@ impl Wire {
     }
 }
 
-/// What the server tied to one pooled connection, by the statement cache (`pgwire::Statements`).
 pub(crate) struct Registry<S> {
     kept: Mutex<Kept<S>>,
 }
@@ -152,13 +133,12 @@ impl<S> Default for Registry<S> {
 }
 
 impl<S> Registry<S> {
-    /// The state kept for pooled connection `id`, taken out (a connection is held by one chain at a time).
     pub(crate) fn take(&self, id: u64) -> Option<S> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         kept.by_conn.remove(&id).map(|(state, _)| state)
     }
 
-    /// Put `state` back just before CLOSE(REUSABLE); past [`KEPT_SESSIONS`] the least recently kept goes.
+    // Stores state before reusable close, evicting the oldest entry past `KEPT_SESSIONS`.
     pub(crate) fn keep(&self, id: u64, state: S) {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         kept.tick += 1;
@@ -186,7 +166,6 @@ impl<S> Registry<S> {
     }
 }
 
-/// A Need failure as the text a connect failure keeps: fixed words, never the peer's.
 pub(crate) fn why(e: NeedErr) -> &'static str {
     match e {
         NeedErr::Denied => "the connection was refused by busbar's egress or transport policy",

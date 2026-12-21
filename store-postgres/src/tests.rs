@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
-//! Shared connector and configuration assertions; the primitive invariants (requests' lock sets, time
-//! guards and slot columns included) live in `native_tests`.
 use super::*;
 
 mod sslmode_promised;
 
-/// A clearly synthetic password generated at test time, so no credential-shaped literal sits in
-/// source: `test-only-<tag>-<random hex>`.
+// Generated at runtime so no credential-shaped literal appears in source.
 fn test_secret(tag: &str) -> String {
     use std::hash::BuildHasher;
     let hex = std::collections::hash_map::RandomState::new().hash_one(tag);
     format!("test-only-{tag}-{hex:016x}")
 }
 
-/// Constructors capture passwords once, and the only remaining error-redaction path uses the captured spellings.
 #[test]
 fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
     let s = test_secret("dsn");
@@ -104,8 +100,6 @@ fn server_diagnostics_escape_controls_and_bound_output() {
     assert!(rendered.len() < 4200);
 }
 
-/// What `check` declares for a DSN: each host's dest and TLS mode exactly as the OPEN will state them
-/// (`door::check` loops these same pairs; TRANSPORT-SECURITY-POLICY §5 postgres row).
 fn declared_endpoints(dsn: &str) -> Vec<(String, u32)> {
     let store = ConnectionSettings::new(dsn).unwrap_or_else(|e| panic!("{dsn}: {e}"));
     store
@@ -117,10 +111,6 @@ fn declared_endpoints(dsn: &str) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// Policy §5 and §8 postgres P arm: the sslmode to ENDPOINT table. `require`, `verify-ca`, `verify-full` and
-/// an ABSENT sslmode declare TLS_INBAND for every host, loopback included; `sslmode=disable` declares TLS_NONE;
-/// a socket directory declares a `unix:` dest with TLS_NONE whatever the sslmode says (core refuses it
-/// without `accept: plaintext`: there is no unix exemption).
 #[test]
 fn check_declares_the_sslmode_endpoint_table() {
     use busbar_plugin_sdk::need::need_flag::{TLS_INBAND, TLS_NONE};
@@ -145,7 +135,6 @@ fn check_declares_the_sslmode_endpoint_table() {
         declared_endpoints("postgres://u@db.internal:5432/d?sslmode=disable"),
         [("db.internal:5432".to_string(), TLS_NONE)]
     );
-    // Every host of a list is declared, each with the one sslmode's mode.
     assert_eq!(
         declared_endpoints("host=a.internal,127.0.0.1 port=5432,6000 user=u"),
         [
@@ -165,9 +154,6 @@ fn check_declares_the_sslmode_endpoint_table() {
     }
 }
 
-/// Policy §5 and §8 postgres P arm, through the settings bag `check` and `open` both parse: `prefer` and
-/// `allow` are refused with the BUSBAR-3142 text before any dial, so `check` never declares an endpoint
-/// for them.
 #[test]
 fn a_bag_with_an_opportunistic_sslmode_is_refused_before_any_endpoint() {
     for mode in ["prefer", "allow"] {
@@ -184,8 +170,6 @@ fn a_bag_with_an_opportunistic_sslmode_is_refused_before_any_endpoint() {
     }
 }
 
-/// A dropped settings key is the bag's own text, JSON escapes decoded: its report line escapes control
-/// characters, so a key cannot write terminal escapes or a forged line into the operator's log.
 #[test]
 fn a_dropped_settings_key_is_reported_with_its_control_characters_escaped() {
     let parsed = settings::parse(br#"{"url":"host=db user=u","k\u001b[2J\nforged":1}"#)

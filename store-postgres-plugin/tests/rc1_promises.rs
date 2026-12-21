@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The rc1 promise suite's Postgres store promises (busbar 1.6.0 CHANGELOG, owner ruling S4 and PG-TEXT), against the
-//! store's linked image driven through its real `open` entry, as core drives it: every NEED step the open makes is
-//! answered by an in-process Postgres server (the frontend/backend protocol v3, scripted per case) behind core's
-//! connection Needs (OPEN, WRITE, READ, CLOSE). Each case reads every message the store sent and the open's answer.
-//!
-//! - PROM-d79c6f1e66f665d1: the default permits SCRAM-SHA-256 or a server requiring no password; weaker methods require
-//!   an explicit URL selection.
-//! - PROM-d38df7a321288ad8 (gate and migration clauses): with no `require_auth` the store answers only SCRAM-SHA-256 or
-//!   a server that asks for no password; cleartext and MD5 get nothing; `require_auth=md5` / `password` / a list opens.
-//! - PROM-69d1a5c0d1581fe3 and PROM-202c1f3b029b1fe9 (the Postgres clause, server errors in the open's data step): the
-//!   open's answer names the server's SQLSTATE and message.
+//! Auth policy, SCRAM mutual auth, startup naming, and server error tests driven through `open`
+//! over an in-process PostgreSQL wire protocol v3 server.
 
 use busbar_plugin_sdk::ffi::host::{OpenAnswer, Resumed};
 use busbar_plugin_sdk::ffi::image::Admitted;
@@ -27,28 +18,16 @@ mod common;
 #[path = "common/det.rs"]
 mod det;
 
-/// The test role's password, as the URL spells it.
 const PASSWORD: &str = "rc1-Zq9-secret";
 
-/// How the scripted server asks the store to authenticate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Auth {
-    /// `trust`: AuthenticationOk at once.
     Trust,
-    /// AuthenticationCleartextPassword.
     Cleartext,
-    /// AuthenticationMD5Password.
     Md5,
-    /// AuthenticationSASL offering SCRAM-SHA-256.
     Scram,
-    /// SCRAM-SHA-256 that admits the role: SASLFinal with the server signature a server knowing [`PASSWORD`]
-    /// sends, then AuthenticationOk.
     ScramProven,
-    /// SCRAM-SHA-256 from an endpoint that does not know [`PASSWORD`]: SASLFinal with a well-formed 44-character
-    /// `v=` one bit off the right signature, then AuthenticationOk.
     ScramForged,
-    /// AuthenticationCleartextPassword, then, after the password message, a second challenge with this
-    /// request code (3 cleartext, 5 MD5, 10 SASL).
     Again(i32),
 }
 
@@ -58,25 +37,16 @@ impl Auth {
     }
 }
 
-/// One Postgres server behind core's connection Needs. It answers the startup with its `Auth` request, a password
-/// message with a 28P01 refusal (SCRAM: the first with its server-first, the second with the refusal, or with
-/// SASLFinal for `ScramProven` and `ScramForged`), and every statement after authentication with a 42501 error and
-/// ReadyForQuery. It keeps every message the store sent.
 struct Server {
     auth: Auth,
-    /// SCRAM: `client-first-bare,server-first`, the head of the AuthMessage the server signs.
     scram_head: String,
     inbox: Vec<u8>,
     started: bool,
-    /// Every typed message the store sent after its startup message: (type byte, body).
     sent: Vec<(u8, Vec<u8>)>,
-    /// Every byte the store wrote, startup included.
     written: Vec<u8>,
-    /// Server bytes not yet read by the store.
     pending: Vec<u8>,
 }
 
-/// The server's message for a statement after authentication.
 const DATA_STEP_ERROR: (&str, &str) = (
     "42501",
     "permission denied for schema busbar_persistence_v4",
@@ -111,7 +81,6 @@ fn error_response(out: &mut Vec<u8>, severity: &str, code: &str, text: &str) {
     message(out, b'E', &body);
 }
 
-/// The second challenge an [`Auth::Again`] server sends after the password message.
 fn second_challenge(out: &mut Vec<u8>, auth: Auth) {
     match auth {
         Auth::Again(5) => auth_request(out, 5, &[0x01, 0x02, 0x03, 0x04]),
@@ -125,7 +94,6 @@ fn ready_for_query(out: &mut Vec<u8>) {
     message(out, b'Z', b"I");
 }
 
-/// Standard base64 with padding (RFC 4648 §4).
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -147,9 +115,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// The SCRAM-SHA-256 ServerSignature a server that knows [`PASSWORD`] computes over `auth_message`, under the
-/// deterministic host's crypto: SaltedPassword from the scripted server-first's salt (`s=QUJD`, the bytes `ABC`),
-/// ServerKey = HMAC(SaltedPassword, "Server Key"), ServerSignature = HMAC(ServerKey, AuthMessage) (RFC 5802 §3).
+// RFC 5802 §3 ServerSignature using the deterministic host crypto and salt `QUJD` (`ABC`).
 fn server_signature(auth_message: &[u8]) -> [u8; 32] {
     use busbar_plugin_sdk::host::alg;
 
@@ -180,7 +146,6 @@ impl Server {
         }
     }
 
-    /// The bodies of the password messages (`p`: password, MD5, SASL initial and SASL response) the store sent.
     fn password_messages(&self) -> Vec<&[u8]> {
         self.sent
             .iter()
@@ -250,7 +215,6 @@ impl Server {
         let out = &mut self.pending;
         match tag {
             b'p' if first_sasl => {
-                // SASLInitialResponse: the mechanism, NUL, the i32 length, then `n,,n=,r=<client nonce>`.
                 let body = &self.sent[self.sent.len() - 1].1;
                 let data = body
                     .iter()
@@ -265,7 +229,6 @@ impl Server {
                 self.scram_head = format!("{bare},{server_first}");
             }
             b'p' if matches!(self.auth, Auth::ScramProven | Auth::ScramForged) => {
-                // SASLResponse: `c=biws,r=<nonce>,p=<proof>`; the AuthMessage ends with it, less its proof.
                 let body = String::from_utf8_lossy(&self.sent[self.sent.len() - 1].1).into_owned();
                 let without_proof = body
                     .split_once(",p=")
@@ -296,9 +259,6 @@ impl Server {
         }
     }
 
-    /// Core's results for one NEED answer: one NEED_RES per NEED record, in order (every field native-endian, each
-    /// record padded to 8). OPEN: a fresh connection (id 1, pooled id 7); WRITE: taken whole; READ: what the server
-    /// has written, else EOF; CLOSE: done.
     fn answer(&mut self, need: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for rec in Records::new(need).map(|rec| rec.expect("a framed NEED answer")) {
@@ -329,7 +289,6 @@ impl Server {
     }
 }
 
-/// The store's `open` with `url`, every NEED step answered by `server`: the open's final status and answer.
 fn open(url: &str, server: &mut Server) -> (Status, Vec<u8>) {
     det::reset();
     let settings = format!(r#"{{"url":"{url}"}}"#).into_bytes();
@@ -376,9 +335,6 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// PROM-d79c6f1e66f665d1 and PROM-d38df7a321288ad8: with no `require_auth`, a server that asks for SCRAM-SHA-256 is
-/// answered: the store sends the SASL initial response naming SCRAM-SHA-256 with its client-first message, then its
-/// client-final message with the proof (the server then refuses the role; nothing here depends on that).
 #[test]
 fn promise_pg_default_auth_scram_sha_256_is_answered() {
     let mut server = Server::new(Auth::Scram);
@@ -404,9 +360,6 @@ fn promise_pg_default_auth_scram_sha_256_is_answered() {
     assert_ne!(status.0, Status::OK.0, "the server refused the role");
 }
 
-/// PROM-d79c6f1e66f665d1 and PROM-d38df7a321288ad8: with no `require_auth`, a server that requires no password
-/// (AuthenticationOk at once) is admitted: the store sends no password message and goes on to run the open's data
-/// step on the connection (its first statement's Parse).
 #[test]
 fn promise_pg_default_auth_a_server_requiring_no_password_is_admitted() {
     let mut server = Server::new(Auth::Trust);
@@ -423,9 +376,6 @@ fn promise_pg_default_auth_a_server_requiring_no_password_is_admitted() {
     );
 }
 
-/// PROM-d79c6f1e66f665d1 and PROM-d38df7a321288ad8: with no `require_auth`, a server that asks for the password in
-/// clear or for MD5 gets nothing: no password message of any kind is sent, the password never crosses, no statement
-/// runs, and the open does not succeed.
 #[test]
 fn promise_pg_default_auth_cleartext_and_md5_get_nothing() {
     for auth in [Auth::Cleartext, Auth::Md5] {
@@ -448,8 +398,6 @@ fn promise_pg_default_auth_cleartext_and_md5_get_nothing() {
     }
 }
 
-/// PROM-d79c6f1e66f665d1 and PROM-d38df7a321288ad8 (migration): MD5 is answered only when the URL selects it with
-/// libpq's `require_auth`, alone or in a list: the store sends the MD5 password message (`md5` and 32 hex digits).
 #[test]
 fn promise_pg_explicit_require_auth_md5_is_answered_when_the_url_selects_it() {
     for methods in ["md5", "md5,scram-sha-256"] {
@@ -476,8 +424,6 @@ fn promise_pg_explicit_require_auth_md5_is_answered_when_the_url_selects_it() {
     }
 }
 
-/// PROM-d79c6f1e66f665d1 and PROM-d38df7a321288ad8 (migration): the password in clear is sent only when the URL selects
-/// it with `require_auth=password`: the store answers the cleartext request with the password and its NUL.
 #[test]
 fn promise_pg_explicit_require_auth_cleartext_is_answered_when_the_url_selects_it() {
     let mut server = Server::new(Auth::Cleartext);
@@ -487,8 +433,6 @@ fn promise_pg_explicit_require_auth_cleartext_is_answered_when_the_url_selects_i
     assert_eq!(server.password_messages(), [expected.as_slice()]);
 }
 
-/// PROM-69d1a5c0d1581fe3 and PROM-202c1f3b029b1fe9 (Postgres clause, data step arm): a server error while the open
-/// runs its data step is reported with the server's SQLSTATE and message, not as a bare "db error".
 #[test]
 fn promise_pg_open_failure_a_server_error_names_its_sqlstate_and_message() {
     let mut server = Server::new(Auth::Trust);
@@ -511,9 +455,6 @@ fn promise_pg_open_failure_a_server_error_names_its_sqlstate_and_message() {
     assert!(!contains(&answer, b"db error"), "not a bare db error");
 }
 
-/// SCRAM mutual authentication (RFC 5802 §3, the store's `ScramLink::verify`): a server whose SASLFinal carries the
-/// right ServerSignature is admitted, and the open goes on to run its data step on the connection (the scripted
-/// 42501 then ends it). This is the control for the forged case below: the same exchange, one bit apart.
 #[test]
 fn scram_a_server_proving_the_password_is_admitted() {
     let mut server = Server::new(Auth::ScramProven);
@@ -535,9 +476,6 @@ fn scram_a_server_proving_the_password_is_admitted() {
     );
 }
 
-/// SCRAM mutual authentication: an endpoint that does not know the password sends a well-formed 44-character `v=`
-/// that is not the ServerSignature, then AuthenticationOk. The store refuses it ("SCRAM verification error"): the
-/// open fails before any statement runs, so an impersonating server is never treated as authenticated.
 #[test]
 fn scram_a_forged_server_signature_is_refused_before_any_statement() {
     let mut server = Server::new(Auth::ScramForged);
@@ -560,9 +498,6 @@ fn scram_a_forged_server_signature_is_refused_before_any_statement() {
     );
 }
 
-/// `require_auth` is a floor the server cannot step under: a url that demands SCRAM-SHA-256 refuses a server that
-/// answers the startup with AuthenticationOk at once (the same server the default admits, above), before any
-/// statement runs, so an endpoint that skips the credential check is never treated as authenticated.
 #[test]
 fn require_auth_refuses_a_server_that_asks_for_no_password_when_the_url_demands_one() {
     let mut server = Server::new(Auth::Trust);
@@ -575,8 +510,6 @@ fn require_auth_refuses_a_server_that_asks_for_no_password_when_the_url_demands_
     assert_ne!(status.0, Status::OK.0, "the open does not succeed");
 }
 
-/// `require_auth=md5` refuses a server that asks for SCRAM-SHA-256: the url allows only MD5, so the store sends
-/// no SASL message at all and runs no statement.
 #[test]
 fn require_auth_md5_refuses_a_server_that_asks_for_scram() {
     let mut server = Server::new(Auth::Scram);
@@ -590,8 +523,6 @@ fn require_auth_md5_refuses_a_server_that_asks_for_scram() {
     assert_ne!(status.0, Status::OK.0, "the open does not succeed");
 }
 
-/// A server that answers the password with a second challenge (cleartext, MD5 or SASL) is refused: the store
-/// answers one challenge only, sends no second password message and runs no statement.
 #[test]
 fn a_second_authentication_challenge_is_refused() {
     for code in [3, 5, 10] {
@@ -611,8 +542,6 @@ fn a_second_authentication_challenge_is_refused() {
     }
 }
 
-/// Every 1.6 connection names itself `busbar-1.6` first in its startup message, a url's own `application_name`
-/// after it, so the 1.5.5 data step's live-writer check recognizes a peer whatever its url calls it.
 #[test]
 fn every_connection_names_itself_busbar_1_6_first() {
     let mut server = Server::new(Auth::Trust);

@@ -9,8 +9,7 @@ use std::ops::Deref;
 use super::backend::Message;
 use bytes::Bytes;
 
-/// Wipe bytes this buffer still owns: one fill (a memset, not a byte-by-byte volatile loop), kept
-/// observable so the optimiser cannot drop it as a dead store, as the wiping secure types do.
+// Zero via memset and prevent dead-store elimination.
 fn wipe(bytes: &mut [u8]) {
     bytes.fill(0);
     std::hint::black_box(&*bytes);
@@ -32,7 +31,6 @@ impl Allocation {
         }
     }
 
-    /// Tests log each erasure: how long the allocation was, and that it ended all zero.
     #[cfg(test)]
     fn log_erasure(&self) {
         if let Some(log) = &self.erasures {
@@ -96,21 +94,17 @@ impl ReceiveBuffer {
                 .checked_add(input.len())
                 .expect("receive buffer length");
             if needed <= capacity && live <= capacity / 2 {
-                // Compact in place: move the live tail to the front, then erase every byte past
-                // it (the consumed prefix was erased by `consume`; the vacated tail still holds
-                // a copy of moved bytes) before shortening, so spare capacity holds no plaintext.
+                // Compact in place and wipe the vacated tail before truncating so spare capacity stays clean.
                 let (start, len) = (self.start, self.allocation.bytes.len());
                 self.allocation.bytes.copy_within(start..len, 0);
                 wipe(&mut self.allocation.bytes[live..len]);
                 self.allocation.bytes.truncate(live);
                 self.start = 0;
             } else {
-                // Size from the live bytes, not the old capacity: the consumed prefix is dropped
-                // here, so doubling the old capacity would grow with total traffic.
+                // Size from live bytes (not old capacity) so consumed prefixes do not cause unbounded growth.
                 let mut next = self.allocation.replacement(needed.saturating_mul(2));
                 next.bytes.extend_from_slice(self);
-                // Replacing the owner erases the complete previous initialized
-                // allocation before releasing it, including its consumed prefix.
+                // Dropping the replaced allocation wipes the entire prior buffer.
                 self.allocation = next;
                 self.start = 0;
             }
@@ -171,8 +165,7 @@ impl ReceiveBuffer {
             return Ok(None);
         }
         if let Some(fixed) = fixed(&self[..length]) {
-            // The same bytes, parsed from a static copy: no allocation is handed out, and the
-            // received bytes are erased here as a frame's owner would erase them.
+            // Parse from static copy after wiping the received bytes to avoid per-frame allocation.
             self.consume(length);
             return parse_frame(Bytes::from_static(fixed)).map(Some);
         }
@@ -180,9 +173,7 @@ impl ReceiveBuffer {
     }
 }
 
-/// Whole frames that carry nothing secret and recur on every statement (completions, the
-/// common command tags, `ReadyForQuery`): parsed from these static copies instead of an owned
-/// allocation each.
+// Non-secret recurring control frames served from static slices instead of heap allocations.
 const FIXED: [&[u8]; 18] = [
     b"1\0\0\0\x04",
     b"2\0\0\0\x04",
@@ -204,7 +195,6 @@ const FIXED: [&[u8]; 18] = [
     b"C\0\0\0\x0dROLLBACK\0",
 ];
 
-/// The static copy of `frame`, when it is one of [`FIXED`].
 fn fixed(frame: &[u8]) -> Option<&'static [u8]> {
     if frame.len() > 16 || !matches!(frame[0], b'1' | b'2' | b'3' | b'n' | b'I' | b'Z' | b'C') {
         return None;

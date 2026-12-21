@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
-//! The settings bag: `{"url": "<libpq connection string>"}`. Core hands the store the resolved text (the
-//! `url` position is a `D_REF_PATH`, so a secret reference stands there and the store sees its value); the
-//! store parses it once, at `open` and `check`. A busbar 1.5.5 bag carries no other key the store read, so any
-//! other key is dropped, reported, and the canonical bag is stated back (round 31, the bag rule).
+//! Settings bag parser (`{"url": "<libpq DSN>"}`).
+//! Unknown keys are dropped and reported, emitting a canonical `{"url": ...}` bag when rewritten.
 
 use crate::secure::{SecureString, SecureVec};
 use crate::ConnectionSettings;
@@ -15,12 +13,9 @@ pub(crate) mod dsn;
 
 const BAD: &str = "invalid postgres plugin config";
 
-/// A parsed bag.
 pub(crate) struct Parsed {
     pub(crate) store: ConnectionSettings,
-    /// The keys the bag carried that no 1.6.0 store reads: each reported once, then gone.
     pub(crate) dropped: Vec<String>,
-    /// The canonical bag, when the bag held anything but `url`; `None` = it was canonical already.
     pub(crate) canonical: Option<SecureVec>,
 }
 
@@ -31,12 +26,10 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
     } else {
         bag
     };
-    // The borrowed reader applies no depth guard, so a bag nested past the limit is refused before it is read.
+    // Borrowed JSON reader has no depth limit; enforce `MAX_JSON_DEPTH` up front.
     if jsonf::exceeds_max_depth(bag, jsonf::MAX_JSON_DEPTH) {
         return Err(format!("{BAD}: settings: the bag is not valid JSON"));
     }
-    // Replacing a duplicate URL or returning an error drops its wiping owner.
-    // The reader borrows every string token from `bag`; only a key with escapes is decoded, into `scratch`.
     let mut scratch = SecureVec::zeroed(bag.len());
     let map: BTreeMap<String, BagValue> = jsonf::from_slice_borrowed(bag, &mut scratch[..])
         .map_err(|_| {
@@ -67,7 +60,6 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         None
     } else {
         let mut out = SecureVec::new();
-        // Borrow the original spelling (including whitespace); never clone a JSON value.
         out.extend_from_slice(br#"{"url":"#);
         write_json_string(&mut out, url);
         out.extend_from_slice(b"}");
@@ -82,8 +74,7 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
     })
 }
 
-/// The url text as parsed: a URI trimmed, a keyword DSN only at its start, since its trailing
-/// whitespace may be escaped (`dbname=team\ `) and unescaped whitespace is skipped anyway.
+// Trim both ends for URIs, but only leading space for keyword DSNs so escaped trailing spaces stay intact.
 fn dsn_text(text: &str) -> &str {
     let text = text.trim_start();
     if text.starts_with("postgres://") || text.starts_with("postgresql://") {
@@ -93,7 +84,6 @@ fn dsn_text(text: &str) -> &str {
     }
 }
 
-/// Whether `bag` is one valid JSON value of any kind (read, never decoded).
 fn is_json_value(bag: &[u8]) -> bool {
     if jsonf::exceeds_max_depth(bag, jsonf::MAX_JSON_DEPTH) {
         return false;
@@ -102,7 +92,6 @@ fn is_json_value(bag: &[u8]) -> bool {
     jsonf::from_slice_borrowed::<BagValue>(bag, &mut scratch[..]).is_ok()
 }
 
-// Non-string values need only be validated and classified, never retained.
 enum BagValue {
     Null,
     Text(SecureString),
@@ -121,13 +110,11 @@ impl<'de> Deserialize<'de> for BagValue {
         if raw == "null" {
             return Ok(BagValue::Null);
         }
-        // Nested content was validated by the borrowed reader (never decoded).
         Ok(BagValue::Other)
     }
 }
 
-/// Append `text` as a JSON string, escaped as serde_json wrote it (`"` `\` and the control characters, nothing
-/// else), straight into the wiping owner: a general writer would stage the DSN in a plain buffer.
+// Encodes directly into a wiping buffer so the DSN never touches a plain staging buffer.
 fn write_json_string(out: &mut SecureVec, text: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.extend_from_slice(b"\"");
@@ -150,9 +137,7 @@ fn write_json_string(out: &mut SecureVec, text: &str) {
     out.extend_from_slice(b"\"");
 }
 
-/// The raw token is borrowed and validated. Decode into the wiping owner directly so a general reader's
-/// escape scratch never contains a decoded DSN. The token's UTF-8, quoting and escape
-/// syntax have been validated; surrogate pairs still require validation as Unicode scalar values.
+// Decodes a validated raw JSON string directly into a wiping buffer, checking UTF-16 surrogate pairs.
 fn secure_json_string(mut raw: &str) -> Option<SecureString> {
     let mut out = SecureString::with_capacity(raw.len());
     while let Some((literal, escape)) = raw.split_once('\\') {
@@ -204,7 +189,6 @@ mod custody_tests {
     fn canonical_custody_preserves_original_url_and_duplicate_last_wins() {
         let parsed = parse(br#"{"url":"host=old user=u password=first","z":1,"url":"  host=db user=u password='last'  ","a":false,"z":2}"#).unwrap();
         assert_eq!(parsed.dropped, ["a", "z"]);
-        // This assertion also compiles against the former ordinary Vec owner.
         let canonical = parsed.canonical.unwrap();
         assert_eq!(
             std::any::type_name_of_val(&canonical),
@@ -230,8 +214,6 @@ mod custody_tests {
         assert!(parse(br#"{"url":"host=db user=u password=benign","x":"#).is_err());
     }
 
-    /// A keyword url's escaped trailing space is part of its last value, as libpq reads it; a URI
-    /// and leading whitespace are still trimmed.
     #[test]
     fn an_escaped_trailing_space_in_a_keyword_url_is_kept() {
         let parsed =

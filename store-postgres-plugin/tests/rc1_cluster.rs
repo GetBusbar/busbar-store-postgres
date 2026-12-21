@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! PLG-WEB-postgres (forge.example plugins, Postgres): "Shared, durable, multi-node." Live against the CI PostgreSQL
-//! service (`BUSBAR_TEST_POSTGRES_URL`, which the `ci-postgres` job exports): each node is its own instance of the
-//! store's linked image, opened and called through its real entries (`open`, `info`, `read`, `commit`) as core drives
-//! them, every NEED step the store makes (OPEN, WRITE, READ, CLOSE) answered over a real TCP connection to that one
-//! server. The host's crypto (SCRAM-SHA-256 sign-in and the commit fingerprint) is SHA-256, HMAC-SHA-256 and
-//! PBKDF2-HMAC-SHA256 written out below and checked against their published vectors: the crypto seam keeps every
-//! hash crate out of this repository's lock (`crypto_seam.rs`).
-//!
-//! Two nodes open the same database and the same dataset; each reads what the other committed. A node that read a
-//! shared counter and then lost the race to the other node's write loses its conditional update
-//! (CONDITION_CONFLICT) and both nodes read the winner's value. Once both nodes are gone, a node opened later on the
-//! same database opens the same dataset and reads every record.
-//!
-//! The url gets `sslmode=disable`: the service the job starts serves plain TCP on loopback (TLS against the same
-//! service is the conformance leg's, testing/conformance/cases.toml). With the url unset the case skips locally and
-//! fails when `CI` is set.
+//! Live multi-node durability test against `BUSBAR_TEST_POSTGRES_URL` over real TCP.
+//! Skips locally when unset; fails when `CI` is set.
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
@@ -35,10 +21,9 @@ use common::{cross, need_res};
 
 mod common;
 
-/// The most NEED steps one entry may take before the case calls it stuck.
 const MAX_STEPS: usize = 100_000;
 
-/// SHA-256, HMAC-SHA-256 and PBKDF2-HMAC-SHA256 (FIPS 180-4, RFC 2104, RFC 8018), for the live host below.
+// In-tree SHA-256/HMAC-SHA-256/PBKDF2 (FIPS 180-4, RFC 2104, RFC 8018) so the lock stays hash-crate-free.
 mod digest {
     const K: [u32; 64] = [
         0x428a_2f98,
@@ -107,7 +92,6 @@ mod digest {
         0xc671_78f2,
     ];
 
-    /// SHA-256 of `parts`, in order.
     pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
         let mut msg = parts.concat();
         let bits = (msg.len() as u64).wrapping_mul(8);
@@ -171,7 +155,6 @@ mod digest {
         out
     }
 
-    /// HMAC-SHA-256 with `key` over `parts`, in order.
     pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         let mut block = [0u8; 64];
         if key.len() > 64 {
@@ -187,7 +170,6 @@ mod digest {
         sha256(&[&opad, &inner])
     }
 
-    /// PBKDF2-HMAC-SHA256's first 32-byte block (the length SCRAM-SHA-256 derives).
     pub(super) fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
         let mut u = hmac(password, &[salt, &1u32.to_be_bytes()]);
         let mut out = u;
@@ -201,8 +183,6 @@ mod digest {
     }
 }
 
-/// The live host: the wall clock, a monotonic clock, random bytes, and the digests above for every digest, MAC and
-/// key derivation the store asks for (any other algorithm is UNAVAILABLE).
 mod live {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -214,15 +194,13 @@ mod live {
 
     use super::digest;
 
-    /// `crypto_status::UNAVAILABLE`: the backend has no such algorithm.
     const UNAVAILABLE: u32 = 3;
 
     static DRAWS: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<Instant> = OnceLock::new();
-    /// Derived SCRAM keys by (password, salt, iterations): every op's connection signs in again.
+    // Cache PBKDF2 across reconnects since every op opens a fresh connection.
     static DERIVED: Mutex<Vec<Derived>> = Mutex::new(Vec::new());
 
-    /// One derived key: (password, salt, iterations) and the key.
     type Derived = ((Vec<u8>, Vec<u8>, u64), [u8; 32]);
 
     fn wall_ns() -> u64 {
@@ -311,9 +289,6 @@ mod live {
     );
 }
 
-/// Core's connection NEEDs over real TCP: OPEN dials the destination the store names (a fresh connection, never a
-/// pooled one: each gets its own pooled-connection id), WRITE writes it whole, READ answers at least one byte the
-/// server sent (or EOF), CLOSE drops the connection.
 #[derive(Default)]
 struct Net {
     conns: HashMap<u64, TcpStream>,
@@ -327,7 +302,6 @@ impl Net {
             .unwrap_or_else(|| panic!("the store used connection {id}, which is not open"))
     }
 
-    /// Core's results for one NEED answer: one NEED_RES per NEED record, in order.
     fn answer(&mut self, need: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for rec in Records::new(need).map(|rec| rec.expect("a framed NEED answer")) {
@@ -378,7 +352,6 @@ impl Net {
     }
 }
 
-/// A method's entry index (its slot), as core's guard records it.
 fn method(slot: usize) -> u8 {
     u8::try_from(slot).expect("a method slot below 56")
 }
@@ -387,13 +360,11 @@ fn text(answer: &[u8]) -> String {
     String::from_utf8_lossy(answer).into_owned()
 }
 
-/// One node: its own store instance and the facts its `info` answered.
 struct Node {
     inst: Instance<kind::Marker>,
     info: kind::InfoRec,
 }
 
-/// A node starts: the store's `open` with `settings`, every NEED step served over `net`, then `info`.
 fn node(settings: &[u8], net: &mut Net) -> Node {
     let h: &'static Host = &live::HOST;
     let image = Admitted::linked(&busbar_store_postgres::PLUGIN).expect("a linked image");
@@ -457,7 +428,6 @@ enum Op {
 }
 
 impl Node {
-    /// One async method of this node on `request`, every NEED step served over `net`: its final answer.
     fn call(&self, net: &mut Net, op: Op, request: &[u8]) -> Vec<u8> {
         let slot = match op {
             Op::Read => kind::slot::read,
@@ -510,7 +480,6 @@ impl Node {
         answer
     }
 
-    /// The value this node reads at (`namespace`, `key`), or `None`.
     fn read(&self, net: &mut Net, namespace: [u8; 16], key: &[u8]) -> Option<Vec<u8>> {
         self.read_many(net, &[(namespace, key)])
             .pop()
@@ -551,7 +520,6 @@ impl Node {
         values
     }
 
-    /// This node commits `cand`: the COMMITTED code.
     fn commit(&self, net: &mut Net, cand: &Cand) -> u32 {
         let request = cand.encode(self.info.dataset);
         let answer = self.call(net, Op::Commit, request.as_bytes());
@@ -571,13 +539,10 @@ const UNGUARDED: kind::TimeGuard = kind::TimeGuard {
     before: 0,
 };
 
-/// One expected-value predicate on `(namespace, key, expected_value_or_absent)`.
 type Predicate = ([u8; 16], Vec<u8>, Option<Vec<u8>>);
 
-/// One cluster write case: `(namespace, key, value, write_on_node_a)`.
 type ClusterRecord<'a> = ([u8; 16], &'a [u8], &'a [u8], bool);
 
-/// A commit candidate: one writer's `seq`-th on slot 0, with its predicates (an expected value, or absent) and puts.
 struct Cand {
     writer: [u8; 16],
     seq: u64,
@@ -606,7 +571,6 @@ impl Cand {
         self
     }
 
-    /// CAND_HEAD, PREDICATE*, MUTATION*, RESULT.
     fn encode(&self, dataset: [u8; 16]) -> Reply {
         let mut operation = [0u8; 16];
         operation[..8].copy_from_slice(&self.seq.to_be_bytes());
@@ -661,7 +625,7 @@ impl Cand {
     }
 }
 
-/// The loopback service only speaks plaintext. Never override an explicit transport choice.
+// Loopback CI Postgres only speaks plaintext; refuse to override explicit transport options.
 fn cluster_url(url: &str) -> Result<String, &'static str> {
     use busbar_plugin_sdk::codec::percent_decode;
 
@@ -710,7 +674,6 @@ fn cluster_url_respects_existing_transport_options() {
     assert!(cluster_url("postgres://db/d?sslmode=disable&sslmode=disable").is_err());
 }
 
-/// The CI service's URL, or `None` locally (CI must provide it: the case never skips there).
 fn server() -> Option<String> {
     match std::env::var("BUSBAR_TEST_POSTGRES_URL") {
         Ok(url) if !url.trim().is_empty() => Some(url),
@@ -725,7 +688,6 @@ fn server() -> Option<String> {
     }
 }
 
-/// A namespace no earlier run wrote: `label` and this run's nonce.
 fn namespace(label: &[u8; 8], nonce: u64) -> [u8; 16] {
     let mut ns = [0u8; 16];
     ns[..8].copy_from_slice(label);
@@ -755,8 +717,7 @@ fn same_facts(a: &kind::InfoRec, b: &kind::InfoRec) -> bool {
     )
 }
 
-/// The host's digests are the published ones: SHA-256 (FIPS 180-2 "abc"), HMAC-SHA-256 (RFC 4231 case 2) and
-/// PBKDF2-HMAC-SHA256 (P = "password", S = "salt", c = 1 and 2, the widely published vectors; openssl kdf agrees).
+// FIPS 180-2, RFC 4231 case 2, and PBKDF2-HMAC-SHA256 standard vectors.
 #[test]
 fn the_live_hosts_digests_are_the_published_vectors() {
     let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -789,9 +750,6 @@ fn the_live_hosts_digests_are_the_published_vectors() {
     );
 }
 
-/// PLG-WEB-postgres: "Shared, durable, multi-node." Two nodes on one Postgres database share one dataset and each
-/// reads what the other committed; a stale node loses its conditional update to the other node's write; a node opened
-/// after both closed reads every record.
 #[test]
 fn promise_postgres_store_is_shared_durable_and_multi_node() {
     let Some(url) = server() else { return };
@@ -809,7 +767,6 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
     let started = Instant::now();
     let mut net = Net::default();
 
-    // Two nodes: two store instances, each with its own connections, opened on one database.
     let a = node(&settings, &mut net);
     let b = node(&settings, &mut net);
     assert!(
@@ -822,7 +779,6 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
         "the store states its commits durable on the server's storage"
     );
 
-    // Each node reads what the other committed.
     let records: [ClusterRecord<'_>; 3] = [
         (keys, b"vk_rc1_cluster", b"a virtual key record", true),
         (
@@ -872,7 +828,6 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
     assert_eq!(values[128].as_deref(), Some(records[2].2));
     assert_eq!(values[129], values[0]);
 
-    // A stale node loses its conditional update. Node a seeds a shared counter at 7; both nodes read 7.
     let counter: &[u8] = b"usage/vk_rc1_cluster/counter";
     let (seven, eight, nine): (&[u8], &[u8], &[u8]) = (b"7", b"8", b"9");
     seq_a += 1;
@@ -888,7 +843,6 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
     );
     assert_eq!(a.read(&mut net, usage, counter).as_deref(), Some(seven));
     assert_eq!(b.read(&mut net, usage, counter).as_deref(), Some(seven));
-    // Node b moves it from 7 to 8.
     seq_b += 1;
     assert_eq!(
         b.commit(
@@ -900,7 +854,6 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
         kind::COMMIT_APPLIED,
         "node b's update on 7 applies"
     );
-    // Node a, still holding 7, tries 7 to 9: it lost the race to node b's write.
     seq_a += 1;
     assert_eq!(
         a.commit(
@@ -923,8 +876,6 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
         "node b reads the winner's value"
     );
 
-    // Durable: both nodes go away; a node that starts after them (a restart, or a new member) opens the same dataset
-    // on the same database and reads every record.
     let facts = a.info;
     drop(a);
     drop(b);

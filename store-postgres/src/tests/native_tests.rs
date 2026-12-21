@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The native layer's host-free pieces (`native.rs`): the metadata the store writes and judges, the answer
-//! records, the failure mapping and the statement parameters. The statements run against a real server in QA.
-
 use super::*;
 
 use busbar_plugin_sdk::types::Status;
@@ -42,7 +39,7 @@ fn a_zero_identity_or_a_damaged_row_is_not_metadata() {
         assert!(metadata::decode(&bad).is_none(), "byte {at}");
     }
     assert!(metadata::decode(&good[..63]).is_none());
-    // An earlier store format decodes (so open can refuse it by name, M4), it is not "damaged".
+    // Older format versions decode so `open` can refuse them by version rather than as corrupt.
     let mut old = good;
     old[56..60].copy_from_slice(&2u32.to_le_bytes());
     assert_eq!(metadata::decode(&old).unwrap().physical_version, 2);
@@ -75,7 +72,6 @@ fn a_failure_maps_to_the_class_core_acts_on() {
     let old = Fail::from(Failure::Version(slot::RECEIPT_ERA_REFUSAL));
     assert_eq!(old.code(), refused::R_VERSION);
     assert_eq!(old.text(), slot::RECEIPT_ERA_REFUSAL);
-    // A host crypto failure keeps the host's class, never "postgres connection unavailable".
     for e in [CryptoErr::Unavailable, CryptoErr::Rng, CryptoErr::Limit] {
         let fail = Fail::from(Failure::Crypto(e));
         assert_eq!(fail.code(), Fail::from(e).code(), "{e:?}");
@@ -83,9 +79,6 @@ fn a_failure_maps_to_the_class_core_acts_on() {
     }
 }
 
-/// A server's `ErrorResponse` keeps its SQLSTATE: a refused role or grant, a read-only standby and a full server
-/// are not a lost connection, so core does not retry them as one; every other class stays unavailable and names
-/// its SQLSTATE; a driver error with no SQLSTATE (the connection) is unavailable as before. No server text.
 #[test]
 fn a_server_error_keeps_its_sqlstate_and_a_permanent_one_is_not_unavailable() {
     for (code, status, class) in [
@@ -115,9 +108,6 @@ fn a_server_error_keeps_its_sqlstate_and_a_permanent_one_is_not_unavailable() {
     );
 }
 
-/// A scan page's statement does the work of the rows it returns: it walks the index one probe per row and
-/// takes the next row only after one that fits both bounds, instead of summing a window over every candidate
-/// up to the row bound (`LIMIT $7`) under the namespace lock. The statement runs against a live server in QA.
 #[test]
 fn a_scan_page_walks_only_the_rows_it_returns() {
     assert!(SCAN.starts_with("WITH RECURSIVE walk"), "{SCAN}");
@@ -203,8 +193,6 @@ fn every_statement_binds_the_parameters_its_text_takes() {
     }
 }
 
-/// The scan index holds a key's first 1,024 bytes: a prefix's keys are exactly the keys whose head
-/// lies between the two bounds, whatever the prefix's and the key's lengths.
 #[test]
 fn a_prefixs_index_bounds_hold_every_key_with_it_and_no_other() {
     let head = |key: &[u8]| key[..key.len().min(KEY_HEAD)].to_vec();
@@ -241,7 +229,6 @@ fn a_prefixs_index_bounds_hold_every_key_with_it_and_no_other() {
             }
         }
     }
-    // Ordering by head, then key, is key order: a page reads the index in the order core asked for.
     let mut by_key = keys.clone();
     by_key.sort();
     keys.sort_by(|a, b| (head(a), a).cmp(&(head(b), b)));
@@ -332,9 +319,6 @@ fn capacity_dimensions_are_the_actual_mutation_parameter_encodings() {
     }
 }
 
-/// A scan page stops where the 16 MiB answer is full, whatever `max_bytes` core asks for (its scans ask
-/// for 32 MiB): of three 6 MiB rows the answer carries two, so the page answers two and continues,
-/// instead of every scan of the namespace failing with a full reply.
 #[test]
 fn a_scan_page_stops_where_the_answer_is_full() {
     const ROW: usize = 6 << 20;
@@ -347,13 +331,10 @@ fn a_scan_page_stops_where_the_answer_is_full() {
     assert_eq!(u64::try_from(ANSWER_MAX).ok(), Some(16 << 20));
 }
 
-/// When rows remain, NEXT repeats the last key: a page gives back its last rows until that key fits the
-/// answer too, and a page that can keep none refuses as no page can hold its first row.
 #[test]
 fn a_continued_page_gives_back_rows_until_its_continuation_fits() {
     let key = |len: usize| held(&vec![7u8; len]).unwrap();
     let start = sized(std::mem::size_of::<wire::ScanDone>());
-    // A short key first, then a long one that leaves no room for itself again as NEXT.
     let long = ANSWER_MAX / 2;
     let mut rows = vec![(key(8), key(8)), (key(long), key(0))];
     let room = [8 + 8, long]
@@ -363,11 +344,9 @@ fn a_continued_page_gives_back_rows_until_its_continuation_fits() {
     give_back(&mut rows, room).expect("the short-keyed row stays");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0.as_slice().len(), 8);
-    // A page whose only row fits with room for its key as NEXT keeps it.
     let mut rows = vec![(key(8), key(8))];
     give_back(&mut rows, answer_admits(start, 16).unwrap()).unwrap();
     assert_eq!(rows.len(), 1);
-    // One row that fits alone but not with its key repeated: no page can hold it.
     let mut rows = vec![(key(long), key(0))];
     let room = answer_admits(start, long).expect("the row alone fits");
     assert!(matches!(
@@ -377,7 +356,6 @@ fn a_continued_page_gives_back_rows_until_its_continuation_fits() {
     assert!(rows.is_empty());
 }
 
-/// Counts how many times `NsLocks` asks for a namespace's key (each ask is a host SHA-256 in `native`).
 fn asks(locks: &NsLocks, namespaces: &[[u8; 16]], rounds: usize) -> (usize, Vec<i64>) {
     let n = std::cell::Cell::new(0usize);
     let mut seen = Vec::new();
@@ -400,7 +378,6 @@ fn a_namespace_lock_key_is_hashed_once_per_namespace_not_once_per_op() {
     let locks = NsLocks::default();
     let (n, seen) = asks(&locks, &[[1; 16], [2; 16], [3; 16]], 100);
     eprintln!("namespace lock hashes for 100 ops over 3 namespaces: {n}");
-    // Golden: every answer is the namespace's own key, in order, every round.
     for (i, key) in seen.iter().enumerate() {
         let ns = u8::try_from(i % 3 + 1).unwrap();
         assert_eq!(*key, i64::from(ns) * 1000 + 7);
@@ -611,10 +588,6 @@ fn give_back_pops_multiple_trailing_long_key_rows_and_read_admits_bounds_answer(
     assert!(read_admits(used, ANSWER_MAX).is_none());
 }
 
-/// A scan page asks the server for no more rows than the store can hold for one answer: each row the store
-/// keeps costs its framing in the answer and its own retention (the received `Row` and the two wiping copies),
-/// so a page of a million empty rows, which the 16 MiB answer's framing alone would admit, is cut to the rows
-/// whose retention stays within the answer bound. Core's smaller `max_rows` is kept as asked.
 #[test]
 fn a_scan_page_of_tiny_rows_keeps_the_stores_own_memory_within_the_answer_bound() {
     let framing_only = ANSWER_MAX / row_room(0);
@@ -633,8 +606,6 @@ fn a_scan_page_of_tiny_rows_keeps_the_stores_own_memory_within_the_answer_bound(
     assert_eq!(page_row_cap(cap + 1), cap);
 }
 
-/// A PUT whose row no continued scan page can carry (it fits alone, not with its key as NEXT) is
-/// refused at preflight as capacity, so it never stalls the namespace's scans; deletes are not judged.
 #[test]
 fn a_put_no_continued_scan_page_can_carry_is_refused_before_the_transaction() {
     let long = vec![7u8; ANSWER_MAX / 2];
@@ -659,8 +630,6 @@ fn a_put_no_continued_scan_page_can_carry_is_refused_before_the_transaction() {
     }));
 }
 
-/// Every check binds the metadata again: a marker of another durability than local is not this
-/// dataset, as open refuses it, even with the same identities and format.
 #[test]
 fn a_bound_marker_must_be_local() {
     let good = metadata::encode(&info()).unwrap();
@@ -676,7 +645,6 @@ fn a_bound_marker_must_be_local() {
     }
 }
 
-/// A sequence past int8 cannot be recorded: refused before any read, never stored negative.
 #[test]
 fn a_slot_sequence_past_int8_is_refused_before_any_read() {
     assert_eq!(
@@ -696,8 +664,6 @@ fn a_slot_sequence_past_int8_is_refused_before_any_read() {
     assert_eq!(slot_columns(CommitSlot::SelfFenced), Ok(None));
 }
 
-/// A condition reads only what it judges: an absence the address alone, an exact value its stored
-/// value only at the expected length, so a check holds no more stored bytes than its request.
 #[test]
 fn a_condition_reads_only_what_it_judges() {
     let at = At {
@@ -721,7 +687,6 @@ fn a_condition_reads_only_what_it_judges() {
     ));
     assert!(MATCH.contains("CASE WHEN octet_length(value)=$2::int4 THEN value END"));
     assert!(!ADDRESS.contains("value"));
-    // A generation key of another length asks no server, so it reads nothing.
     let conds = [cond(wire::PREDICATE_ABSENT, b"")];
     let unasked = [At {
         namespace: wire::GENERATION_NS,

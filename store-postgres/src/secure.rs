@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Wiping text and bytes for what the store holds of a credential or a server's echo of one.
-//!
-//! Byte custody is the shared SDK owner. The existing credential text owner remains local pending
-//! the separately reviewed text-custody surface. `Debug` prints a length, never content.
+//! Zeroizing string wrapper and SDK `SecureVec` re-export for credential material.
+//! `Debug` prints only byte length, never contents.
 
 use std::fmt;
 
 use zeroize::Zeroize;
 
-/// Secret text.
 #[derive(Default)]
 pub(crate) struct SecureString(String);
 
@@ -42,7 +39,6 @@ impl SecureString {
         self.push_str(c.encode_utf8(&mut [0; 4]));
     }
 
-    /// The text as a plain `String`, to hand to another owner that wipes it.
     pub(crate) fn into_string(mut self) -> String {
         std::mem::take(&mut self.0)
     }
@@ -54,14 +50,13 @@ impl SecureString {
 
 impl From<String> for SecureString {
     fn from(mut s: String) -> Self {
-        // The spare room holds nothing live; wipe it once so drop and growth need only wipe `len`.
+        // Wipe spare capacity once so drop and growth only need to wipe `0..len`.
         let len = s.len();
         let mut bytes = std::mem::take(&mut s).into_bytes();
         let spare = bytes.capacity() - len;
         if spare > 0 {
             bytes.spare_capacity_mut().zeroize();
         }
-        // The bytes were a `String`'s a moment ago.
         Self(String::from_utf8(bytes).unwrap_or_default())
     }
 }
@@ -123,7 +118,6 @@ pub(crate) use busbar_plugin_sdk::secure::SecureVec;
 mod tests {
     use super::*;
 
-    /// The constant-time compare is the plugin ABI's `host::ct_eq`, not a second copy here.
     #[test]
     fn the_plugin_holds_no_constant_time_compare_of_its_own() {
         let own = include_str!("secure.rs");

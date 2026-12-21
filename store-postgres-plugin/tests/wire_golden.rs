@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The original settings and unreachable-database golden covers describe, check and open.
-//! The companion `successful_open_and_info_match_the_wire_golden` in `r2_audit.rs` runs this
-//! same recorder against its deterministic native database and pins successful open and INFO.
+//! Wire golden for describe, check, and unreachable-database open.
+//! Successful open and INFO are pinned by `successful_open_and_info_match_the_wire_golden` in `r2_audit.rs`.
 
 mod golden;
 

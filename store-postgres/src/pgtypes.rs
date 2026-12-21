@@ -4,15 +4,8 @@
 // Copyright (c) 2016 Steven Fackler): the conversions this store binds and reads, and the
 // built-in type table (postgres-types' type_gen.rs).
 
-//! VALUE CONVERSIONS between Rust values and Postgres binary values: what a parameter writes
-//! ([`ToSql`]) and what a column reads as ([`FromSql`]), each checked against the Postgres type the
-//! server named for it. A sibling of the request-path `pgwire` module, outside its marker: the
-//! owned conversions (`String`, `Vec<u8>`) serve the catalog checks and the 1.5.5 data step; the
-//! request path binds and reads integers, booleans and borrowed bytes, which allocate nothing.
-//!
-//! The store's own copy, so it links no crypto crate of its own: the protocol crates it replaces
-//! carried SCRAM, MD5 and an RNG, while the store authenticates through the host
-//! (`credentials`).
+//! Binary PostgreSQL parameter encoding ([`ToSql`]) and column decoding ([`FromSql`]),
+//! kept outside the request-path `pgwire` module and free of external crypto dependencies.
 
 use std::error::Error;
 use std::fmt;
@@ -20,22 +13,18 @@ use std::io;
 
 use crate::secure::{SecureString, SecureVec};
 
-/// Append without discarding allocation failure at fallible encoding boundaries.
 pub(crate) fn append(out: &mut SecureVec, bytes: &[u8]) -> io::Result<()> {
     out.extend(bytes)
         .map_err(|e| io::Error::other(e.to_string()))
 }
 
-/// A conversion's failure.
 pub type BoxError = Box<dyn Error + Sync + Send>;
 
-/// A Postgres type: its OID, and for a built-in type its name and (for an array) its element's
-/// OID. A type the table does not name (an extension's, a domain) is known by its OID alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Type {
     oid: u32,
     name: Option<&'static str>,
-    /// The element type's OID, for an array type; 0 otherwise.
+    // Element OID for array types; 0 otherwise.
     member: u32,
 }
 
@@ -59,7 +48,6 @@ impl Type {
         }
     }
 
-    /// The type the server names by `oid`.
     #[must_use]
     pub fn from_oid(oid: u32) -> Type {
         match BUILTIN.binary_search_by_key(&oid, |&(oid, _, _)| oid) {
@@ -79,12 +67,10 @@ impl Type {
         }
     }
 
-    /// An array type's element type.
     fn member(&self) -> Option<Type> {
         (self.member != 0).then(|| Type::from_oid(self.member))
     }
 
-    /// One of the text types a Rust string converts to and from.
     fn is_text(&self) -> bool {
         matches!(
             *self,
@@ -102,7 +88,6 @@ impl fmt::Display for Type {
     }
 }
 
-/// A value converted to a Postgres type that does not take it.
 #[derive(Debug)]
 struct WrongType {
     postgres: Type,
@@ -121,7 +106,6 @@ impl fmt::Display for WrongType {
 
 impl Error for WrongType {}
 
-/// A NULL read as a type that has no NULL.
 #[derive(Debug)]
 struct WasNull;
 
@@ -133,14 +117,13 @@ impl fmt::Display for WasNull {
 
 impl Error for WasNull {}
 
-/// Whether a written value is NULL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsNull {
     Yes,
     No,
 }
 
-/// One value as a length word (`-1`: NULL) and its bytes.
+// Writes length-prefixed value (`-1` for NULL).
 pub(crate) fn write_nullable<F, E>(serializer: F, buf: &mut SecureVec) -> Result<(), E>
 where
     F: FnOnce(&mut SecureVec) -> Result<IsNull, E>,
@@ -158,19 +141,15 @@ where
     Ok(())
 }
 
-/// A value a statement's parameter can be written from.
 pub trait ToSql: fmt::Debug {
-    /// Write the value's binary encoding as `ty` (which [`ToSql::accepts`]).
     fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError>
     where
         Self: Sized;
 
-    /// Whether a parameter of type `ty` takes this value.
     fn accepts(ty: &Type) -> bool
     where
         Self: Sized;
 
-    /// [`ToSql::to_sql`], refused when `ty` does not take the value.
     fn to_sql_checked(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError>;
 }
 
@@ -219,7 +198,7 @@ impl<T: ToSql> ToSql for Option<T> {
     to_sql_checked!();
 }
 
-/// A one-dimensional array (lower bound 1) of `ty`'s element type.
+// Encodes as a 1-D PostgreSQL binary array with lower bound 1.
 impl<T: ToSql> ToSql for &[T] {
     fn to_sql(&self, ty: &Type, out: &mut SecureVec) -> Result<IsNull, BoxError> {
         let Some(member) = ty.member() else {
@@ -377,17 +356,13 @@ integer_to_sql!(i16, INT2);
 integer_to_sql!(i32, INT4);
 integer_to_sql!(i64, INT8);
 
-/// A value a result column can be read as.
 pub trait FromSql<'a>: Sized {
-    /// Read a non-NULL value from its binary encoding.
     fn from_sql(raw: &'a [u8]) -> Result<Self, BoxError>;
 
-    /// Read a NULL: refused unless the type has one ([`Option`]).
     fn from_sql_null() -> Result<Self, BoxError> {
         Err(Box::new(WasNull))
     }
 
-    /// Read a value that may be NULL (`None`).
     fn from_sql_nullable(raw: Option<&'a [u8]>) -> Result<Self, BoxError> {
         match raw {
             Some(raw) => Self::from_sql(raw),
@@ -395,7 +370,6 @@ pub trait FromSql<'a>: Sized {
         }
     }
 
-    /// Whether a column of type `ty` can be read as this type.
     fn accepts(ty: &Type) -> bool;
 }
 
@@ -487,8 +461,7 @@ integer_from_sql!(i16, INT2);
 integer_from_sql!(i32, INT4);
 integer_from_sql!(i64, INT8);
 
-/// The built-in types, by OID (ascending: [`Type::from_oid`] searches it): OID, name, and for an
-/// array type its element's OID (0 otherwise).
+// Sorted by ascending OID for binary search in `Type::from_oid`: (oid, name, array_member_oid).
 const BUILTIN: [(u32, &str, u32); 185] = [
     (16, "bool", 0),
     (17, "bytea", 0),

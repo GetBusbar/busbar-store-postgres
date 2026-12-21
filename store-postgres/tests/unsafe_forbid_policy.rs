@@ -1,14 +1,9 @@
-//! Unsafe lock (LR-168, LR-187): no package of this repository may compile `unsafe` code.
-//!
-//! The workspace forbids `unsafe_code` for every target of every member (`[workspace.lints.rust]`),
-//! every member inherits that table (`[lints] workspace = true`), and every crate root opens with
-//! `#![forbid(unsafe_code)]` (a lib root also forbids it in its doctests).
+//! Verifies that workspace manifests and crate roots forbid `unsafe_code` (including doctests).
 
 fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
-/// The lines of the `[name]` table in a manifest, without comments or blank lines.
 fn table<'a>(manifest: &'a str, name: &str) -> Vec<&'a str> {
     let header = format!("[{name}]");
     let mut lines = manifest.lines().map(str::trim);
@@ -25,7 +20,6 @@ fn compact(line: &str) -> String {
     line.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// The workspace members named in the root manifest.
 fn members(root_manifest: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut inside = false;
@@ -59,7 +53,6 @@ fn the_workspace_forbids_unsafe_code() {
     assert_members_inherit();
 }
 
-/// Every member inherits the workspace lints: without it the workspace level binds nothing.
 fn assert_members_inherit() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
     let members = members(&read(&format!("{root}/Cargo.toml")));
