@@ -1373,13 +1373,13 @@ impl Client {
                 }
                 return;
             }
-            if base > 0 && out.0.len() > PIPELINE_BYTES {
-                if !self.flush_pipeline_prefix(&mut out, base, s, budget).await
-                    || budget.as_ref().is_some_and(ReadBudget::stop_sending)
-                {
-                    out.0.clear();
-                    return;
-                }
+            if base > 0
+                && out.0.len() > PIPELINE_BYTES
+                && (!self.flush_pipeline_prefix(&mut out, base, s, budget).await
+                    || budget.as_ref().is_some_and(ReadBudget::stop_sending))
+            {
+                out.0.clear();
+                return;
             }
             s.sent.push((sql, prepared));
         }
