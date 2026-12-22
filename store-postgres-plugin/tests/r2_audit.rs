@@ -169,6 +169,7 @@ struct MockPg {
     created_schema: bool,
     quotes_off: bool,
     denylist_reason: String,
+    marker_flood: Vec<u8>,
     resumed_denylist: bool,
     saw_rollback: bool,
     saw_commit: bool,
@@ -194,6 +195,7 @@ impl MockPg {
             created_schema: false,
             quotes_off: false,
             denylist_reason: String::new(),
+            marker_flood: Vec::new(),
             resumed_denylist: false,
             saw_rollback: false,
             saw_commit: false,
@@ -431,6 +433,7 @@ impl MockPg {
         if sql.contains("SELECT facts, source_schema") {
             match self.mode {
                 Mode::Native => {
+                    out.extend_from_slice(&self.marker_flood);
                     let f = facts_bytes();
                     data_row(
                         out,
@@ -931,6 +934,29 @@ fn read_enforces_byte_budget_while_streaming_pipeline_and_cleans_up_connection()
         Some(true),
         "connection remains reusable after guard failure"
     );
+}
+
+#[test]
+fn a_flood_of_tiny_rows_is_stopped_by_the_retained_memory_cap() {
+    // The payload stays far below the 128 MiB cap; the memory the retained rows occupy does not.
+    const ROWS: usize = (128 << 20) / 96;
+    let shapes: [&[Option<&[u8]>]; 2] = [&[], &[None]];
+    for fields in shapes {
+        let mut row = Vec::new();
+        data_row(&mut row, fields);
+        let mut server = MockPg::new(Mode::Native);
+        server.marker_flood = row.repeat(ROWS);
+        let (status, answer, inst) = open_plugin(&mut server);
+        assert!(inst.is_none(), "a flooded marker read must not open");
+        assert_eq!(status.0, Status::FAILED.0);
+        let (code, text) = error_code_and_text(&answer);
+        assert_eq!(code, failed::F_UNAVAILABLE, "{text}");
+        assert!(
+            text.contains("more rows than the store keeps"),
+            "rows of {} fields: {text}",
+            fields.len()
+        );
+    }
 }
 
 #[test]

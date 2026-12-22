@@ -367,6 +367,9 @@ fn a_config_error_never_echoes_a_password_tail() {
         "host=db user=u password=pa zq9tail sslmode=disable",
         "postgres://u:pa?zq9tail@h/db&sslmode=disable",
         "postgres://u:pa?zq9tail=value@h/db&sslmode=disable",
+        "postgres://u:12?zq9tail=value@h/db",
+        "postgres://u:?zq9tail=value@h/db",
+        "postgres://u@b:12?zq9tail=value@h/db",
         "u:zq9tail@h/db",
         "host=db user=u password='pa zq9tail' zq9tail sslmode=disable",
     ] {
@@ -518,6 +521,21 @@ fn bracketed_hosts_must_be_ipv6_literals() {
         assert!(Config::parse(&url).is_err(), "{host}");
     }
     assert!(Config::parse("postgres://user@[%3A%3A1]:5432/db").is_ok());
+}
+
+#[test]
+fn an_unbracketed_ipv6_host_in_a_uri_is_refused() {
+    for url in [
+        "postgres://u@2001:db8::a:25/db?sslmode=disable",
+        "postgres://u@::1/db?sslmode=disable",
+        "postgres://u@db1,::1:5432/db?sslmode=disable",
+    ] {
+        assert!(Config::parse(url).is_err(), "{url}");
+    }
+    let c = Config::parse("postgres://u@[2001:db8::a]:25/db?sslmode=disable").unwrap();
+    assert_eq!(c.targets()[0].1, "[2001:db8::a]:25");
+    let c = Config::parse("host=::1 user=u sslmode=disable").unwrap();
+    assert_eq!(c.targets()[0].1, "[::1]:5432");
 }
 
 #[test]

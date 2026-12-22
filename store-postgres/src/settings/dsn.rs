@@ -27,6 +27,7 @@ impl Config {
     pub(crate) fn captured(captured: CredUrl) -> Result<Self, Error> {
         let s = captured.public();
         let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut withhold_names = captured.password().is_some();
         if let Some(rest) = s
             .strip_prefix("postgresql://")
             .or_else(|| s.strip_prefix("postgres://"))
@@ -43,6 +44,8 @@ impl Config {
                 Some((u, h)) => (Some(u), h),
                 None => (None, authority),
             };
+            // A raw `?` in a password makes its tail read as an option name.
+            withhold_names |= userinfo.is_none() || query.is_some_and(|q| q.contains('@'));
             if let Some(u) = userinfo {
                 pairs.push(("user".into(), decode(u)?));
             }
@@ -65,6 +68,11 @@ impl Config {
                         }
                     } else {
                         match one.rsplit_once(':') {
+                            Some((h, _)) if h.contains(':') => {
+                                return Err(config_err(
+                                    "an IPv6 host in a URI must be in brackets",
+                                ));
+                            }
                             Some((h, p)) => (h.to_string(), Some(p)),
                             None => (one.to_string(), None),
                         }
@@ -97,7 +105,6 @@ impl Config {
         } else {
             pairs = keywords(s)?;
         }
-        let has_password = captured.password().is_some();
         let mut c = Config {
             endpoints: Vec::new(),
             user: String::new(),
@@ -266,9 +273,9 @@ impl Config {
                     }
                     _ => return Err(config_err("invalid value for option `sslnegotiation`")),
                 },
-                _ if has_password => {
+                _ if withhold_names => {
                     return Err(config_err(
-                        "unknown option (its name is withheld: the connection string carries a \
+                        "unknown option (its name is withheld: the connection string may carry a \
                          password)",
                     ));
                 }

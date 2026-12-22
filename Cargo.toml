@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # RENDERED by `busbar-release plugin heal`, in part: the busbar-plugin-sdk row and the block between the BEGIN
-# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge at the `.busbar-ref`
-# revision: by that commit (rev, the default) or, with `heal --sdk-tag`, by its sdk-v tag; version = the sdk's
-# version there. The block is core's root [patch.crates-io] at that revision, the rows this Cargo.lock reaches,
+# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge by the tag in
+# `.busbar-ref`, permanently `engine-green`; Cargo.lock records the commit that tag resolved to, and
+# `--locked` builds use that commit. version = the sdk's version there. The block is core's root
+# [patch.crates-io] at that commit, the rows this Cargo.lock reaches,
 # only while the sdk's json or memio feature is on (a patch applies only at the consuming root). Heal rewrites
 # both, so a hand edit is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: store` plugin
-# (crate `busbar-store-postgres-plugin`). Its only busbar dependency is busbar-plugin-sdk, by git rev (tag sdk-v1.6.0-rc.2 later).
+# (crate `busbar-store-postgres-plugin`). Its only busbar dependency is busbar-plugin-sdk, by the git tag `engine-green`.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
 # `[workspace.dependencies]` (third-party rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba, followed by the plugin-only rows
@@ -63,7 +64,7 @@ large_futures = "deny"
 test-only-features = ["golden"]
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "4c14fdd616a597cfb607fb93d5a5214b32b0583c", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "78b746973103cad7b7053e82772a7e88e3cc7776", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
