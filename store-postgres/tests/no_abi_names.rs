@@ -184,6 +184,41 @@ fn scan_dir(dir: &std::path::Path, found: &mut Vec<String>) {
 }
 
 #[test]
+fn a_renamed_sdk_root_is_a_finding() {
+    for src in [
+        "use busbar_plugin_sdk as sdk; use sdk::wire::X;",
+        "extern crate busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "use busbar_plugin_sdk::{typed::Ctx, self as sdk};",
+    ] {
+        assert!(!scan(src).is_empty(), "{src}");
+    }
+    for src in [
+        "use busbar_plugin_sdk::typed::store::{self as wire, room};",
+        "use busbar_plugin_sdk::typed::Ctx as Context;",
+    ] {
+        assert!(scan(src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn a_raw_identifier_does_not_hide_the_source_after_it() {
+    let wire = |line: usize| vec![(line, "busbar_plugin_sdk::wire".to_owned())];
+    assert_eq!(
+        scan("fn f(r#type: u8) {}\nuse busbar_plugin_sdk::wire::X;"),
+        wire(2)
+    );
+    assert_eq!(scan("use busbar_plugin_sdk::r#wire::X;"), wire(1));
+    for src in [
+        "let s = r#\"busbar_plugin_sdk::wire\"#;",
+        "let s = br##\"busbar_plugin_sdk::wire\"##;",
+        "let s = r\"busbar_plugin_sdk::wire\";",
+    ] {
+        assert!(scan(src).is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn the_source_names_no_sdk_wire_path() {
     let mut found = Vec::new();
     for krate in [

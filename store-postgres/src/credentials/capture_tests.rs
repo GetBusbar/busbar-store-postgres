@@ -64,8 +64,11 @@ fn raw_delimiters_do_not_turn_a_path_or_query_into_native_userinfo() {
     for text in [
         "postgres://u:secret?tail@db/d",
         "postgres://u:secret/tail@db/d",
+        "postgres://u:12/secret@db/d",
+        "postgres://u:/secret@db/d",
+        "postgres://u:a@b/c@db/d",
     ] {
-        assert!(CredUrl::parse_postgres(text).is_err());
+        assert!(CredUrl::parse_postgres(text).is_err(), "{text}");
     }
 }
 
@@ -115,6 +118,14 @@ fn parse_postgres_accepts_multihost_trailing_ipv6_and_empty_port_with_at_in_quer
         let parsed = CredUrl::parse_postgres(dsn).unwrap_or_else(|e| panic!("{dsn}: {e}"));
         assert_eq!(password(&parsed).as_deref(), Some(&b"p@ss"[..]), "{dsn}");
     }
+}
+
+#[test]
+fn redact_echo_covers_self_overlapping_occurrences_of_one_secret() {
+    let p = CredUrl::parse_postgres("host=db password=abab").unwrap();
+    assert_eq!(p.redact_echo("x ababab y"), "x <redacted> y");
+    let p = CredUrl::parse_postgres("host=db password=éaé").unwrap();
+    assert_eq!(p.redact_echo("x éaéaé y"), "x <redacted> y");
 }
 
 #[test]

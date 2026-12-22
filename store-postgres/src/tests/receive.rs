@@ -67,6 +67,21 @@ fn parsed_row_clones_retain_erasing_frame_owner() {
 }
 
 #[test]
+fn the_wipe_uses_the_zeroize_barrier_not_a_best_effort_hint() {
+    let source = include_str!("../pgwire/receive.rs");
+    let (_, wipe) = source.split_once("fn wipe(").expect("the wipe helper");
+    let (wipe, _) = wipe.split_once("\n}").expect("the end of the wipe helper");
+    assert!(
+        wipe.contains("zeroize"),
+        "wipe must erase through the zeroize crate"
+    );
+    assert!(
+        !source.contains("black_box"),
+        "black_box gives no security guarantee"
+    );
+}
+
+#[test]
 fn receive_allocations_are_erased_on_growth_consume_and_drop() {
     let (mut buffer, log) = observed();
     buffer.append(b"secret-prefix-and-tail");
