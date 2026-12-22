@@ -132,6 +132,8 @@ The store captures the DSN password before it parses the public connection optio
 **Other behavior:**
 
 - The connection string must name `user` explicitly. libpq environment fallbacks such as `PGUSER`, `PGHOST`, `PGPASSWORD` and `PGSERVICE` are not read.
+- In the URL form, percent-encode `/`, `?` and `@` inside the user name and password. A url whose password is cut by a raw `/` is refused. An unknown option's name is withheld from the error when it could be part of a password.
+- In the URL form, an IPv6 host must be in brackets, as in `postgres://user@[::1]:5432/busbar`. The keyword form takes it bare (`host=::1`).
 - The store sends no startup `options` of its own, because poolers such as pgbouncer refuse them. A DSN's `options` value is passed through as written.
 - Endpoint order: the first connection tries endpoints in the order given. Later operations try the last successful endpoint first, so they can reuse its pooled sessions. If it fails, the remaining endpoints are tried in the configured order.
 - Every `read`, `scan`, `commit` and `clock` transaction begins with one simple-query batch: `BEGIN ISOLATION LEVEL READ COMMITTED`; `SET LOCAL lock_timeout = '30s'`; `SET LOCAL idle_in_transaction_session_timeout = '60s'`; `SET LOCAL synchronous_commit = on`. A single statement run outside a transaction has none of these bounds.
@@ -271,7 +273,7 @@ Test layout:
 | Location | Contents |
 |---|---|
 | `store-postgres/src` | Host-free unit tests: DSN and credential capture, SCRAM framing, the receive buffer, request decoding, metadata and statement parameters |
-| `store-postgres/tests/` | Policy tests: `no_abi_names.rs`, `unsafe_forbid_policy.rs`, `pin_project_lite_policy.rs` |
+| `store-postgres/tests/` | Policy tests: `no_abi_names.rs`, `unsafe_forbid_policy.rs`, `pin_project_lite_policy.rs`, `dependency_policy.rs` |
 | `store-postgres-plugin/tests/` | Scripted host tests: `rc1_promises.rs`, `wire_golden.rs`, `crypto_seam.rs`, `rc1_cluster.rs`, `r2_audit.rs` |
 | [`testing/conformance/cases.toml`](testing/conformance/cases.toml) | Conformance cases |
 | [`testing/native/`](testing/native/postgres-init.sh) | Scripts that initialize and verify a native PostgreSQL instance |

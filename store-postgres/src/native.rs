@@ -14,7 +14,9 @@ use busbar_plugin_sdk::typed::store::{self as wire, room};
 use busbar_plugin_sdk::typed::Ctx;
 
 use crate::pgtypes::IsNull;
-use crate::pgwire::{Converted, Param, Params, Query, ReadBudget, Row, Sql, Transaction};
+use crate::pgwire::{
+    Converted, Param, Params, Query, ReadBudget, Row, Sql, Transaction, ALLOCATION_OVERHEAD,
+};
 use crate::Session;
 use busbar_plugin_sdk::secure::SecureVec as Held;
 
@@ -1010,7 +1012,6 @@ fn row_room(size: usize) -> usize {
 // Per-row heap overhead (received `Row`, two `Held` copies, allocator headers, queue slot) used to cap tiny-row pages.
 const RETAINED_ROW: usize =
     std::mem::size_of::<Row>() + 2 * std::mem::size_of::<Held>() + 3 * ALLOCATION_OVERHEAD + 64;
-const ALLOCATION_OVERHEAD: usize = 32;
 
 fn page_row_cap(max_rows: usize) -> usize {
     max_rows.min(ANSWER_MAX / (row_room(0) + RETAINED_ROW))

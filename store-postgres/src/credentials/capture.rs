@@ -138,7 +138,15 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
         .split_once('?')
         .map_or((rest, None), |(m, q)| (m, Some(q)));
     let authority_end = main.find('/').unwrap_or(main.len());
-    let authority = &main[..authority_end];
+    let (authority, path) = main.split_at(authority_end);
+    // An `@` past the authority means a raw `/` cut the password, so its tail would stay in `public`.
+    let may_hold_password = authority
+        .rsplit_once('@')
+        .map_or(authority, |(userinfo, _)| userinfo)
+        .contains(':');
+    if may_hold_password && path.contains('@') {
+        return Err("unescaped delimiter in userinfo");
+    }
     if !authority.contains('@') && !authority.is_empty() {
         let port_or_query_err = || {
             if query.is_some_and(|q| q.split('&').any(|p| !p.is_empty() && !p.contains('='))) {
@@ -183,7 +191,7 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
     } else {
         public.push_str(authority);
     }
-    public.push_str(&main[authority_end..]);
+    public.push_str(path);
     if let Some(query) = query {
         let mut kept = Vec::new();
         for pair in query.split('&') {

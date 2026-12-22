@@ -488,6 +488,10 @@ impl Row {
     pub(crate) fn wire_bytes(&self) -> usize {
         self.body.buffer().len()
     }
+
+    fn retained_cost(&self) -> usize {
+        self.wire_bytes().saturating_add(ROW_OVERHEAD)
+    }
 }
 
 pub(crate) struct Statement {
@@ -1256,7 +1260,7 @@ impl Client {
                             body,
                             fields,
                         };
-                        let size = row.wire_bytes();
+                        let size = row.retained_cost();
                         if rows.row(row) {
                             match self.retain_room.checked_sub(size) {
                                 Some(left) => self.retain_room = left,
@@ -1642,6 +1646,10 @@ trait Rows {
 // Per-call retained row cap preventing an unbounded server response from exhausting host memory.
 const RETAINED_MAX: usize = 128 << 20;
 const OVER_RETAINED: &str = "the server answered more rows than the store keeps for one call";
+
+pub(crate) const ALLOCATION_OVERHEAD: usize = 32;
+// Memory a retained row holds beyond its payload: its slot, its frame allocation and the frame's owner.
+const ROW_OVERHEAD: usize = std::mem::size_of::<Row>() + 2 * ALLOCATION_OVERHEAD;
 
 impl Rows for Vec<Row> {
     fn row(&mut self, row: Row) -> bool {

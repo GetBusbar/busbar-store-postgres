@@ -197,11 +197,17 @@ fn redact_covered(text: &str, spellings: &[Bytes]) -> String {
         let Ok(needle) = std::str::from_utf8(spelling) else {
             continue;
         };
-        if needle.is_empty() {
+        let Some(first) = needle.chars().next() else {
             continue;
-        }
-        for (start, matched) in text.match_indices(needle) {
-            covered[start..start + matched.len()].fill(1);
+        };
+        // Advance one character per match so self-overlapping occurrences are all covered.
+        let (mut from, mut filled) = (0, 0);
+        while let Some(at) = text[from..].find(needle) {
+            let start = from + at;
+            let end = start + needle.len();
+            covered[start.max(filled)..end].fill(1);
+            filled = end;
+            from = start + first.len_utf8();
         }
     }
     let mut out = SecureString::with_capacity(text.len().min(MAX_REDACT_BYTES));

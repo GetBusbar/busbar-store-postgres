@@ -9,10 +9,10 @@ use std::ops::Deref;
 use super::backend::Message;
 use bytes::Bytes;
 
-// Zero via memset and prevent dead-store elimination.
+// One block store, then the barrier `zeroize` guarantees, so the zeros survive even right before a free.
 fn wipe(bytes: &mut [u8]) {
     bytes.fill(0);
-    std::hint::black_box(&*bytes);
+    zeroize::optimization_barrier(&*bytes);
 }
 
 #[derive(Default)]
