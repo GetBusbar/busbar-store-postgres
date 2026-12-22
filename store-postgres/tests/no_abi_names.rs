@@ -37,13 +37,23 @@ enum Tok {
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+    for (i, (line, tok)) in toks.iter().enumerate() {
+        if *tok != Tok::Word(ROOT.into()) {
+            continue;
+        }
+        if renamed(&toks, i) {
+            found.push((*line, format!("{ROOT} as")));
+        } else if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
         }
     }
     found
+}
+
+// An alias of the SDK root would carry a banned path past the scan.
+fn renamed(toks: &[(usize, Tok)], at: usize) -> bool {
+    toks.get(at + 1)
+        .is_some_and(|t| t.1 == Tok::Word("as".into()))
 }
 
 fn walk_tree(
@@ -54,6 +64,9 @@ fn walk_tree(
 ) -> usize {
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
+            if prefix.len() == 1 && seg == "self" && renamed(toks, at) {
+                found.push((*line, format!("{ROOT}::self as")));
+            }
             prefix.push(seg.clone());
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
@@ -118,14 +131,31 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                if matches!(word.as_str(), "r" | "br") {
+                    let mut ahead = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    match ahead.next() {
+                        Some('"') => {
+                            chars = ahead;
+                            skip_string(&mut chars, &mut line, hashes);
+                            continue;
+                        }
+                        // A raw identifier names the same item as its plain spelling.
+                        Some(c)
+                            if word == "r" && hashes == 1 && (c.is_alphabetic() || c == '_') =>
+                        {
+                            chars = ahead;
+                            word = String::from(c);
+                            while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_')
+                            {
+                                word.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
