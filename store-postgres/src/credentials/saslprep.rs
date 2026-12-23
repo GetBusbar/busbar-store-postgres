@@ -2,8 +2,12 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! SASLprep (RFC 4013) matching PostgreSQL's `pg_saslprep` (`src/common/saslprep.c`), keeping all
-//! intermediates in wiping buffers: current-Unicode NFKC, post-normalization unassigned check
-//! (RFC 3454 table A.1), and Unicode 3.2 bidi tables (RFC 3454 D.1/D.2).
+//! intermediates in wiping buffers: current-Unicode NFKC, RFC 3454 tables C.1.2-C.9 (prohibited) and
+//! A.1 (unassigned), and Unicode 3.2 bidi tables (RFC 3454 D.1/D.2).
+//!
+//! Like every released server (13 to 18), the tables judge the mapped text before normalization.
+//! PostgreSQL's development branch judges the normalized text for the prohibited and bidi tables and
+//! the unmapped text for the unassigned table: revisit this when that version ships.
 
 use busbar_plugin_sdk::secure::Overflow;
 use stringprep::tables;
@@ -14,18 +18,37 @@ use crate::secure::{SecureString, SecureVec};
 // Returns `None` on failure so callers fall back to raw bytes, matching PostgreSQL.
 pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let mut chars = Chars::with_capacity(text.len())?;
+    // 2.1 Mapping
+    let mut mapped = Chars::with_capacity(text.len())?;
     for c in text.chars() {
-        // 2.1 Mapping
-        let c = if tables::non_ascii_space_character(c) {
-            ' '
-        } else {
-            c
-        };
-        if tables::commonly_mapped_to_nothing(c) {
-            continue;
+        if tables::non_ascii_space_character(c) {
+            mapped.push(' ').ok()?;
+        } else if !tables::commonly_mapped_to_nothing(c) {
+            mapped.push(c).ok()?;
         }
-        // RFC 4013 §2.2: NFKC decomposition; unassigned check runs post-NFKC to match PostgreSQL.
+    }
+    if mapped.is_empty() {
+        return None;
+    }
+    // 2.3 Prohibited Output, 2.5 Unassigned Code Points
+    if mapped
+        .iter()
+        .any(|c| prohibited(c) || tables::unassigned_code_point(c))
+    {
+        return None;
+    }
+    // 2.4 Bidirectional Characters
+    if mapped.iter().any(tables::bidi_r_or_al)
+        && (mapped.iter().any(unicode_3_2_bidi_l)
+            || !tables::bidi_r_or_al(mapped.get(0))
+            || !tables::bidi_r_or_al(mapped.get(mapped.len() - 1)))
+    {
+        return None;
+    }
+
+    // 2.2 Normalization: compatibility decomposition, then canonical ordering and composition.
+    let mut chars = Chars::with_capacity(mapped.len())?;
+    for c in mapped.iter() {
         let mut held = Ok(());
         decompose_compatible(c, |d| {
             if held.is_ok() {
@@ -33,9 +56,6 @@ pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {
             }
         });
         held.ok()?;
-    }
-    if chars.is_empty() {
-        return None;
     }
 
     canonical_order(&mut chars)?;
@@ -63,23 +83,6 @@ pub(super) fn password(bytes: &[u8]) -> Option<SecureString> {
         written += 1;
     }
     chars.truncate(written);
-
-    // 2.3 Prohibited Output
-    if chars.iter().any(prohibited) {
-        return None;
-    }
-    // 2.4 Bidirectional Characters
-    if chars.iter().any(tables::bidi_r_or_al)
-        && (chars.iter().any(unicode_3_2_bidi_l)
-            || !tables::bidi_r_or_al(chars.get(0))
-            || !tables::bidi_r_or_al(chars.get(chars.len() - 1)))
-    {
-        return None;
-    }
-    // 2.5 Unassigned Code Points
-    if chars.iter().any(tables::unassigned_code_point) {
-        return None;
-    }
 
     let len = chars
         .iter()
@@ -377,16 +380,22 @@ mod tests {
             ("\u{2f91f}", "\u{243ab}"),
             ("\u{2f95f}", "\u{7aee}"),
             ("\u{2f9bf}", "\u{45d7}"),
-            ("\u{1d2c}", "A"),
-            ("pw\u{1d2c}", "pwA"),
             ("\u{f951}", "\u{964b}"),
             ("\u{0627}\u{2132}\u{0628}", "\u{0627}\u{2132}\u{0628}"),
             ("\u{0627}\u{2800}\u{0628}", "\u{0627}\u{2800}\u{0628}"),
         ] {
             assert_eq!(password(input.as_bytes()).unwrap().as_str(), expected);
         }
-        for input in ["\u{0627}\u{17b4}\u{0628}", "\u{0627}\u{1885}\u{0628}"] {
-            assert!(password(input.as_bytes()).is_none());
+        for input in [
+            "\u{0627}\u{17b4}\u{0628}",
+            "\u{0627}\u{1885}\u{0628}",
+            // Normalization would make each of these acceptable; PostgreSQL judges its input.
+            "\u{1d2c}",         // unassigned, normalizes to `A`
+            "pw\u{1d2c}",       // unassigned, normalizes to `pwA`
+            "\u{0627}\u{0653}", // ends in a mark, composes to U+0622
+            "a\u{0340}",        // prohibited (C.8), composes to U+00E0
+        ] {
+            assert!(password(input.as_bytes()).is_none(), "{input:?}");
         }
     }
 

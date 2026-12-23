@@ -42,7 +42,7 @@ pub(crate) fn opportunistic_refused(mode: &str) -> Error {
         "BUSBAR-3142: sslmode={mode} is opportunistic: it falls back to plaintext without telling \
          anyone, which busbar never does. The accepted sslmode values are verify-full, verify-ca and \
          require: set sslmode=require (busbar verifies the server against \
-         advanced.tls), or set sslmode=disable and accept plaintext explicitly with \
+         outbound.tls), or set sslmode=disable and accept plaintext explicitly with \
          insecure_transport: {{ accept: plaintext, reason: \"<why>\" }} on this instance."
     )))
 }
@@ -329,8 +329,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+// Raw text: `Session::open` redacts the joined failures, then escapes and bounds them.
 fn named(text: Option<String>, ep: &Endpoint, e: &Error) -> String {
-    crate::cold::named_failure(text, &ep.name, ep.port, &crate::render_pg_error(e))
+    crate::cold::named_failure(text, &ep.name, ep.port, &crate::render_pg_error_raw(e))
 }
 
 pub(crate) fn parse_err(e: impl fmt::Display) -> Error {
@@ -866,7 +867,6 @@ impl Client {
                 .ok_or_else(|| config_err("password missing"))
         };
         let mut authenticated = false;
-        let mut notices = 0usize;
         loop {
             match self.read().await? {
                 Message::AuthenticationOk => {
@@ -948,12 +948,6 @@ impl Client {
                     authenticated = true;
                 }
                 Message::ErrorResponse(e) => return Err(self.response(&e)),
-                Message::NoticeResponse => {
-                    notices += 1;
-                    if notices > MAX_STARTUP_MESSAGES {
-                        return Err(parse_err("too many notice messages during startup"));
-                    }
-                }
                 _ => {
                     return Err(auth_err("unsupported authentication method"));
                 }

@@ -93,7 +93,7 @@ fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
 #[test]
 fn server_diagnostics_escape_controls_and_bound_output() {
     let error = pgwire::Error::server("22000", &format!("bad\n\u{1b}{}", "x".repeat(5000)));
-    let rendered = render_pg_error(&error);
+    let rendered = escape_and_bound_error(&render_pg_error_raw(&error));
     assert!(rendered.starts_with("22000:"));
     assert!(!rendered.chars().any(char::is_control));
     assert!(rendered.ends_with("[truncated]"));
@@ -166,6 +166,37 @@ fn a_bag_with_an_opportunistic_sslmode_is_refused_before_any_endpoint() {
             "{e}"
         );
         assert!(e.contains("insecure_transport"), "{e}");
+        assert!(!e.contains("zq9pw"), "{e}");
+    }
+}
+
+#[test]
+fn a_malformed_dsn_is_refused_with_its_reason() {
+    for (url, reason) in [
+        (
+            "postgres://u:zq9pw@db/d?require_auth=scram",
+            "require_auth names an unknown method",
+        ),
+        ("postgres://u:zq9pw%zz@db/d", "invalid percent encoding"),
+        (
+            "postgres://db:abc/d?user=u&password=zq9pw",
+            "invalid value for option `port`",
+        ),
+        (
+            "host=db user=u password='zq9pw",
+            "unterminated quoted connection parameter value",
+        ),
+        (
+            "postgresql+psycopg2://u:zq9pw@db/d?sslmode=require",
+            "the url must start with postgres:// or postgresql://",
+        ),
+    ] {
+        let bag = serde_json::json!({ "url": url }).to_string();
+        let e = settings::parse(bag.as_bytes()).err().expect("a refusal");
+        assert!(
+            e.starts_with("invalid postgres plugin config: url: ") && e.contains(reason),
+            "{e}"
+        );
         assert!(!e.contains("zq9pw"), "{e}");
     }
 }

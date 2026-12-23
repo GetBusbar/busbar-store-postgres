@@ -87,7 +87,7 @@ fn postgres_policy(mut url: CredUrl, require_auth: Option<Bytes>) -> Result<Cred
         None => RequireAuth::DEFAULT,
         Some(v) => {
             let text = core::str::from_utf8(&v).map_err(|_| "invalid require_auth policy")?;
-            RequireAuth::parse(text).map_err(|_| "invalid require_auth policy")?
+            RequireAuth::parse(text)?
         }
     };
     url.floor = floor;
@@ -109,6 +109,11 @@ pub(super) fn postgres(text: &str) -> Result<CredUrl, &'static str> {
                 .map(|r| ("postgresql://", r))
         });
     let Some((head, rest)) = prefix else {
+        // Read as keywords, a url with another scheme (or none) makes its password part of a key.
+        let first_key = text.split_once('=').map_or(text, |(key, _)| key);
+        if first_key.contains("://") || first_key.contains('@') {
+            return Err("the url must start with postgres:// or postgresql://");
+        }
         let mut kept = Vec::new();
         visit_postgres_keyword(text, |key, value, raw| {
             if key == "password" {

@@ -28,13 +28,34 @@ enum Auth {
     Scram,
     ScramProven,
     ScramForged,
+    // Says the client is authenticated without proving it knows the password.
+    ScramNoFinal,
     Again(i32),
 }
 
 impl Auth {
     fn is_scram(self) -> bool {
-        matches!(self, Auth::Scram | Auth::ScramProven | Auth::ScramForged)
+        matches!(
+            self,
+            Auth::Scram | Auth::ScramProven | Auth::ScramForged | Auth::ScramNoFinal
+        )
     }
+}
+
+const MD5_SALT: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
+
+// The password message a server accepts: `md5` and the hex of md5(hex(md5(password + user)) + salt).
+fn md5_password_message(user: &str) -> Vec<u8> {
+    use busbar_plugin_sdk::host::alg;
+
+    let hex_md5 = |data: &[u8]| {
+        let mut out = [0; 16];
+        det::mix(alg::MD5, &[], data, &mut out);
+        out.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let stored = hex_md5(format!("{PASSWORD}{user}").as_bytes());
+    let answer = hex_md5(&[stored.as_bytes(), &MD5_SALT].concat());
+    format!("md5{answer}\0").into_bytes()
 }
 
 struct Server {
@@ -202,8 +223,8 @@ impl Server {
                 ready_for_query(out);
             }
             Auth::Cleartext | Auth::Again(_) => auth_request(out, 3, &[]),
-            Auth::Md5 => auth_request(out, 5, &[0x01, 0x02, 0x03, 0x04]),
-            Auth::Scram | Auth::ScramProven | Auth::ScramForged => {
+            Auth::Md5 => auth_request(out, 5, &MD5_SALT),
+            Auth::Scram | Auth::ScramProven | Auth::ScramForged | Auth::ScramNoFinal => {
                 auth_request(out, 10, b"SCRAM-SHA-256\0\0");
             }
         }
@@ -241,6 +262,10 @@ impl Server {
                 }
                 let server_final = format!("v={}", base64(&signature));
                 auth_request(out, 12, server_final.as_bytes());
+                auth_request(out, 0, &[]);
+                ready_for_query(out);
+            }
+            b'p' if self.auth == Auth::ScramNoFinal => {
                 auth_request(out, 0, &[]);
                 ready_for_query(out);
             }
@@ -403,19 +428,10 @@ fn promise_pg_explicit_require_auth_md5_is_answered_when_the_url_selects_it() {
     for methods in ["md5", "md5,scram-sha-256"] {
         let mut server = Server::new(Auth::Md5);
         let _ = open(&url(Some(methods)), &mut server);
-        let sent = server.password_messages();
         assert_eq!(
-            sent.len(),
-            1,
-            "require_auth={methods}: one MD5 password message"
-        );
-        let body = sent[0];
-        assert!(
-            body.len() == 36
-                && body.starts_with(b"md5")
-                && body[3..35].iter().all(|b| b.is_ascii_hexdigit())
-                && body[35] == 0,
-            "require_auth={methods}: `md5` and 32 hex digits: {body:?}"
+            server.password_messages(),
+            [md5_password_message("u").as_slice()],
+            "require_auth={methods}: the one answer this server accepts"
         );
         assert!(
             !contains(&server.written, PASSWORD.as_bytes()),
@@ -488,6 +504,28 @@ fn scram_a_forged_server_signature_is_refused_before_any_statement() {
     assert!(
         !server.sent_a(b'P') && !server.sent_a(b'Q'),
         "no statement after a forged server signature: {:?}",
+        server.sent
+    );
+    assert_eq!(status.0, Status::FAILED.0, "the open failed");
+    assert!(
+        !contains(&answer, DATA_STEP_ERROR.0.as_bytes()),
+        "the open never reached the data step: {}",
+        String::from_utf8_lossy(&answer)
+    );
+}
+
+#[test]
+fn scram_a_server_that_skips_its_own_proof_is_refused_before_any_statement() {
+    let mut server = Server::new(Auth::ScramNoFinal);
+    let (status, answer) = open(&url(None), &mut server);
+    assert_eq!(
+        server.password_messages().len(),
+        2,
+        "SASL initial and final"
+    );
+    assert!(
+        !server.sent_a(b'P') && !server.sent_a(b'Q'),
+        "no statement to a server that never proved the password: {:?}",
         server.sent
     );
     assert_eq!(status.0, Status::FAILED.0, "the open failed");

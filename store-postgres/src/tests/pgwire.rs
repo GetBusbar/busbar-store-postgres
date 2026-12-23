@@ -123,7 +123,7 @@ fn sslmode_prefer_and_allow_are_refused() {
                     "BUSBAR-3142: sslmode={mode} is opportunistic: it falls back to plaintext \
                      without telling anyone, which busbar never does. The accepted sslmode values are verify-full, \
                      verify-ca and require: set sslmode=require (busbar verifies the server \
-                     against advanced.tls), or set sslmode=disable and accept plaintext \
+                     against outbound.tls), or set sslmode=disable and accept plaintext \
                      explicitly with insecure_transport: \
                      {{ accept: plaintext, reason: \"<why>\" }} on this instance."
                 )),
@@ -257,6 +257,7 @@ fn socket_options_accept_only_effective_settings() {
     for opt in [
         "keepalives=1",
         "keepalives=7",
+        "keepalives=-1",
         "keepalives_idle=60",
         "keepalives_idle=0",
         "keepalives_idle=-1",
@@ -326,7 +327,6 @@ fn socket_options_accept_only_effective_settings() {
 
     for opt in [
         "keepalives=yes",
-        "keepalives=-1",
         "keepalives_idle=soon",
         "keepalives_interval=1.5",
         "keepalives_count=-1",
@@ -356,6 +356,10 @@ fn connect_timeout_is_whole_seconds() {
     }
     let e = Config::parse("host=db user=u connect_timeout=soon sslmode=disable").unwrap_err();
     assert!(e.to_string().contains("connect_timeout"), "{e}");
+    assert!(
+        e.to_string().contains("the host sets the timeout"),
+        "the refusal must not promise a bound this option does not set: {e}"
+    );
     let fractional =
         Config::parse("postgres://u@db/d?connect_timeout=2.5&sslmode=disable").unwrap_err();
     assert!(fractional.to_string().contains("whole number of seconds"));
@@ -392,6 +396,76 @@ fn a_config_error_never_echoes_a_password_tail() {
         .unwrap_err()
         .to_string();
     assert!(!e.contains("zq9key") && e.contains("unknown option"), "{e}");
+}
+
+#[test]
+fn a_url_with_another_scheme_is_refused_without_its_password() {
+    for dsn in [
+        "postgresql+psycopg2://busbar:S3cret@db:5432/busbar?sslmode=require",
+        "POSTGRES://busbar:S3cret@db:5432/busbar?sslmode=require",
+        "cockroachdb://busbar:S3cret@db:5432/busbar?sslmode=require",
+        "jdbc:postgresql://busbar:S3cret@db:5432/busbar?sslmode=require",
+        "busbar:S3cret@db/busbar?sslmode=require",
+    ] {
+        let e = Config::parse(dsn).unwrap_err().to_string();
+        assert!(!e.contains("S3cret"), "{dsn}: {e}");
+        assert!(
+            e.contains("the url must start with postgres:// or postgresql://"),
+            "{dsn}: {e}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_option_is_named_only_when_its_name_is_a_plain_word() {
+    for dsn in [
+        "busbar:S3=cret@db/busbar?sslmode=require",
+        "host=db user=u S3cret@db=1 sslmode=disable",
+        "host=db user=u S3cret=1 sslmode=disable",
+    ] {
+        let e = Config::parse(dsn).unwrap_err().to_string();
+        assert!(!e.contains("S3"), "{dsn}: {e}");
+        assert!(e.contains("unknown option"), "{dsn}: {e}");
+    }
+}
+
+#[test]
+fn a_url_with_several_ports_and_no_hosts_names_localhost_for_each() {
+    let c = Config::parse("postgres://u:p@:6001,:6002/busbar?sslmode=disable").unwrap();
+    assert_eq!(
+        c.targets(),
+        [
+            ("localhost", "localhost:6001".to_string()),
+            ("localhost", "localhost:6002".to_string())
+        ]
+    );
+    let c = Config::parse("postgres://u:p@:6001/busbar?sslmode=disable").unwrap();
+    assert_eq!(c.targets(), [("localhost", "localhost:6001".to_string())]);
+}
+
+#[test]
+fn a_failure_on_several_endpoints_is_redacted_before_it_is_escaped_or_cut() {
+    for (dsn, message) in [
+        (
+            "postgres://u:zq9%0Asecret@a,b/d?sslmode=disable",
+            "column zq9\nsecret".to_string(),
+        ),
+        (
+            // The diagnostic bound falls inside the password.
+            "postgres://u:zq9secret@a,b/d?sslmode=disable",
+            format!("{}zq9secret", "x".repeat(crate::MAX_ERROR_CHARS - 12)),
+        ),
+    ] {
+        let config = Config::parse(dsn).unwrap();
+        let mut failures = Failures::start();
+        for endpoint in &config.endpoints {
+            failures.add(endpoint, Error::server("22000", &message));
+        }
+        let raw = crate::render_pg_error_raw(&failures.refusal());
+        let shown = crate::escape_and_bound_error(&config.redact(raw));
+        assert!(!shown.contains("zq9"), "{dsn}: part of the password shows");
+        assert!(!shown.chars().any(char::is_control), "{dsn}");
+    }
 }
 
 #[test]

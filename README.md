@@ -85,7 +85,7 @@ The JSON schema for the settings bag is [`store-postgres/src/settings.schema.jso
 - **One key.** The store reads only `url`. At open, it logs and drops every other top-level key once, then returns a canonical bag that contains the original URL.
 - **Shape.** Empty input is treated as `{}`. Settings must be a JSON object with a nonempty `url` string.
 - **When validated.** The DSN is validated at `check` and at `open`.
-- **Error messages.** Invalid settings produce errors that start with `invalid postgres plugin config: `. Connection failures normally report `postgres connection unavailable`, and the host log records the cause at WARN (SQLSTATE or transport error, password redacted). A statement the server refuses names its SQLSTATE: a refused role or grant (28xxx, 42501) is `R_DENIED`, a read-only standby or other invalid transaction state (25xxx) is `R_CONFLICT`, insufficient resources (53xxx) is `F_UPSTREAM`, and any other server error stays `postgres connection unavailable (SQLSTATE …)`. Transport-policy failures that contain BUSBAR-3142 include an explanation for the operator.
+- **Error messages.** Invalid settings produce errors that start with `invalid postgres plugin config: ` and state what is wrong with the DSN, never its password. Connection failures normally report `postgres connection unavailable`, and the host log records the cause at WARN (SQLSTATE or transport error, password redacted). A statement the server refuses names its SQLSTATE: a refused role or grant (28xxx, 42501) is `R_DENIED`, a read-only standby or other invalid transaction state (25xxx) is `R_CONFLICT`, insufficient resources (53xxx) is `F_UPSTREAM`, and any other server error stays `postgres connection unavailable (SQLSTATE …)`. Transport-policy failures that contain BUSBAR-3142 include an explanation for the operator.
 
 ### TLS
 
@@ -132,6 +132,7 @@ The store captures the DSN password before it parses the public connection optio
 **Other behavior:**
 
 - The connection string must name `user` explicitly. libpq environment fallbacks such as `PGUSER`, `PGHOST`, `PGPASSWORD` and `PGSERVICE` are not read.
+- The URL form starts with exactly `postgres://` or `postgresql://`. Any other scheme (`postgresql+psycopg2://`, `POSTGRES://`) or a url without one is refused.
 - In the URL form, percent-encode `/`, `?` and `@` inside the user name and password. A url whose password is cut by a raw `/` is refused. An unknown option's name is withheld from the error when it could be part of a password.
 - In the URL form, an IPv6 host must be in brackets, as in `postgres://user@[::1]:5432/busbar`. The keyword form takes it bare (`host=::1`).
 - The store sends no startup `options` of its own, because poolers such as pgbouncer refuse them. A DSN's `options` value is passed through as written.
@@ -201,7 +202,7 @@ On every load path, `open` converts a Busbar 1.5.5 store in place, keyed on the 
 2. **Checks and locks before writing.** Checks for live 1.5.5 writers. Takes exclusive locks on the nine legacy relations with a 10-second lock timeout: `credentials`, `store_revision`, `denylist`, `audit_log`, `keys`, `usage_ledger`, `usage_windows`, `usage_metering` and `busbar_schema`.
 3. **Credentials gate.** Asks the recoverable-credentials gate (`h.migrate_admit`) before writing any data, DDL or marker.
 4. **Native tables.** Creates the native DDL.
-5. **Core-kind tables.** Copies `credentials`, `store_revision`, `denylist` and `audit_log` to their R0 records.
+5. **Core-kind tables.** Reads each source table once, unsorted, through a cursor whose pages hold at most 500 rows or 32 MiB. Copies `credentials`, `store_revision`, `denylist` and `audit_log` to their R0 records.
 6. **Other legacy tables.** Copies `keys`, `usage_ledger`, `usage_windows` and `usage_metering` cell for cell, without interpreting them, as opaque legacy rows (table, then cells) in the import namespace.
    - Each legacy table starts with one row that names its role, its key cells and every column.
    - Core's migration reads these rows by name and assigns their meaning.
@@ -228,8 +229,8 @@ On every load path, `open` converts a Busbar 1.5.5 store in place, keyed on the 
     | Other control messages | 30,000 bytes |
 
 - **SCRAM iteration counts.** Valid legacy iteration counts from 1 through 100,000 are still accepted. Zero and counts with leading zeros are now refused as malformed RFC 5802 `posit-number` syntax. The former native parser accepted them and treated zero as one iteration.
-- **Password preparation.** Passwords are prepared as PostgreSQL's own `pg_saslprep` prepares them when it stores a SCRAM verifier: current-Unicode NFKC, unassigned code points (RFC 3454 table A.1) refused only after normalization, and RFC 3454's bidirectional tables. If preparation fails or produces an empty password, the original bytes are used, as the server does.
-  - For example, U+1D2C normalizes to `A`, and the CJK compatibility ideographs corrected after Unicode 3.2 (such as U+2F868) decompose as they do now. A password made only of U+00AD keeps its original bytes instead of becoming empty.
+- **Password preparation.** Passwords are prepared as PostgreSQL's own `pg_saslprep` prepares them when it stores a SCRAM verifier: RFC 3454's prohibited, unassigned (table A.1) and bidirectional tables applied to the mapped text before normalization, then current-Unicode NFKC. If preparation fails or produces an empty password, the original bytes are used, as the server does.
+  - For example, U+1D2C is unassigned in table A.1, so a password that contains it keeps its original bytes although it would normalize to `A`. The CJK compatibility ideographs corrected after Unicode 3.2 (such as U+2F868) decompose as they do now. A password made only of U+00AD keeps its original bytes instead of becoming empty.
 - **Socket options.** Socket tuning and `load_balance_hosts=random` are no longer applied, as described in [Review connection settings first](#review-connection-settings-first).
 - **Settings bag.** The bag keeps exactly `url`. Any other key is dropped, reported once, and the canonical bag is returned.
 

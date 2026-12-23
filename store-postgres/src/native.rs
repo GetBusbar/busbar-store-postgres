@@ -1352,85 +1352,6 @@ async fn candidate_representable(s: &mut Session, c: &slot::Commit<'_>) -> Resul
     Ok(true)
 }
 
-// Test-only crash injection hook cutting a commit after N native writes; no-op outside `cfg(test)`.
-pub(crate) struct Cut(Option<usize>);
-
-impl Cut {
-    pub(crate) fn take(dataset: [u8; 16]) -> Self {
-        #[cfg(test)]
-        let armed = cut::take(dataset);
-        #[cfg(not(test))]
-        let armed = {
-            let _ = dataset;
-            None
-        };
-        Self(armed)
-    }
-
-    pub(crate) fn at(&mut self) -> Result<(), Failure> {
-        match self.writes(1) {
-            1 => Ok(()),
-            _ => Err(Failure::Unavailable),
-        }
-    }
-
-    pub(crate) fn armed(&self) -> bool {
-        self.0.is_some()
-    }
-
-    pub(crate) fn writes(&mut self, n: usize) -> usize {
-        match &mut self.0 {
-            Some(left) => {
-                let made = n.min(*left);
-                *left -= made;
-                made
-            }
-            None => n,
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod cut {
-    use std::sync::{Mutex, PoisonError};
-
-    static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
-
-    pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
-        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
-        armed.retain(|(at, _)| *at != dataset);
-        armed.push((dataset, writes));
-    }
-
-    pub(super) fn take(dataset: [u8; 16]) -> Option<usize> {
-        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = armed.iter().position(|(at, _)| *at == dataset)?;
-        Some(armed.swap_remove(at).1)
-    }
-
-    #[test]
-    fn an_armed_cut_is_taken_once_per_dataset_and_lets_only_its_writes_through() {
-        use super::Cut;
-        let (a, b) = ([0xA1; 16], [0xB2; 16]);
-        arm(a, 5);
-        arm(a, 2);
-        arm(b, 0);
-        assert_eq!(take(a), Some(2), "a re-arm replaces the earlier cut");
-        assert_eq!(take(a), None, "taking disarms");
-        assert_eq!(take(b), Some(0));
-        arm(a, 2);
-        let mut cut = Cut::take(a);
-        assert!(cut.armed());
-        assert_eq!(cut.writes(1), 1);
-        assert!(cut.at().is_ok(), "the second write is made");
-        assert!(cut.at().is_err(), "the third is cut");
-        let mut none = Cut::take(a);
-        assert!(!none.armed());
-        assert_eq!(none.writes(4), 4, "a commit with no armed cut runs whole");
-        assert!(none.at().is_ok());
-    }
-}
-
 pub(crate) async fn commit(
     s: &mut Session,
     h: Ctx<'static>,
@@ -1444,7 +1365,6 @@ pub(crate) async fn commit(
             "request names a dataset this instance did not open",
         ));
     }
-    let mut cut = Cut::take(info.dataset);
     let row = slot_columns(c.head.slot)?;
     if !candidate_representable(s, c).await? {
         let observed_at = capacity_observation(s, info).await?;
@@ -1546,10 +1466,8 @@ pub(crate) async fn commit(
         fp,
         observed_at,
     };
-    write_effects(&mut tx, h, &c.mutations, &advances, &applied, &mut cut).await?;
-    cut.at()?;
+    write_effects(&mut tx, h, &c.mutations, &advances, &applied).await?;
     tx.commit().await.map_err(db)?;
-    cut.at()?;
     Ok(committed(wire::COMMIT_APPLIED, observed_at, &info))
 }
 
@@ -1609,7 +1527,6 @@ async fn write_effects(
     mutations: &[slot::Mut<'_>],
     advances: &[(At<'_>, &[u8; 16], u64)],
     slot: &Recorded,
-    cut: &mut Cut,
 ) -> Result<(), Failure> {
     let effects = mutations
         .iter()
@@ -1643,15 +1560,6 @@ async fn write_effects(
         }
         None => None,
     };
-    if cut.armed() {
-        let statements = effect_stmts(&effects, advances, record).count();
-        let made = cut.writes(statements);
-        if made < statements {
-            tx.pipeline(&mut effect_stmts(&effects, advances, record).take(made))
-                .await;
-            return Err(Failure::Unavailable);
-        }
-    }
     tx.pipeline(&mut effect_stmts(&effects, advances, record))
         .await;
     for e in &effects {
