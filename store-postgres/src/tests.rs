@@ -93,7 +93,7 @@ fn captured_dsn_passwords_redact_peer_errors_without_plaintext_custody() {
 #[test]
 fn server_diagnostics_escape_controls_and_bound_output() {
     let error = pgwire::Error::server("22000", &format!("bad\n\u{1b}{}", "x".repeat(5000)));
-    let rendered = render_pg_error(&error);
+    let rendered = escape_and_bound_error(&render_pg_error_raw(&error));
     assert!(rendered.starts_with("22000:"));
     assert!(!rendered.chars().any(char::is_control));
     assert!(rendered.ends_with("[truncated]"));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Live multi-node durability test against `BUSBAR_TEST_POSTGRES_URL` over real TCP.
+//! Live multi-node durability and 1.5.5 migration tests against `BUSBAR_TEST_POSTGRES_URL` over real TCP.
 //! Skips locally when unset; fails when `CI` is set.
 
 use std::collections::HashMap;
@@ -902,4 +902,238 @@ fn promise_postgres_store_is_shared_durable_and_multi_node() {
         net.next,
         started.elapsed()
     );
+}
+
+// A simple-query client that seeds and inspects the databases the store under test opens.
+struct Admin {
+    stream: TcpStream,
+}
+
+impl Admin {
+    fn connect(url: &str) -> Self {
+        const FIRST_BARE: &str = "n=,r=busbar-test-admin";
+        let (head, _) = url.split_once('?').expect("cluster_url states sslmode");
+        let (_, rest) = head.split_once("://").expect("a database URL");
+        let (userinfo, place) = rest.rsplit_once('@').expect("a user in the URL");
+        let (address, db) = place.split_once('/').expect("a database in the URL");
+        let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        let stream = TcpStream::connect(address).expect("the CI postgres service answers");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("a read timeout");
+        let mut admin = Self { stream };
+        let mut startup = 196_608_u32.to_be_bytes().to_vec();
+        for part in ["user", user, "database", db, ""] {
+            startup.extend_from_slice(part.as_bytes());
+            startup.push(0);
+        }
+        admin.write(&startup);
+        loop {
+            let (tag, body) = admin.message();
+            match (tag, body.first_chunk::<4>().map(|c| u32::from_be_bytes(*c))) {
+                (b'R', Some(0 | 12)) => {}
+                (b'R', Some(3)) => admin.send(b'p', &[password.as_bytes(), b"\0"].concat()),
+                (b'R', Some(10)) => {
+                    let first = format!("n,,{FIRST_BARE}");
+                    let len = u32::try_from(first.len()).expect("small").to_be_bytes();
+                    let parts: [&[u8]; 3] = [b"SCRAM-SHA-256\0", &len, first.as_bytes()];
+                    admin.send(b'p', &parts.concat());
+                }
+                (b'R', Some(11)) => {
+                    let last = scram_final(password, FIRST_BARE, &text(&body[4..]));
+                    admin.send(b'p', last.as_bytes());
+                }
+                (b'R' | b'E', _) => panic!("the service refused the login: {}", text(&body)),
+                (b'Z', _) => return admin,
+                _ => {}
+            }
+        }
+    }
+
+    fn write(&mut self, body: &[u8]) {
+        let len = u32::try_from(body.len() + 4).expect("a small message");
+        self.stream
+            .write_all(&[&len.to_be_bytes()[..], body].concat())
+            .expect("write to the service");
+    }
+
+    fn send(&mut self, tag: u8, body: &[u8]) {
+        self.stream.write_all(&[tag]).expect("write to the service");
+        self.write(body);
+    }
+
+    fn message(&mut self) -> (u8, Vec<u8>) {
+        let mut head = [0; 5];
+        self.stream.read_exact(&mut head).expect("a message head");
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+        let mut body = vec![0; len as usize - 4];
+        self.stream.read_exact(&mut body).expect("a message body");
+        (head[0], body)
+    }
+
+    // Each row as its columns' text joined by `|`, or the server's error.
+    fn query(&mut self, sql: &str) -> Result<Vec<String>, String> {
+        self.send(b'Q', &[sql.as_bytes(), b"\0"].concat());
+        let mut rows = Vec::new();
+        let mut failed = None;
+        loop {
+            match self.message() {
+                (b'D', body) => rows.push(text_row(&body)),
+                (b'E', body) => failed = Some(text(&body)),
+                (b'Z', _) => return failed.map_or(Ok(rows), Err),
+                _ => {}
+            }
+        }
+    }
+
+    fn rows(&mut self, sql: &str) -> Vec<String> {
+        self.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    fn close(mut self) {
+        self.send(b'X', &[]);
+    }
+}
+
+// RFC 5802 client-final message.
+fn scram_final(password: &str, first_bare: &str, server_first: &str) -> String {
+    use busbar_plugin_sdk::codec::{base64_decode, base64_encode};
+
+    let field = |name: &str| {
+        let mut parts = server_first.split(',');
+        parts
+            .find_map(|part| part.strip_prefix(name))
+            .expect("a SCRAM attribute")
+    };
+    let salt = base64_decode(field("s=").as_bytes()).expect("a base64 salt");
+    let iterations = field("i=").parse().expect("an iteration count");
+    let salted = digest::pbkdf2(password.as_bytes(), &salt, iterations);
+    let client_key = digest::hmac(&salted, &[b"Client Key"]);
+    let without_proof = format!("c=biws,r={}", field("r="));
+    let signed = format!("{first_bare},{server_first},{without_proof}");
+    let signature = digest::hmac(&digest::sha256(&[&client_key]), &[signed.as_bytes()]);
+    let proof: Vec<u8> = client_key
+        .iter()
+        .zip(signature)
+        .map(|(k, s)| k ^ s)
+        .collect();
+    format!("{without_proof},p={}", base64_encode(&proof))
+}
+
+fn text_row(body: &[u8]) -> String {
+    let mut columns = Vec::new();
+    let mut left = &body[2..];
+    while let Some((len, rest)) = left.split_first_chunk::<4>() {
+        // NULL is length -1.
+        let len = usize::try_from(i32::from_be_bytes(*len)).unwrap_or(0);
+        columns.push(text(&rest[..len]));
+        left = &rest[len..];
+    }
+    columns.join("|")
+}
+
+#[test]
+fn a_1_5_5_store_migrates_whole_and_a_second_open_writes_nothing() {
+    const ROWS: u32 = 501;
+    const TABLES: [&str; 9] = [
+        "audit_log",
+        "busbar_schema",
+        "credentials",
+        "denylist",
+        "keys",
+        "store_revision",
+        "usage_ledger",
+        "usage_metering",
+        "usage_windows",
+    ];
+    const STAMP: &str = "SELECT md5(string_agg(concat(ctid, xmin, xmax), ',' ORDER BY ctid)) FROM";
+
+    let Some(url) = server() else { return };
+    let url = cluster_url(url.trim()).expect("invalid BUSBAR_TEST_POSTGRES_URL");
+    let db = format!("busbar155_{}", std::process::id());
+    let own = {
+        let (head, query) = url.split_once('?').expect("cluster_url states sslmode");
+        let (base, _) = head.rsplit_once('/').expect("a database in the URL");
+        format!("{base}/{db}?{query}")
+    };
+    let mut service = Admin::connect(&url);
+    service.rows(&format!("CREATE DATABASE {db}"));
+    let mut seed = Admin::connect(&own);
+    seed.rows(include_str!("fixtures/schema-1.5.5.sql"));
+    seed.rows(include_str!("fixtures/seed-1.5.5.sql"));
+    // The data step refuses a database another session still uses.
+    seed.close();
+
+    let settings = format!(r#"{{"url":"{own}"}}"#).into_bytes();
+    let mut net = Net::default();
+    let migrated = node(&settings, &mut net).info;
+
+    let mut admin = Admin::connect(&own);
+    let copied = [
+        (kind::R0_SUMMARY, 1),
+        (kind::R0_CREDENTIAL, ROWS),
+        (kind::R0_REVISION, 1),
+        (kind::R0_DENY, ROWS),
+        (kind::R0_AUDIT, ROWS),
+        (kind::R0_ROW, 4 * ROWS),
+        (kind::R0_HEAD, 4),
+    ];
+    let mut copied = copied.map(|(tag, rows)| (tag, format!("{tag}|{rows}")));
+    copied.sort();
+    assert_eq!(
+        admin.rows(
+            "SELECT get_byte(key, 0), count(*) FROM busbar_persistence_v4.records \
+             GROUP BY 1 ORDER BY 1"
+        ),
+        copied.map(|(_, row)| row),
+        "every source row, by record tag"
+    );
+    assert_eq!(
+        admin.rows(
+            "SELECT count(*) FROM busbar_persistence_v4.records WHERE octet_length(value) > 5000000"
+        ),
+        ["1"],
+        "the wide row is copied whole"
+    );
+
+    let mut kept = TABLES.map(|t| format!("busbar155_{t}")).to_vec();
+    for (table, name) in TABLES.iter().zip(&kept) {
+        let rows = match *table {
+            "busbar_schema" | "store_revision" => 1,
+            _ => ROWS,
+        };
+        assert_eq!(
+            admin.rows(&format!("SELECT count(*) FROM {name}")),
+            [rows.to_string()],
+            "{name} is kept for rollback"
+        );
+    }
+    kept.push("busbar_schema".to_owned());
+    assert_eq!(
+        admin.rows(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' \
+             ORDER BY tablename COLLATE \"C\""
+        ),
+        kept
+    );
+    let refused = admin.query("INSERT INTO busbar_schema (version) VALUES (6)");
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("busbar_migrated_to_1_6")),
+        "1.5.5 cannot open what 1.6 migrated: {refused:?}"
+    );
+
+    let mut stamps = || {
+        ["records", "metadata", "slots"]
+            .map(|t| admin.rows(&format!("{STAMP} busbar_persistence_v4.{t}")))
+    };
+    let before = stamps();
+    let again = node(&settings, &mut net).info;
+    assert!(same_facts(&again, &migrated), "the same dataset");
+    assert_eq!(stamps(), before, "a second open writes nothing");
+
+    admin.close();
+    service.rows(&format!("DROP DATABASE {db} WITH (FORCE)"));
+    service.close();
 }
