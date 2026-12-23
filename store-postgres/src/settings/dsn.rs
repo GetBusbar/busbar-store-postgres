@@ -84,7 +84,8 @@ impl Config {
                     hosts.push(host);
                     ports.push(port.unwrap_or("").to_string());
                 }
-                if hosts.iter().any(|h| !h.is_empty()) {
+                // Several empty hosts still pair with their ports; each means localhost.
+                if hosts.len() > 1 || hosts.iter().any(|h| !h.is_empty()) {
                     pairs.push(("host".into(), hosts.join(",")));
                 }
                 if ports.iter().any(|p| !p.is_empty()) {
@@ -167,7 +168,7 @@ impl Config {
                     let secs: i64 = v.parse().map_err(|_| {
                         config_err(
                             "invalid value for option `connect_timeout` (a whole number of \
-                             seconds; 0 or less means no bound)",
+                             seconds; accepted for compatibility, the host sets the timeout)",
                         )
                     })?;
 
@@ -215,7 +216,7 @@ impl Config {
                 }
 
                 "keepalives" => {
-                    let on: u64 = v
+                    let on: i64 = v
                         .parse()
                         .map_err(|_| config_err("invalid value for option `keepalives`"))?;
                     if on == 0 {
@@ -273,7 +274,7 @@ impl Config {
                     }
                     _ => return Err(config_err("invalid value for option `sslnegotiation`")),
                 },
-                _ if withhold_names => {
+                _ if withhold_names || !plain_word(&k) => {
                     return Err(config_err(
                         "unknown option (its name is withheld: the connection string may carry a \
                          password)",
@@ -288,6 +289,12 @@ impl Config {
         }
         Ok(c)
     }
+}
+
+// Every libpq option name has this shape; anything else may be a piece of a malformed DSN's password.
+fn plain_word(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 pub(crate) fn target(host: &str, port: u16) -> String {

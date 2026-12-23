@@ -50,7 +50,7 @@ pub(crate) fn parse(bag: &[u8]) -> Result<Parsed, String> {
         .map(|text| {
             CredUrl::parse_postgres(dsn_text(text))
                 .map(|creds| (text, creds))
-                .map_err(|_| format!("{BAD}: url: invalid credential DSN"))
+                .map_err(|why: &'static str| format!("{BAD}: url: {why}"))
         })
         .transpose()?
         .filter(|(_, creds)| !creds.public().trim().is_empty() || creds.password().is_some())

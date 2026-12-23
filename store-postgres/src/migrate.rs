@@ -642,7 +642,6 @@ async fn gate(c: &mut Client, h: Ctx<'_>, s: &str) -> Result<(), Stop> {
     migrate_admit(h, n).map_err(Stop::Host)
 }
 
-#[derive(Clone)]
 enum V {
     Null,
     I(i64),
@@ -651,8 +650,6 @@ enum V {
     SecretText(SecureString),
     SecretBlob(SecureVec),
 }
-
-static NULL: Option<i64> = None;
 
 impl V {
     fn cell(&self) -> Cell<'_> {
@@ -663,16 +660,6 @@ impl V {
             Self::T(t) => Cell::Text(t),
             Self::SecretText(t) => Cell::Text(t.as_str()),
             Self::SecretBlob(b) => Cell::Blob(b.as_slice()),
-        }
-    }
-    fn param(&self) -> Param<'_> {
-        match self {
-            Self::Null => &NULL,
-            Self::I(v) => v,
-            #[cfg(test)]
-            Self::T(t) => t,
-            Self::SecretText(t) => t,
-            Self::SecretBlob(b) => b,
         }
     }
 }
@@ -700,22 +687,13 @@ fn owned(rows: &[crate::pgwire::Row], kinds: &[u8]) -> Result<Vec<Vec<V>>, PgErr
         .collect()
 }
 
-fn cast(kind: u8) -> &'static str {
-    match kind {
-        b'i' => "bigint",
-        b'b' => "bytea",
-        _ => "text",
-    }
-}
-
-// `cols` lists R0 value cells followed by keyset PK columns; `key` indexes value cells for the R0 key.
+// `cols` lists the R0 value cells; `key` indexes them for the R0 key.
 struct Spec {
     tag: u8,
     from: &'static str,
     cols: &'static [&'static str],
     kinds: &'static [u8],
     key: &'static [usize],
-    pk: &'static [&'static str],
 }
 
 const SPECS: [Spec; 4] = [
@@ -736,27 +714,23 @@ const SPECS: [Spec; 4] = [
             "revoked_at",
             "revoke_reason",
             "revision",
-            "id",
         ],
-        kinds: b"tttitttiiiitit",
+        kinds: b"tttitttiiiiti",
         key: &[0],
-        pk: &["id"],
     },
     Spec {
         tag: table::REVISION,
         from: "store_revision",
-        cols: &["revision", "only_row::int4::int8"],
-        kinds: b"ii",
+        cols: &["revision"],
+        kinds: b"i",
         key: &[],
-        pk: &["only_row::int4::int8"],
     },
     Spec {
         tag: table::DENY,
         from: "denylist",
-        cols: &["sub", "reason", "created_at", "sub"],
-        kinds: b"ttit",
+        cols: &["sub", "reason", "created_at"],
+        kinds: b"tti",
         key: &[0],
-        pk: &["sub"],
     },
     Spec {
         tag: table::AUDIT,
@@ -770,11 +744,9 @@ const SPECS: [Spec; 4] = [
             "principal",
             "prev_hash",
             "hash",
-            "seq",
         ],
-        kinds: b"iitttttti",
+        kinds: b"iitttttt",
         key: &[0],
-        pk: &["seq"],
     },
 ];
 
@@ -1010,85 +982,86 @@ impl Tally {
     }
 }
 
-fn keyset(pk: &[(&str, u8)]) -> (String, String) {
-    let order = pk.iter().map(|(col, kind)| {
-        if *kind == b't' {
-            format!("{col} COLLATE \"C\"")
-        } else {
-            (*col).to_owned()
-        }
-    });
-    let order = order.collect::<Vec<_>>().join(", ");
-    let marks = pk
-        .iter()
-        .enumerate()
-        .map(|(i, (_, kind))| format!("${}::{}", i + 1, cast(*kind)));
-    let after = format!(
-        " WHERE ({order}) > ({})",
-        marks.collect::<Vec<_>>().join(", ")
-    );
-    (order, after)
+// Rows per page, so that `PAGE` rows or `BATCH_BYTES` of the widest one bound what a page holds.
+fn page_rows(widest: i64) -> usize {
+    let widest = usize::try_from(widest).unwrap_or(usize::MAX).max(1);
+    (BATCH_BYTES / widest).clamp(1, PAGE)
 }
 
-// Bound projected bytes before transfer (not compressed tuple size). The running sum of
-// preceding rows starts at zero and increases strictly, so a large first row still makes
-// progress and ordering by it preserves keyset order. Positional aliases disambiguate
-// repeated cursor columns.
-fn source_page_sql(
-    schema: &str,
-    table: &str,
-    cols: &[impl AsRef<str>],
-    kinds: &[u8],
-    order: &str,
-    filter: &str,
-) -> String {
+// Bytes of the widest projected row as sent (not its compressed tuple size); NULL for no rows.
+fn widest_row_sql(schema: &str, table: &str, cols: &[&str], kinds: &[u8]) -> String {
     debug_assert_eq!(cols.len(), kinds.len());
     let mut size = format!("{}::bigint", 2 + 4 * cols.len());
-    let mut projection = Vec::with_capacity(cols.len());
-    let mut aliases = Vec::with_capacity(cols.len());
-    for (i, (col, kind)) in cols.iter().zip(kinds).enumerate() {
-        let col = col.as_ref();
-        projection.push(col);
-        aliases.push(format!("c{i}"));
+    for (col, kind) in cols.iter().zip(kinds) {
         if *kind == b'i' {
             size.push_str(" + 8");
         } else {
             let _ = write!(size, " + coalesce(pg_catalog.octet_length({col}), 0)");
         }
     }
-    let projection = projection.join(", ");
-    let aliases = aliases.join(", ");
-    let table = ident(table);
     format!(
-        "SELECT {aliases} FROM (SELECT {projection}, \
-         coalesce(pg_catalog.sum({size}) OVER (ORDER BY {order} \
-         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) \
-         FROM {schema}.{table}{filter} ORDER BY {order} LIMIT {PAGE}) p({aliases}, ahead) \
-         WHERE ahead < {BATCH_BYTES} ORDER BY ahead"
+        "SELECT pg_catalog.max({size}) FROM {schema}.{}",
+        ident(table)
     )
 }
 
-async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(), Stop> {
-    let pk_kinds = &spec.kinds[spec.kinds.len() - spec.pk.len()..];
-    let pk: Vec<(&str, u8)> = spec
-        .pk
-        .iter()
-        .copied()
-        .zip(pk_kinds.iter().copied())
-        .collect();
-    let (order, after) = keyset(&pk);
-    let mut cursor: Option<Vec<V>> = None;
-    loop {
-        let rows = {
-            let filter = if cursor.is_some() { after.as_str() } else { "" };
-            let sql = source_page_sql(s, spec.from, spec.cols, spec.kinds, &order, filter);
-            let params: Vec<Param<'_>> = cursor.iter().flatten().map(V::param).collect();
-            owned(c.query(&sql, &params).await?, spec.kinds)?
+// One unsorted pass over a source table. The tables are locked and the set digest ignores order,
+// while a sort would repeat per page: 1.5.5's indexes follow the database's collation.
+struct Source {
+    fetch: String,
+    close: String,
+}
+
+impl Source {
+    // `None`: the table is empty.
+    async fn open(
+        c: &mut Client,
+        schema: &str,
+        table: &str,
+        cols: &[&str],
+        kinds: &[u8],
+    ) -> Result<Option<Self>, Stop> {
+        let sql = widest_row_sql(schema, table, cols, kinds);
+        let widest: Option<i64> = c.query_one(&sql, &[]).await?.try_get(0)?;
+        let Some(widest) = widest else {
+            return Ok(None);
         };
+        // Statements are cached by text, so each table's `FETCH` must be its own text.
+        let cursor = format!("busbar_copy_{table}");
+        c.batch_execute(&format!(
+            "DECLARE {cursor} NO SCROLL CURSOR FOR SELECT {} FROM {schema}.{}",
+            cols.join(", "),
+            ident(table)
+        ))
+        .await?;
+        Ok(Some(Self {
+            fetch: format!("FETCH {} FROM {cursor}", page_rows(widest)),
+            close: format!("CLOSE {cursor}"),
+        }))
+    }
+
+    // An empty page ends the table and closes its cursor.
+    async fn page(&self, c: &mut Client, kinds: &[u8]) -> Result<Vec<Vec<V>>, Stop> {
+        let rows = owned(c.query(&self.fetch, &[]).await?, kinds)?;
+        if rows.is_empty() {
+            c.batch_execute(&self.close).await?;
+        }
+        Ok(rows)
+    }
+}
+
+async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(), Stop> {
+    let Some(source) = Source::open(c, s, spec.from, spec.cols, spec.kinds).await? else {
+        return Ok(());
+    };
+    loop {
+        let rows = source.page(c, spec.kinds).await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
         for row in &rows {
-            let value = &row[..row.len() - spec.pk.len()];
-            let key: Vec<Cell<'_>> = spec.key.iter().map(|i| value[*i].cell()).collect();
-            let cells: Vec<Cell<'_>> = value.iter().map(V::cell).collect();
+            let key: Vec<Cell<'_>> = spec.key.iter().map(|i| row[*i].cell()).collect();
+            let cells: Vec<Cell<'_>> = row.iter().map(V::cell).collect();
             out.push(
                 spec.tag,
                 cells::key_secure(spec.tag, &key).map_err(overflow)?,
@@ -1099,10 +1072,6 @@ async fn copy(c: &mut Client, s: &str, spec: &Spec, out: &mut Tally) -> Result<(
             }
         }
         out.flush(c).await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        cursor = rows.last().map(|r| r[r.len() - spec.pk.len()..].to_vec());
     }
 }
 
@@ -1113,23 +1082,19 @@ async fn copy_legacy(
     table: &Legacy,
     out: &mut Tally,
 ) -> Result<(), Stop> {
-    let pk: Vec<(&str, u8)> = table
-        .pk
-        .iter()
-        .map(|i| (table.cols[*i].as_str(), table.kinds[*i]))
-        .collect();
     let names: Vec<&str> = table.names.iter().map(String::as_str).collect();
     let (key, value) = head_row_secure(table.name, table.role, table.pk.len(), &names)?;
     out.push(table::HEAD, key, value)?;
-    let (order, after) = keyset(&pk);
-    let mut cursor: Option<Vec<V>> = None;
+    out.flush(c).await?;
+    let cols: Vec<&str> = table.cols.iter().map(String::as_str).collect();
+    let Some(source) = Source::open(c, s, table.name, &cols, &table.kinds).await? else {
+        return Ok(());
+    };
     loop {
-        let rows = {
-            let filter = if cursor.is_some() { after.as_str() } else { "" };
-            let sql = source_page_sql(s, table.name, &table.cols, &table.kinds, &order, filter);
-            let params: Vec<Param<'_>> = cursor.iter().flatten().map(V::param).collect();
-            owned(c.query(&sql, &params).await?, &table.kinds)?
-        };
+        let rows = source.page(c, &table.kinds).await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
         for row in &rows {
             let (key, value) = table.encode_secure(row)?;
             out.per_table[at] += 1;
@@ -1139,12 +1104,6 @@ async fn copy_legacy(
             }
         }
         out.flush(c).await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        cursor = rows
-            .last()
-            .map(|r| table.pk.iter().map(|i| r[*i].clone()).collect());
     }
 }
 

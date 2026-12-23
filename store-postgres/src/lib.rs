@@ -76,10 +76,6 @@ fn escape_and_bound_error(rendered: &str) -> String {
     safe
 }
 
-fn render_pg_error(e: &pgwire::Error) -> String {
-    escape_and_bound_error(&render_pg_error_raw(e))
-}
-
 struct ConnectionSettings {
     shared: Arc<Shared>,
 }
