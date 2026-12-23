@@ -377,16 +377,22 @@ mod tests {
             ("\u{2f91f}", "\u{243ab}"),
             ("\u{2f95f}", "\u{7aee}"),
             ("\u{2f9bf}", "\u{45d7}"),
-            ("\u{1d2c}", "A"),
-            ("pw\u{1d2c}", "pwA"),
             ("\u{f951}", "\u{964b}"),
             ("\u{0627}\u{2132}\u{0628}", "\u{0627}\u{2132}\u{0628}"),
             ("\u{0627}\u{2800}\u{0628}", "\u{0627}\u{2800}\u{0628}"),
         ] {
             assert_eq!(password(input.as_bytes()).unwrap().as_str(), expected);
         }
-        for input in ["\u{0627}\u{17b4}\u{0628}", "\u{0627}\u{1885}\u{0628}"] {
-            assert!(password(input.as_bytes()).is_none());
+        for input in [
+            "\u{0627}\u{17b4}\u{0628}",
+            "\u{0627}\u{1885}\u{0628}",
+            // Normalization would make each of these acceptable; PostgreSQL judges its input.
+            "\u{1d2c}",         // unassigned, normalizes to `A`
+            "pw\u{1d2c}",       // unassigned, normalizes to `pwA`
+            "\u{0627}\u{0653}", // ends in a mark, composes to U+0622
+            "a\u{0340}",        // prohibited (C.8), composes to U+00E0
+        ] {
+            assert!(password(input.as_bytes()).is_none(), "{input:?}");
         }
     }
 

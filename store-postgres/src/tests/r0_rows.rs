@@ -338,32 +338,6 @@ fn every_1_6_connection_is_named_so_the_live_writer_check_leaves_it_out() {
 }
 
 #[test]
-fn source_pages_bound_projected_bytes_before_the_driver_retains_rows() {
-    use super::{source_page_sql, BATCH_BYTES, PAGE, SPECS};
-    for spec in &SPECS {
-        assert_eq!(spec.cols.len(), spec.kinds.len());
-        let sql = source_page_sql("s", spec.from, spec.cols, spec.kinds, "pk", "");
-        assert!(sql.contains("ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"));
-        assert!(sql.contains(&format!("ORDER BY pk LIMIT {PAGE}")));
-        assert!(sql.ends_with(&format!("WHERE ahead < {BATCH_BYTES} ORDER BY ahead")));
-        assert_eq!(
-            sql.matches("pg_catalog.octet_length(").count(),
-            spec.kinds.iter().filter(|&&kind| kind != b'i').count()
-        );
-    }
-    let sql = source_page_sql(
-        "s",
-        "keys",
-        &["id::text", "payload", "n::int8"],
-        b"tbi",
-        "id",
-        " WHERE id > $1",
-    );
-    assert!(sql.contains("coalesce(pg_catalog.octet_length(payload), 0)"));
-    assert!(sql.contains("WHERE id > $1 ORDER BY id LIMIT"));
-}
-
-#[test]
 fn legacy_timeout_reports_only_possible_conflicting_holders() {
     use super::{holders_sql, LegacyLock};
     let lock = holders_sql(LegacyLock::Exclusive);

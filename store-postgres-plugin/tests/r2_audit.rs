@@ -147,6 +147,14 @@ fn ready(out: &mut Vec<u8>, in_tx: bool) {
 
 type SqlDesc = (Vec<i32>, Option<Vec<(&'static str, i32)>>);
 
+// The source table a `FETCH` of the 1.5.5 data step reads.
+fn fetched_table(sql: &str) -> Option<&str> {
+    let (_, table) = sql
+        .strip_prefix("FETCH ")?
+        .split_once(" FROM busbar_copy_")?;
+    Some(table)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Native,
@@ -176,6 +184,8 @@ struct MockPg {
     saw_record_insert: bool,
     saw_alter: bool,
     last_close_reusable: Option<bool>,
+    // Every statement run, in order: simple queries and executed prepared statements.
+    ran: Vec<String>,
 }
 
 impl MockPg {
@@ -202,6 +212,7 @@ impl MockPg {
             saw_record_insert: false,
             saw_alter: false,
             last_close_reusable: None,
+            ran: Vec::new(),
         }
     }
 
@@ -319,53 +330,19 @@ impl MockPg {
                 vec![OID_BYTEA_ARRAY, OID_BYTEA, OID_BYTEA_ARRAY, OID_BYTEA_ARRAY],
                 None,
             )
-        } else if sql.contains("FROM \"public\".\"credentials\"") {
-            (
-                vec![],
-                Some(vec![
-                    ("id", OID_TEXT),
-                    ("key_id", OID_TEXT),
-                    ("kind", OID_TEXT),
-                    ("slot", OID_INT8),
-                    ("public_id", OID_TEXT),
-                    ("secret", OID_TEXT),
-                    ("secret_form", OID_TEXT),
-                    ("created_at", OID_INT8),
-                    ("updated_at", OID_INT8),
-                    ("expires_at", OID_INT8),
-                    ("revoked_at", OID_INT8),
-                    ("revoke_reason", OID_TEXT),
-                    ("revision", OID_INT8),
-                    ("pk", OID_TEXT),
-                ]),
-            )
-        } else if sql.contains("FROM \"public\".\"store_revision\"") {
-            (vec![], Some(vec![("revision", OID_INT8), ("pk", OID_INT8)]))
-        } else if sql.contains("FROM \"public\".\"audit_log\"") {
-            (vec![], None)
-        } else if sql.contains("FROM \"public\".\"keys\"") {
-            (
-                if sql.contains("$1") {
-                    vec![OID_TEXT]
-                } else {
-                    vec![]
-                },
-                Some(vec![("id", OID_TEXT)]),
-            )
-        } else if sql.contains("FROM \"public\".\"denylist\"") {
-            (
-                if sql.contains("$1") {
-                    vec![OID_TEXT]
-                } else {
-                    vec![]
-                },
-                Some(vec![
+        } else if sql.starts_with("SELECT pg_catalog.max(") {
+            (vec![], Some(vec![("max", OID_INT8)]))
+        } else if let Some(table) = fetched_table(sql) {
+            let cols = match table {
+                "denylist" => vec![
                     ("sub", OID_TEXT),
                     ("reason", OID_TEXT),
                     ("created_at", OID_INT8),
-                    ("pk", OID_TEXT),
-                ]),
-            )
+                ],
+                "keys" => vec![("id", OID_TEXT)],
+                _ => panic!("a cursor over the empty table {table}"),
+            };
+            (vec![], Some(cols))
         } else if sql.contains("current_setting('fsync')") {
             (
                 vec![],
@@ -428,7 +405,8 @@ impl MockPg {
         }
     }
 
-    fn execute_sql(&mut self, sql: &str) {
+    // `first`: this SQL text has not been executed before.
+    fn execute_sql(&mut self, sql: &str, first: bool) {
         let out = &mut self.pending;
         if sql.contains("SELECT facts, source_schema") {
             match self.mode {
@@ -501,36 +479,42 @@ impl MockPg {
         } else if sql.starts_with("INSERT INTO busbar_persistence_v4.records") {
             self.saw_record_insert = true;
             cmd_complete(out, "INSERT 0 1");
-        } else if sql.contains("FROM \"public\".\"credentials\"")
-            || sql.contains("FROM \"public\".\"store_revision\"")
-            || sql.contains("FROM \"public\".\"audit_log\"")
-        {
-            cmd_complete(out, "SELECT 0");
-        } else if sql.contains("FROM \"public\".\"keys\"") {
-            if sql.contains("$1") {
-                // End the fixture once both copy paths have requested another page.
-                error_response(out, "57014", "second keys page");
+        } else if sql.starts_with("SELECT pg_catalog.max(") {
+            // Only `denylist` and `keys` hold a row in this fixture.
+            let widest = if sql.ends_with(" FROM \"public\".\"denylist\"") {
+                Some(self.denylist_reason.len() as i64 + 38)
+            } else if sql.ends_with(" FROM \"public\".\"keys\"") {
+                Some(11)
             } else {
-                data_row(out, &[Some(b"key-1")]);
-                cmd_complete(out, "SELECT 1");
-            }
-        } else if sql.contains("FROM \"public\".\"denylist\"") {
-            if sql.contains("$1") {
-                self.resumed_denylist = true;
-                cmd_complete(out, "SELECT 0");
-                return;
-            }
-            let sub = b"oversized-pg-sub";
-            data_row(
-                out,
-                &[
-                    Some(sub.as_slice()),
-                    Some(self.denylist_reason.as_bytes()),
-                    Some(&1i64.to_be_bytes()),
-                    Some(sub.as_slice()),
-                ],
-            );
+                None
+            };
+            let widest = widest.map(i64::to_be_bytes);
+            data_row(out, &[widest.as_ref().map(|n| &n[..])]);
             cmd_complete(out, "SELECT 1");
+        } else if let Some(table) = fetched_table(sql) {
+            match (table, first) {
+                ("denylist", true) => {
+                    data_row(
+                        out,
+                        &[
+                            Some(b"oversized-pg-sub"),
+                            Some(self.denylist_reason.as_bytes()),
+                            Some(&1i64.to_be_bytes()),
+                        ],
+                    );
+                    cmd_complete(out, "FETCH 1");
+                }
+                ("denylist", false) => {
+                    self.resumed_denylist = true;
+                    cmd_complete(out, "FETCH 0");
+                }
+                ("keys", true) => {
+                    data_row(out, &[Some(b"key-1")]);
+                    cmd_complete(out, "FETCH 1");
+                }
+                // End the fixture once both copy paths have requested another page.
+                _ => error_response(out, "57014", "second keys page"),
+            }
         } else if sql.contains("current_setting('fsync')") {
             data_row(out, &[Some(&[1]), Some(&[1])]);
             cmd_complete(out, "SELECT 1");
@@ -661,13 +645,16 @@ impl MockPg {
                     .get(&self.bound_stmt)
                     .expect("bound stmt")
                     .clone();
-                self.execute_sql(&sql);
+                let first = !self.ran.contains(&sql);
+                self.execute_sql(&sql, first);
+                self.ran.push(sql);
             }
             b'S' => {
                 ready(&mut self.pending, self.in_tx);
             }
             b'Q' => {
                 let (sql, _) = Self::cstr(body);
+                self.ran.push(sql.to_owned());
                 if sql.starts_with("BEGIN") {
                     self.in_tx = true;
                     self.quotes_off = false;
@@ -1074,6 +1061,37 @@ fn a_failed_time_guard_does_not_mask_a_pipelined_predicate_timeout() {
     assert_eq!(code, failed::F_UNAVAILABLE);
     assert!(text.contains("57014"), "{text}");
     assert!(server.saw_rollback && !server.saw_commit);
+}
+
+#[test]
+fn the_data_step_reads_each_source_table_once_through_a_byte_bounded_cursor() {
+    let mut server = MockPg::new(Mode::Legacy);
+    // Three rows this wide fit one 32 MiB page; four do not.
+    server.denylist_reason = "x".repeat(9 << 20);
+    let (_, answer, _) = open_plugin(&mut server);
+    let (_, text) = error_code_and_text(&answer);
+    assert!(text.contains("57014: second keys page"), "{text}");
+    let ran = |start: &str| {
+        let sqls = server.ran.iter().filter(|sql| sql.starts_with(start));
+        sqls.collect::<Vec<_>>()
+    };
+    let declared = ran("DECLARE ");
+    assert_eq!(declared.len(), 2, "one read per filled table: {declared:?}");
+    for sql in declared {
+        assert!(sql.contains(" NO SCROLL CURSOR FOR SELECT "), "{sql}");
+        assert!(
+            !sql.contains("ORDER BY") && !sql.contains(" OVER "),
+            "a sorted read: {sql}"
+        );
+    }
+    assert_eq!(ran("FETCH 3 FROM busbar_copy_denylist").len(), 2);
+    assert_eq!(ran("FETCH 500 FROM busbar_copy_keys").len(), 2);
+    assert!(
+        ran("SELECT pg_catalog.max(")
+            .iter()
+            .any(|sql| sql.contains("pg_catalog.octet_length(reason)")),
+        "the page size comes from the widest row"
+    );
 }
 
 #[test]

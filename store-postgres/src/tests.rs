@@ -171,6 +171,37 @@ fn a_bag_with_an_opportunistic_sslmode_is_refused_before_any_endpoint() {
 }
 
 #[test]
+fn a_malformed_dsn_is_refused_with_its_reason() {
+    for (url, reason) in [
+        (
+            "postgres://u:zq9pw@db/d?require_auth=scram",
+            "require_auth names an unknown method",
+        ),
+        ("postgres://u:zq9pw%zz@db/d", "invalid percent encoding"),
+        (
+            "postgres://db:abc/d?user=u&password=zq9pw",
+            "invalid value for option `port`",
+        ),
+        (
+            "host=db user=u password='zq9pw",
+            "unterminated quoted connection parameter value",
+        ),
+        (
+            "postgresql+psycopg2://u:zq9pw@db/d?sslmode=require",
+            "the url must start with postgres:// or postgresql://",
+        ),
+    ] {
+        let bag = serde_json::json!({ "url": url }).to_string();
+        let e = settings::parse(bag.as_bytes()).err().expect("a refusal");
+        assert!(
+            e.starts_with("invalid postgres plugin config: url: ") && e.contains(reason),
+            "{e}"
+        );
+        assert!(!e.contains("zq9pw"), "{e}");
+    }
+}
+
+#[test]
 fn a_dropped_settings_key_is_reported_with_its_control_characters_escaped() {
     let parsed = settings::parse(br#"{"url":"host=db user=u","k\u001b[2J\nforged":1}"#)
         .expect("a 1.5.x bag with an extra key");
