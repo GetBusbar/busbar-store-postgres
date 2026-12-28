@@ -283,4 +283,4 @@ The suites that drive a real PostgreSQL server (the store suite, C-STORE-COMMIT 
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
